@@ -122,8 +122,9 @@ sudo ./doctor --config /etc/acme-ci/config.json
 sudo ./doctor --config /etc/acme-ci/config.json --fix
 ```
 
-Each line is `OK`, `WARN`, `FAIL` or `FIXED`, with the fix for anything wrong. `--fix` makes the two host pieces it can (the VM slice and IPv4 forwarding). Fix the rest by hand and run it again. Before the install, two results are expected:
+Each line is `OK`, `WARN`, `FAIL` or `FIXED`, with the fix for anything wrong. `--fix` makes the two host pieces it can (the VM slice and IPv4 forwarding). Fix the rest by hand and run it again. Before the install, three results are expected:
 
+- `FAIL slice`: the VM slice does not exist yet; `--fix` makes it (`FIXED slice`), and so does the install.
 - `FAIL firecracker`: there is no Firecracker yet; the install downloads the pinned one.
 - `WARN reflink`: fcd's volume does not exist yet; the install makes it.
 
@@ -131,7 +132,7 @@ Everything else (`config`, `kvm`, `host_memory`, `host_address`, `app_key`, `app
 
 ## 7. Install
 
-Look at the plan first, then install:
+Look at the plan first, then install. The dry run prints every file it would write, keep or remove and every command it would run, and changes nothing on the machine:
 
 ```sh
 sudo FCD_VOLUME_SIZE=40G ./install.sh --config /etc/acme-ci/config.json --dry-run

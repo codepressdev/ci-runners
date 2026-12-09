@@ -24,10 +24,10 @@ It installs nothing by itself that another installer of this package already ins
 
 Re-running is safe: every step above is skipped or leaves the machine as it was when nothing changed.
 
---dry-run changes nothing on the machine and needs no root: it prints the plan (one line per file and per command)
-and, with --root DIR, writes under DIR every file the install would write, those the component installers write
-included (their units rendered as they render them). With --root, the machine is read from DIR too: a clean machine,
-except for what DIR already holds (etc/passwd and etc/group entries, an image).
+--dry-run needs no root: it prints the plan (one line per file and per command). Without --root it changes nothing on
+the machine: no file is written or removed. With --root DIR it writes under DIR, and only there, every file the install
+would write, those the component installers write included (their units rendered as they render them), and the machine
+is read from DIR too: a clean machine, except for what DIR already holds (etc/passwd and etc/group entries, an image).
 
 Exit status: 0 done, 2 refused (nothing changed when the refusal is the config's), 1 a step failed.
 """
@@ -441,7 +441,9 @@ class Machine:
 
 def apply(actions, machine, package, dry_run, out=print):
     """In order: write each file (all of them under --root in a dry run; only this installer's on a real machine) and
-    run each step. A file is written only when it differs; an empty sudoers file means none."""
+    run each step. A file is written only when it differs; an empty sudoers file means none. A dry run against the
+    machine itself (root /, no --root) only prints: it writes and removes nothing."""
+    changes = not dry_run or Path(machine.root) != Path("/")
     for action in actions:
         if isinstance(action, Step):
             if not action.argv:
@@ -459,11 +461,12 @@ def apply(actions, machine, package, dry_run, out=print):
         if file.path.startswith("/etc/sudoers.d/") and not text:
             if existing is not None:
                 out(f"remove {file.path} (install.sudo_commands is empty)")
-                machine.remove(file.path)
+                if changes:
+                    machine.remove(file.path)
             continue
         same = existing == text and (machine.mode(file.path) in (None, file.mode) or dry_run)
         out(f"{'keep ' if same else 'write'} {file.path} {file.mode:04o} {file.owner}:{file.group} ({file.by})")
-        if not same:
+        if not same and changes:
             machine.write(file, text)
 
 
@@ -475,9 +478,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     parser.add_argument("--config", required=True, help="the deployment's config.json (config.schema.json)")
-    parser.add_argument("--dry-run", action="store_true", help="print the plan and change nothing on the machine")
-    parser.add_argument("--root", help="with --dry-run: write the files under this directory, and read the machine "
-                                       "from it")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan; without --root, change nothing on the "
+                                                               "machine")
+    parser.add_argument("--root", help="with --dry-run: write the planned files under this directory (and nowhere "
+                                       "else), and read the machine from it")
     parser.add_argument("--work", help="bootstrap's work directory (default /var/tmp/<prefix>-bootstrap)")
     args = parser.parse_args(argv)
     try:
@@ -508,8 +512,12 @@ def main(argv=None):
     except InstallError as error:
         print(f"install: {error}", file=sys.stderr)
         return 1 if error.code == "step_failed" else 2
-    print("install: done" + (" (dry run: nothing changed)" if args.dry_run else
-                             f"; check the host with: sudo {PACKAGE}/doctor --config {names.root}/config.json"))
+    if not args.dry_run:
+        print(f"install: done; check the host with: sudo {PACKAGE}/doctor --config {names.root}/config.json")
+    elif args.root:
+        print("install: done (dry run: the planned files were written under --root; nothing else changed)")
+    else:
+        print("install: done (dry run: nothing changed)")
     return 0
 
 

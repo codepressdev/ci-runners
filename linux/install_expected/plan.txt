@@ -31,4 +31,4 @@ write /etc/systemd/system/ci-server-uplink-watch.service 0644 root:root (install
 write /etc/systemd/system/ci-server-uplink-watch.timer 0644 root:root (install-uplink-watch.sh)
 write /usr/local/lib/acme-uplink-watch/names.json 0644 root:root (install-uplink-watch.sh)
 run   bash <package>/linux/install-uplink-watch.sh install --config /home/acme/ci-server/config.json --enable --start
-install: done (dry run: nothing changed)
+install: done (dry run: the planned files were written under --root; nothing else changed)

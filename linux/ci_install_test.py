@@ -228,6 +228,57 @@ class RealInstallTest(Case):
         self.assertNotIn("etc/sudoers.d/acme-ci-runners", tree(self.tmp / "root"))
 
 
+class RecordingMachine(ci_install.Machine):
+    """The real machine (root /), seen through `existing`: every write and remove is recorded, none is made."""
+
+    def __init__(self, existing):
+        super().__init__(Path("/"))
+        self.existing, self.events = existing, []
+
+    def read(self, path):
+        return self.existing.get(path)
+
+    def mode(self, path):
+        return None
+
+    def write(self, file, text):
+        self.events.append(("write", file.path))
+
+    def remove(self, path):
+        self.events.append(("remove", path))
+
+    def run(self, step, package):
+        self.events.append(("run", step.what))
+
+
+class DryRunTest(Case):
+    def test_a_dry_run_without_root_writes_and_removes_nothing_but_prints_the_plan(self):
+        raw = json.loads(EXAMPLE.read_text())
+        raw["install"] = {**raw.get("install", {}), "sudo_commands": []}
+        actions = ci_install.plan(raw, ci_install.Facts(False, False, None, False), env={})
+        machine = RecordingMachine({"/etc/sudoers.d/acme-ci-runners": "acme ALL=(root) NOPASSWD: /bin/true\n"})
+        lines = []
+        ci_install.apply(actions, machine, PACKAGE, dry_run=True, out=lines.append)
+        self.assertEqual(machine.events, [])
+        names = ci_names.from_config(raw)
+        self.assertIn(f"write {names.root}/config.json 0600 {names.user}:{names.group} (install.sh)", lines)
+        self.assertIn(f"write /etc/systemd/system/{names.fcd_unit} 0644 root:root (install-fcd.sh)", lines)
+        self.assertIn("remove /etc/sudoers.d/acme-ci-runners (install.sudo_commands is empty)", lines)
+
+    def test_main_without_root_dry_runs_against_this_machine_and_changes_nothing(self):
+        touched = []
+        out, err = io.StringIO(), io.StringIO()
+        with clean_env(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(ci_install.Machine, "write", lambda *a: touched.append("write")), \
+                mock.patch.object(ci_install.Machine, "remove", lambda *a: touched.append("remove")), \
+                mock.patch.object(ci_install.Machine, "run", lambda *a: touched.append("run")):
+            status = ci_install.main(["--config", str(EXAMPLE), "--dry-run"])
+        self.assertEqual(status, 0, err.getvalue())
+        self.assertEqual(touched, [])
+        self.assertIn("write /home/acme/ci-server/config.json", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("install: done (dry run: nothing changed)\n"))
+
+
 class ComponentInstallersTest(unittest.TestCase):
     """The dry run predicts the files the component installers write; these are the settings it predicts them from."""
 
