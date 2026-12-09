@@ -1,0 +1,14 @@
+// Acme CI runners: lets acme start, stop and restart these units, and nothing else.
+// Written by install.sh from config.json install.polkit_units; re-run install.sh to change it.
+polkit.addRule(function (action, subject) {
+  var units = ["ci-hostcache@gitmirror.service", "ci-hostcache@actions_cache.service", "ci-hostcache@cacheproxy.service", "ci-hostcache@turbo.service"];
+  if (
+    action.id === "org.freedesktop.systemd1.manage-units" &&
+    subject.user === "acme" &&
+    units.indexOf(action.lookup("unit")) >= 0 &&
+    ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0
+  ) {
+    return polkit.Result.YES;
+  }
+  return polkit.Result.NOT_HANDLED;
+});

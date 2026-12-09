@@ -1,0 +1,16 @@
+{
+  "recorded_on": "2026-10-19",
+  "source": "Read-only sysctl and vm_stat output from the Darwin implementation host; commands sampled independently.",
+  "raw": {
+    "loadavg": "{ 20.05 18.00 12.68 }\n",
+    "vm_stat": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                  2741841.\nPages active:                                2005647.\nPages inactive:                              1974311.\nPages speculative:                             49521.\nPages throttled:                                   0.\nPages wired down:                             329656.\nPages purgeable:                               19648.\n\"Translation faults\":                    32321222453.\nPages copy-on-write:                      3931568656.\nPages zero filled:                       12739202095.\nPages reactivated:                          16960738.\nPages purged:                                8364716.\nFile-backed pages:                           1698296.\nAnonymous pages:                             2331183.\nPages stored in compressor:                  1967517.\nPages occupied by compressor:                1229244.\nDecompressions:                              6223008.\nCompressions:                               15799608.\nPageins:                                   875233251.\nPageouts:                                       5802.\nSwapins:                                           0.\nSwapouts:                                          0.\n",
+    "pressure": "1\n",
+    "swapusage": "vm.swapusage: total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)\n"
+  },
+  "expected": {
+    "load5": 18,
+    "available_gib": 72.2625732421875,
+    "pressure": "normal",
+    "swap_used_gib": 0
+  }
+}

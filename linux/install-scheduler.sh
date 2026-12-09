@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Installs the CI scheduler as a user service of the CI user: no root.
+# Merging the source installs nothing. This copies scheduler.py, github_app.py,
+# status_page.py, host_samples.py, live_resources.py, dynamic_admission.py,
+# placement.py, router_oidc.py, ci_classes.py, ci_runtime_config.py, ci_names.py, capacity.py,
+# providers.py, maintenance_hold.py and host_settings.py under <root>/sched/bin and writes the unit;
+# it starts or enables only on request.
+#   install-scheduler.sh [--start] [--enable] [--config PATH]
+# The names (slice, title) come from the deployment's config.json: --config, else CI_RUNNERS_CONFIG, else
+# <root>/config.json. <root> is CI_SERVER_ROOT, else ~/ci-server.
+set -euo pipefail
+[[ ${EUID} -ne 0 ]] || { echo 'run as the CI user, not root' >&2; exit 1; }
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=${CI_SERVER_ROOT:-$HOME/ci-server}
+config=${CI_RUNNERS_CONFIG:-$root/config.json}
+start=0
+enable=0
+while (( $# )); do
+  case $1 in
+    --start) start=1 ;;
+    --enable) enable=1 ;;
+    --config) (( $# >= 2 )) || { echo "usage: install-scheduler.sh [--start] [--enable] [--config PATH]" >&2; exit 2; }; config=$2; shift ;;
+    *) echo "usage: install-scheduler.sh [--start] [--enable] [--config PATH]" >&2; exit 2 ;;
+  esac
+  shift
+done
+[[ -f $root/config.json ]] || { echo "missing $root/config.json (repositories, github_app, webhook)" >&2; exit 1; }
+[[ -r $config ]] || { echo "install-scheduler: the config $config is not readable (set CI_RUNNERS_CONFIG or --config)" >&2; exit 1; }
+[[ -S ${FCD_SOCKET:-/run/fcd.sock} ]] || echo "warning: fcd is not listening; install-fcd.sh comes first" >&2
+# The names are checked (and the unit rendered) before anything is replaced: a refused config installs nothing.
+unit=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler.service" --config "$config") \
+  || { echo "install-scheduler: $config is refused (above); nothing installed" >&2; exit 1; }
+python3 -m py_compile "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/maintenance_hold.py" "$here/host_settings.py"
+install -d -m 0700 "$root/sched" "$root/sched/bin"
+# New modules first: a restart mid-install must never load a module whose import is not there yet.
+install -m 0644 "$here/ci_names.py" "$root/sched/bin/ci_names.py"
+install -m 0644 "$here/ci_classes.py" "$root/sched/bin/ci_classes.py"
+install -m 0644 "$here/host_settings.py" "$root/sched/bin/host_settings.py"
+install -m 0644 "$here/ci_runtime_config.py" "$root/sched/bin/ci_runtime_config.py"
+install -m 0644 "$here/capacity.py" "$root/sched/bin/capacity.py"
+install -m 0644 "$here/providers.py" "$root/sched/bin/providers.py"
+install -m 0644 "$here/github_app.py" "$root/sched/bin/github_app.py"
+install -m 0644 "$here/status_page.py" "$root/sched/bin/status_page.py"
+install -m 0644 "$here/host_samples.py" "$root/sched/bin/host_samples.py"
+install -m 0644 "$here/live_resources.py" "$root/sched/bin/live_resources.py"
+install -m 0644 "$here/dynamic_admission.py" "$root/sched/bin/dynamic_admission.py"
+install -m 0644 "$here/placement.py" "$root/sched/bin/placement.py"
+install -m 0644 "$here/router_oidc.py" "$root/sched/bin/router_oidc.py"
+install -m 0644 "$here/maintenance_hold.py" "$root/sched/bin/maintenance_hold.py"
+install -m 0755 "$here/scheduler.py" "$root/sched/bin/scheduler.py"
+unit_dir=$HOME/.config/systemd/user
+install -d -m 0755 "$unit_dir"
+printf '%s\n' "$unit" | sed "s|@ROOT@|$root|g" > "$unit_dir/ci-server-scheduler.service"
+systemctl --user daemon-reload
+if (( enable )); then systemctl --user enable ci-server-scheduler.service; fi
+if (( start )); then systemctl --user restart ci-server-scheduler.service; fi
+echo "Installed ci-server-scheduler under $root/sched; started=$start enabled=$enable."

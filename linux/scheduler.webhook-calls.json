@@ -1,0 +1,20 @@
+[
+["DELETE", "/repos/acme/widgets/actions/runners/901", 1],
+["DELETE", "/repos/acme/widgets/actions/runners/902", 1],
+["GET", "/repos/acme/gadgets/actions/runners?per_page=100&page=1", 12],
+["GET", "/repos/acme/gadgets/actions/runs/70", 1],
+["GET", "/repos/acme/gadgets/actions/runs/70/jobs?filter=latest&per_page=100&page=1", 2],
+["GET", "/repos/acme/gadgets/actions/runs?status=in_progress&per_page=30&page=1", 241],
+["GET", "/repos/acme/gadgets/actions/runs?status=pending&per_page=30&page=1", 241],
+["GET", "/repos/acme/gadgets/actions/runs?status=queued&per_page=30&page=1", 241],
+["GET", "/repos/acme/gadgets/actions/runs?status=waiting&per_page=30&page=1", 241],
+["GET", "/repos/acme/widgets/actions/runners?per_page=100&page=1", 23],
+["GET", "/repos/acme/widgets/actions/runs/7", 1],
+["GET", "/repos/acme/widgets/actions/runs/7/jobs?filter=latest&per_page=100&page=1", 2],
+["GET", "/repos/acme/widgets/actions/runs?status=in_progress&per_page=30&page=1", 241],
+["GET", "/repos/acme/widgets/actions/runs?status=pending&per_page=30&page=1", 241],
+["GET", "/repos/acme/widgets/actions/runs?status=queued&per_page=30&page=1", 241],
+["GET", "/repos/acme/widgets/actions/runs?status=waiting&per_page=30&page=1", 241],
+["POST", "/repos/acme/gadgets/actions/runners/generate-jitconfig", 2],
+["POST", "/repos/acme/widgets/actions/runners/generate-jitconfig", 4]
+]

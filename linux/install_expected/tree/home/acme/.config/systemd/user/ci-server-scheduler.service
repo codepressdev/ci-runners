@@ -1,0 +1,24 @@
+[Unit]
+Description=Acme CI scheduler: webhook-driven Firecracker VMs on fcd
+After=network-online.target
+# The legacy pool listens on the same webhook port; a clash fails the start
+# visibly. Stop this unit and ci-server-pool before switching either on.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# In the control slice, outside any memory ceiling put on the agents' slice.
+Slice=acmeci-control.slice
+Type=simple
+ExecStart=/usr/bin/python3 /home/acme/ci-server/sched/bin/scheduler.py run --root /home/acme/ci-server
+# SIGTERM cancels in-flight creates and assigns (fcd destroys those VMs) and
+# leaves running jobs alone; the next start takes its own VMs back.
+TimeoutStopSec=30
+Restart=always
+RestartSec=2
+UMask=0077
+# Operational knobs: SCHED_* variables (see scheduler.py's Config), one per line.
+EnvironmentFile=-/home/acme/ci-server/sched/scheduler.env
+
+[Install]
+WantedBy=default.target

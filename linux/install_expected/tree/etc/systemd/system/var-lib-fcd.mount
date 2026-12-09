@@ -1,0 +1,11 @@
+[Unit]
+Description=Acme fcd copy-on-write volume
+
+[Mount]
+What=/var/lib/fcd.img
+Where=/var/lib/fcd
+Type=xfs
+Options=loop,noatime
+
+[Install]
+WantedBy=local-fs.target

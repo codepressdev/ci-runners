@@ -1,0 +1,18 @@
+{
+  "name": "Acme CI runners",
+  "url": "https://example.com",
+  "hook_attributes": {
+    "url": "https://ci.example.com/webhook",
+    "active": true
+  },
+  "redirect_url": "http://localhost:8000/",
+  "public": false,
+  "default_permissions": {
+    "actions": "read",
+    "actions_variables": "write",
+    "administration": "write",
+    "contents": "read",
+    "metadata": "read"
+  },
+  "default_events": ["workflow_job"]
+}

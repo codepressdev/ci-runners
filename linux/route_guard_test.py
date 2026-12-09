@@ -1,0 +1,2976 @@
+import asyncio
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socketserver
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.parse
+
+import ci_names
+import github_app
+import maintenance_hold
+import route_guard
+import scheduler
+
+# The test deployment: nine routes, an off-host extra route and a public URL, as an off-host copy of config.json
+# would hold them. The guard has no built-in routes; every test takes them from here.
+FIXTURE_CONFIG = Path(__file__).with_name("route_guard.test-config.json")
+FIXTURE = json.loads(FIXTURE_CONFIG.read_text())
+ROUTES = FIXTURE["route_guard"]["route_variables"]
+EXTRA_ROUTES = FIXTURE["route_guard"]["offhost_extra_routes"]
+LABEL_PREFIX = ci_names.DEFAULT.label_prefix  # the fixture sets no name_prefix
+SMALL = '["self-hosted","Linux","X64","ci-runners-small"]'
+FAST = '["self-hosted","Linux","X64","ci-runners-fast"]'
+MEDIUM = '["self-hosted","Linux","X64","ci-runners-medium"]'
+ALL_ROUTES = sorted(ROUTES)
+SMALL_ROUTES = ["RUNNER_LINUX_ARM_SMALL", "RUNNER_LINUX_X64_SMALL"]
+MEDIUM_ROUTES = ["RUNNER_BACKEND_SLOW_ARM", "RUNNER_LINUX_ARM_MEDIUM", "RUNNER_LINUX_X64_MEDIUM",
+                 "RUNNER_RELEASE_CLI_LINUX_ARM64"]
+FAST_ROUTES = ["RUNNER_LINUX_X64_FAST"]
+T0 = 1_800_000_000.0
+
+
+def runner_health_windows(window_s=300, **counts):
+    return {
+        str(window_s): {
+            kind: {"runner_never_online": counts.get(kind, (0, 0))[0], "job_bound": counts.get(kind, (0, 0))[1]}
+            for kind in route_guard.CLASSES
+        }
+    }
+
+
+class Clock:
+    def __init__(self):
+        self.t = T0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+class Response:
+    def __init__(self, body=b""):
+        self.body = body
+        self.status = 200
+
+    def read(self, _n=-1):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+class FakeGithub:
+    """GitHub's repository-variables API, as the opener the guard is given."""
+
+    def __init__(self, variables=None, filler=0):
+        self.vars = {f"OTHER_{i:03d}": "x" for i in range(filler)}
+        self.vars.update(variables or {})
+        self.requests = []  # variables endpoints only
+        self.app_calls = []  # (method, path, body, Authorization): installation and token calls
+        self.variable_auth = []  # the Authorization of each variables request
+        self.events = []  # every call and, when a test taps stdout, every print, in order
+        self.revoked = []  # tokens revoked through DELETE /installation/token
+        self.down = False  # no answer at all
+        self.forbidden = False  # the App lacks Variables: write
+        self.lost_writes = set()  # acknowledged, never applied
+        self.accept_keys = {"actions_variables"}  # permission names the installation will mint; None: any
+        self.token_permissions = None  # override what a minted token says it can do
+        self.token_repositories = None  # likewise for the repositories it covers
+
+    def writes(self):
+        return [r for r in self.requests if r[0] in ("POST", "PATCH", "DELETE")]
+
+    def sets(self):
+        return [r for r in self.requests if r[0] in ("POST", "PATCH")]
+
+    @staticmethod
+    def error(code, message="nope"):
+        return urllib.error.HTTPError(
+            "https://api.github.com", code, message, {}, io.BytesIO(json.dumps({"message": message}).encode())
+        )
+
+    def __call__(self, request, timeout=30):
+        method, path = request.get_method(), request.full_url.split("api.github.com")[1]
+        body = json.loads(request.data) if request.data else None
+        auth = request.get_header("Authorization")
+        self.events.append(("github", method, path.split("?")[0]))
+        if self.down:
+            raise urllib.error.URLError("unreachable")
+        if path == "/repos/o/r/installation" and method == "GET":
+            self.app_calls.append((method, path, body, auth))
+            return Response(json.dumps({"id": 7}).encode())
+        if path == "/app/installations/7/access_tokens" and method == "POST":
+            self.app_calls.append((method, path, body, auth))
+            key = next(iter(body.get("permissions") or {}), None)
+            if self.accept_keys is not None and key not in self.accept_keys:
+                raise self.error(422, "The permissions requested are not granted to this installation.")
+            return Response(
+                json.dumps(
+                    {
+                        "token": "ghs_scoped",
+                        "permissions": self.token_permissions or {"metadata": "read", key: "write"},
+                        "repositories": self.token_repositories or [{"name": "r"}],
+                    }
+                ).encode()
+            )
+        if path == "/installation/token" and method == "DELETE":
+            self.app_calls.append((method, path, body, auth))
+            self.revoked.append(auth)
+            return Response()
+        self.variable_auth.append(auth)
+        self.requests.append((method, path.split("?")[0].split("/actions/variables")[-1] or "/", body and body["value"]))
+        if self.forbidden:
+            raise self.error(403, "Resource not accessible by integration")
+        base = "/repos/o/r/actions/variables"
+        if method == "GET" and path.startswith(base + "?"):
+            page = int(urllib.parse.parse_qs(path.split("?")[1])["page"][0])
+            names = sorted(self.vars)
+            chunk = names[(page - 1) * 30 : page * 30]
+            return Response(
+                json.dumps(
+                    {
+                        "total_count": len(names),
+                        "variables": [{"name": n, "value": self.vars[n]} for n in chunk],
+                    }
+                ).encode()
+            )
+        name = path[len(base) + 1 :] if path.startswith(base + "/") else None
+        if method == "GET" and name:
+            if name not in self.vars:
+                raise self.error(404, "Not Found")
+            return Response(json.dumps({"name": name, "value": self.vars[name]}).encode())
+        if method == "POST" and path == base:
+            if body["name"] in self.vars:
+                raise self.error(409, "Already exists")
+            if body["name"] not in self.lost_writes:
+                self.vars[body["name"]] = body["value"]
+            return Response()
+        if method == "PATCH" and name:
+            if name not in self.vars:
+                raise self.error(404, "Not Found")
+            if name not in self.lost_writes:
+                self.vars[name] = body["value"]
+            return Response()
+        if method == "DELETE" and name:
+            if name not in self.vars:
+                raise self.error(404, "Not Found")
+            if name not in self.lost_writes:
+                del self.vars[name]
+            return Response()
+        raise AssertionError((method, path))
+
+
+class Token:
+    def get(self):
+        return "token"
+
+
+class GuardCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="guard-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patch = mock.patch.object(route_guard, "log")
+        self.log = patch.start()
+        self.addCleanup(patch.stop)
+        self.clock = Clock()
+        self.gh = FakeGithub()
+        self.fcd = None  # a reason, or None for healthy
+        self.scheduler_down = False
+        self.tunnel_down = False  # the public /health, as the off-host guard sees it
+        self.unserved = {}
+        self.p95 = None
+        self.samples = 10  # jobs that started in the scheduler's 10 minute window
+        self.runner_health_windows = None  # an older scheduler omits runner health entirely
+        self.admission = False  # whether the status carries the admission block (an older scheduler's does not)
+        self.refusing = None  # a reason: the scheduler refuses a VM on every pass, so its latest refusal is now
+        self.refusal = None  # (reason, when) of the latest refusal it reports
+        self.held = {}  # class -> seconds the scheduler still holds it off after a failure
+        self.last_reconcile_age = 10
+        self.by_class = None  # the scheduler's latency_windows_by_class (an older scheduler has none)
+        self.states = []  # every tick's state, kept in memory: a file per tick is slow
+        self.guard = self.make()
+
+    def make(self, **overrides):
+        cfg = route_guard.Config(
+            repo="o/r",
+            app={},
+            root=self.tmp,
+            status_url="http://127.0.0.1:1/status.json",
+            enabled=True,
+            **{"classes": ("small",), "routes": dict(ROUTES), **overrides},
+        )
+        guard = route_guard.Guard(
+            cfg,
+            route_guard.Variables("o/r", Token(), self.gh, routes=cfg.routes),
+            clock=self.clock,
+            scheduler_probe=self.probe_scheduler,
+            fcd_probe=lambda: self.fcd,
+            public_probe=lambda: (True, "unreachable:530") if self.tunnel_down else (False, "heartbeat_age=1s"),
+        )
+        guard.save_state = self.states.append
+        return guard
+
+    def probe_scheduler(self):
+        if self.scheduler_down:
+            return None, "scheduler_unreachable"
+        now = self.clock()
+        status = {
+            "now": now,
+            "uptime_s": 5000.0,
+            "reconcile": {"last_at": now - self.last_reconcile_age, "interval_s": 300.0},
+            "queue": {
+                kind: {"oldest_unserved_s": self.unserved.get(kind)} for kind in route_guard.CLASSES
+            },
+            "latency_windows": {
+                "600": {"count": self.samples if self.p95 else 0, "p50": 1.0, "p95": self.p95, "max": self.p95}
+            },
+        }
+        if self.runner_health_windows is not None:
+            status["runner_health_windows"] = self.runner_health_windows
+        if self.by_class is not None:
+            status["latency_windows_by_class"] = self.by_class
+        if self.admission:
+            if self.refusing:
+                self.refusal = (self.refusing, now - 1)
+            status["admission"] = {
+                "last_refusal": list(self.refusal) if self.refusal else None,
+                "refusals": {},
+                "blocked_until": {k: now + self.held[k] if k in self.held else 0.0 for k in route_guard.CLASSES},
+                "no_create_until": dict.fromkeys(route_guard.CLASSES, 0.0),
+            }
+        return status, None
+
+    def tick(self, seconds=15):
+        self.clock.advance(seconds)
+        self.guard.tick()
+
+    def run_for(self, seconds, step=15):
+        for _ in range(int(seconds // step)):
+            self.tick(step)
+
+    def routes_on(self):
+        return sorted(name for name, value in self.gh.vars.items() if name in ROUTES and value)
+
+    def flips(self):
+        path = self.tmp / "guard" / "flips.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def state(self):
+        return self.states[-1]
+
+    def arm(self):
+        """Healthy long enough for the configured routes to come on."""
+        self.tick(0)  # the first healthy observation opens the window
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+
+class DisabledTests(GuardCase):
+    def test_a_disabled_guard_never_contacts_github_and_never_writes(self):
+        self.guard.cfg.enabled = False
+        self.fcd = "fcd_unreachable"
+        self.run_for(3600)
+        self.assertEqual(self.gh.requests, [])
+        self.assertFalse(self.state()["enabled"])
+        self.assertEqual(self.flips(), [])
+
+
+class RestoreTests(GuardCase):
+    def test_routes_come_on_only_after_ten_unbroken_healthy_minutes(self):
+        self.tick(0)
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.gh.sets(), [])
+        self.tick()  # 600 s since the first healthy tick
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.gh.vars["RUNNER_LINUX_X64_SMALL"], SMALL)
+        [flip] = self.flips()
+        self.assertEqual((flip["direction"], flip["ok"]), ("on", True))
+        self.assertEqual(sorted(flip["changed"]), SMALL_ROUTES)
+
+    def test_only_the_configured_classes_come_on_and_medium_includes_the_slow_backend(self):
+        self.guard = self.make()
+        self.guard.cfg.classes = ("medium",)
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), MEDIUM_ROUTES)
+        self.assertEqual(set(self.gh.vars.values()), {MEDIUM})
+
+    def test_a_single_route_variable_comes_on_without_the_rest_of_its_class(self):
+        self.guard = self.make()
+        self.guard.cfg.classes = ("small", "RUNNER_LINUX_ARM_MEDIUM", "RUNNER_BACKEND_SLOW_ARM")
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(
+            self.routes_on(),
+            sorted(SMALL_ROUTES + ["RUNNER_BACKEND_SLOW_ARM", "RUNNER_LINUX_ARM_MEDIUM"]),
+        )
+        self.assertNotIn("RUNNER_LINUX_X64_MEDIUM", self.routes_on())  # the rest of medium stays on Blacksmith
+        self.assertEqual(self.gh.vars["RUNNER_LINUX_ARM_MEDIUM"], MEDIUM)  # a variable routes to its own class
+
+    def test_one_unhealthy_blip_restarts_the_ten_minutes(self):
+        self.tick(0)
+        self.run_for(450)
+        self.fcd = "fcd_degraded"
+        self.tick()  # shorter than the 60 s it takes to flip, but not healthy
+        self.fcd = None
+        self.tick()  # healthy again: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.run_for(15)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+    def test_enabled_with_no_classes_keeps_every_route_unset(self):
+        self.guard = self.make()
+        self.guard.cfg.classes = ()
+        self.run_for(1200)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.gh.sets(), [])
+
+
+class FlipOffTests(GuardCase):
+    def test_a_stopped_fcd_unsets_every_route_within_two_minutes_and_returns_after_ten_healthy(self):
+        self.arm()
+        self.gh.vars.update({name: SMALL for name in ALL_ROUTES})  # as if every route were on
+        self.guard.settled = None  # the guard did not set these
+        self.fcd = "fcd_unreachable"
+        started = self.clock()
+        while self.routes_on() and self.clock() - started < 120:
+            self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertLessEqual(self.clock() - started, 120)
+        self.assertGreaterEqual(self.clock() - started, 60)  # not before the 60 s of doubt
+        self.assertEqual(self.flips()[-1]["direction"], "off")
+        self.assertIn("fcd_unreachable", self.flips()[-1]["reasons"])
+        self.fcd = None
+        restarted = self.clock()
+        self.tick(0)  # healthy again: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertGreaterEqual(self.clock() - restarted, 600)
+
+    def test_a_service_blip_shorter_than_sixty_seconds_changes_nothing(self):
+        self.arm()
+        self.fcd = "fcd_unreachable"
+        self.run_for(45)
+        self.fcd = None
+        self.run_for(300)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(len(self.flips()), 1)
+
+    def test_a_down_scheduler_counts_the_same_as_a_down_fcd(self):
+        self.arm()
+        self.scheduler_down = True
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("scheduler_unreachable", self.flips()[-1]["reasons"])
+
+    def test_a_stale_reconcile_is_an_unhealthy_scheduler(self):
+        self.arm()
+        self.last_reconcile_age = 901
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("scheduler_reconcile_stale", self.flips()[-1]["reasons"])
+
+    def test_a_job_unserved_for_more_than_ninety_seconds_flips_at_once(self):
+        self.arm()
+        self.unserved = {"medium": 90.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # 90 s is not over 90 s
+        self.unserved = {"medium": 91.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertTrue(self.flips()[-1]["reasons"][0].startswith("queued_unserved:medium"))
+
+    def test_a_slow_p95_flips_at_once(self):
+        self.arm()
+        self.p95 = 30.0
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.p95 = 41.0
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertTrue(self.flips()[-1]["reasons"][0].startswith("slow_start:p95=41.0s"))
+
+    def test_a_slow_p95_needs_at_least_ten_samples_in_the_window(self):
+        self.arm()
+        self.p95 = 120.0
+        self.samples = 9
+        self.run_for(300)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # two slow jobs are not a trend
+        self.assertEqual(self.state()["reasons"], [])
+        self.samples = 10
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("n=10", self.flips()[-1]["reasons"][0])
+
+    def test_slow_starts_keep_the_routes_off_until_they_age_out_and_ten_minutes_pass(self):
+        self.arm()
+        self.p95 = 41.0
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.run_for(300)
+        self.p95 = None  # the scheduler's 10-minute window no longer holds them
+        self.tick(0)  # healthy again: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+    def test_a_status_the_guard_cannot_read_is_an_unhealthy_scheduler(self):
+        self.arm()
+        self.guard.scheduler_probe = lambda: ({"now": T0}, None)  # an older scheduler
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("scheduler_status_invalid", self.flips()[-1]["reasons"])
+
+    def test_a_probe_that_raises_is_an_unhealthy_server_not_a_dead_guard(self):
+        self.arm()
+
+        def explode():
+            raise RuntimeError("boom")
+
+        self.guard.fcd_probe = explode
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("guard_error:RuntimeError", self.flips()[-1]["reasons"])
+
+
+class MaintenanceHoldTests(GuardCase):
+    """#28008: a planned window holds CI on the server instead of sending it to Blacksmith."""
+
+    def hold(self, max_s=1800.0, reason="imgswap", started_at=None):
+        started = self.clock() if started_at is None else started_at
+        maintenance_hold.write(self.tmp, maintenance_hold.Hold(reason, started, max_s))
+
+    def logged(self, event):
+        return [c.kwargs for c in self.log.call_args_list if c.args and c.args[0] == event]
+
+    def test_a_stopped_scheduler_for_fifteen_minutes_keeps_every_route_and_logs_the_hold(self):
+        self.guard.cfg.classes = tuple(route_guard.CLASSES)  # all nine routes on
+        self.arm_all()
+        self.hold()
+        self.scheduler_down = True
+        self.tunnel_down = True  # the scheduler serves the public /health too
+        self.run_for(900)
+        self.assertEqual(self.routes_on(), sorted(ROUTES))
+        state = self.state()
+        self.assertEqual(state["desired"], "on")
+        self.assertEqual(state["maintenance_hold"]["status"], "active")
+        self.assertEqual(state["maintenance_hold"]["reason"], "imgswap")
+        self.assertIn("scheduler_unreachable", state["maintenance_hold"]["suppressed"])
+        self.assertIn("scheduler_unreachable", state["reasons"])  # the view stays honest
+        self.assertEqual([f["direction"] for f in self.flips()][-1], "maintenance_hold")
+        self.assertEqual(self.flips()[-1]["reasons"], ["maintenance_hold:imgswap"])
+        [suppressed] = self.logged("maintenance_hold")[1:]  # the start, then the one kept "off"
+        self.assertIn("scheduler_unreachable", suppressed["suppressed"])
+
+    def arm_all(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), sorted(ROUTES))
+
+    def test_every_reason_a_drain_causes_is_held(self):
+        cases = {
+            "queued_unserved": lambda: self.unserved.update(small=900.0),
+            "fcd_down": lambda: setattr(self, "fcd", "fcd_unreachable"),
+            "slow_start": lambda: setattr(self, "p95", 300.0),
+            "never_online": lambda: setattr(self, "runner_health_windows", {"300": {
+                k: {"runner_never_online": 9, "job_bound": 0} for k in route_guard.CLASSES}}),
+        }
+        for name, sick in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.arm()
+                self.hold()
+                sick()
+                self.run_for(600)
+                self.assertEqual(self.routes_on(), SMALL_ROUTES)
+                self.assertTrue(self.state()["maintenance_hold"]["suppressed"])
+
+    def test_an_expired_hold_lets_the_same_conditions_turn_the_routes_off_within_one_tick(self):
+        self.arm()
+        self.hold(max_s=900.0)
+        self.scheduler_down = True
+        expires = self.clock() + 900.0
+        while self.clock() + 15 < expires:
+            self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.tick()  # the first tick at or past expiry
+        self.assertGreaterEqual(self.clock(), expires)
+        self.assertEqual(self.routes_on(), [])
+        directions = [f["direction"] for f in self.flips()]
+        self.assertEqual(directions[-2:], ["maintenance_hold_expired", "off"])
+        self.assertIn("scheduler_unreachable", self.flips()[-1]["reasons"])
+        self.assertEqual(len(self.logged("maintenance_hold_expired")), 1)
+        self.assertEqual(self.state()["maintenance_hold"]["status"], "expired")
+
+    def test_a_missing_corrupt_or_over_ceiling_hold_never_suppresses_an_off(self):
+        files = {
+            "missing": None,
+            "corrupt": "{not json",
+            "not_an_object": "[]",
+            "over_ceiling": json.dumps({"reason": "imgswap", "started_at": T0, "max_s": 3601}),
+            "no_reason": json.dumps({"reason": "", "started_at": T0, "max_s": 600}),
+            "started_in_future": json.dumps({"reason": "imgswap", "started_at": T0 + 86400, "max_s": 600}),
+        }
+        for name, text in files.items():
+            with self.subTest(name):
+                self.setUp()
+                self.arm()
+                if text is not None:
+                    path = maintenance_hold.path(self.tmp)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                self.unserved = {"small": 120.0}
+                self.tick()
+                self.assertEqual(self.routes_on(), [])
+                self.assertEqual(self.flips()[-1]["direction"], "off")
+                hold = self.state()["maintenance_hold"]
+                self.assertEqual(hold and hold["status"], None if text is None else "invalid")
+
+    def test_a_hold_puts_routes_that_are_off_back_on_at_once(self):
+        self.arm()
+        self.fcd = "fcd_unreachable"
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.hold()
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        on = self.flips()[-1]
+        self.assertEqual((on["direction"], on["ok"], on["reasons"]), ("on", True, ["maintenance_hold:imgswap"]))
+
+    def test_a_guard_restarted_during_a_hold_reads_it_on_its_first_tick(self):
+        self.arm()
+        self.hold()
+        self.scheduler_down = True
+        self.guard = self.make()  # a restart: nothing remembered but the files
+        self.run_for(300)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.state()["desired"], "on")
+
+    def test_release_returns_to_normal_failover_and_is_recorded(self):
+        self.arm()
+        self.hold()
+        self.scheduler_down = True
+        self.run_for(300)
+        maintenance_hold.path(self.tmp).unlink()
+        self.tick()
+        self.assertEqual(self.routes_on(), [])  # down well over 60 s: off on the first tick without the hold
+        self.assertEqual([f["direction"] for f in self.flips()][-2:], ["maintenance_hold_released", "off"])
+        self.assertIsNone(self.state()["maintenance_hold"])
+
+
+class NeverOnlineTests(GuardCase):
+    def test_repeated_never_online_runners_flip_off_at_once_and_restore_after_a_healthy_window(self):
+        self.guard.cfg.restore_after_s = 30.0
+        self.arm()
+        self.runner_health_windows = runner_health_windows(small=(6, 0))
+        self.tick(0)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.state()["desired"], "off")
+        self.assertEqual(self.state()["reasons"], ["runners_never_online:small:n=6"])
+        self.assertEqual(self.flips()[-1]["reasons"], ["runners_never_online:small:n=6"])
+        self.run_for(30)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIsNone(self.state()["healthy_since"])
+        self.runner_health_windows = runner_health_windows()  # the scheduler's window has cleared
+        self.tick(0)
+        self.tick(29)
+        self.assertEqual(self.routes_on(), [])
+        self.tick(1)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+    def test_one_never_online_runner_followed_by_a_bound_job_keeps_routes_healthy(self):
+        self.arm()
+        self.runner_health_windows = runner_health_windows(small=(1, 0))
+        self.tick()
+        self.runner_health_windows = runner_health_windows(small=(1, 1))
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertEqual(self.state()["desired"], "on")
+
+
+class TunnelTests(GuardCase):
+    """The tunnel carries the webhooks, and the off-host guard watches it: a dead tunnel
+    on a healthy host must turn the routes off here too, or the two guards would undo
+    each other every few minutes."""
+
+    def test_a_dead_tunnel_on_a_healthy_host_turns_routes_off_once_and_they_stay_off(self):
+        self.arm()
+        sets = len(self.gh.sets())
+        self.tunnel_down = True
+        self.run_for(45)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # 60 s of doubt first
+        self.run_for(30)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["tunnel_unhealthy:unreachable:530"])
+        self.run_for(3 * 3600)  # three hours of tunnel outage, scheduler and fcd fine
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(len(self.gh.sets()), sets)  # never set again
+        self.assertEqual([f["direction"] for f in self.flips()], ["on", "off"])
+
+    def test_no_flap_when_the_off_host_guard_unsets_first(self):
+        self.arm()
+        self.tunnel_down = True
+        self.run_for(30)  # the server guard has not decided yet
+        for name in SMALL_ROUTES:
+            del self.gh.vars[name]  # the off-host guard, after its two stale runs
+        sets = len(self.gh.sets())
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(len(self.gh.sets()), sets)
+        self.assertEqual([f["direction"] for f in self.flips()], ["on", "off"])
+        self.assertTrue(self.flips()[-1]["reasons"][0].startswith(("external_change", "tunnel_unhealthy")))
+
+    def test_routes_return_only_after_the_tunnel_has_been_healthy_for_ten_minutes(self):
+        self.arm()
+        self.tunnel_down = True
+        self.run_for(900)
+        self.assertEqual(self.routes_on(), [])
+        self.tunnel_down = False
+        self.tick(0)  # recovered: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual([f["direction"] for f in self.flips()], ["on", "off", "on"])
+
+    def test_a_stale_public_heartbeat_counts_like_an_unreachable_tunnel(self):
+        self.arm()
+        self.guard.public_probe = lambda: (True, "heartbeat_age=400s")
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["tunnel_unhealthy:heartbeat_age=400s"])
+
+    def test_the_default_probe_is_one_attempt_at_the_public_url_with_the_probe_timeout(self):
+        guard = route_guard.Guard(self.guard.cfg, route_guard.Variables("o/r", Token(), self.gh, routes=ROUTES))
+        guard.cfg.public_url = "https://tunnel.example"
+        with mock.patch.object(route_guard, "offhost_probe", return_value=(False, "heartbeat_age=1s")) as probe:
+            self.assertEqual(guard.public_probe(), (False, "heartbeat_age=1s"))
+        probe.assert_called_once_with(
+            "https://tunnel.example", route_guard.HEARTBEAT_MAX_AGE_S, attempts=1, timeout=guard.cfg.probe_timeout_s,
+            user_agent=ci_names.DEFAULT.user_agent,
+        )
+
+    def test_without_a_public_url_the_public_health_is_not_probed_and_the_routes_come_on(self):
+        # Negative: no public_url in the config is "not probed", never a probe of some other deployment's URL.
+        self.guard.cfg.public_url = None
+        self.guard.public_probe = route_guard.Guard(self.guard.cfg, self.guard.variables).public_probe
+        with mock.patch.object(route_guard, "fetch") as fetch:
+            self.arm()
+            self.assertEqual(self.guard.public_probe(), (False, "not_probed"))
+        fetch.assert_not_called()
+
+
+class FailSafeTests(GuardCase):
+    def test_a_guard_that_cannot_reach_github_never_turns_routes_on(self):
+        self.gh.down = True
+        self.run_for(1800)  # 30 healthy minutes
+        self.assertEqual(self.gh.sets(), [])
+        self.assertEqual(self.gh.writes(), [])
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.state()["permission"], "error")
+        self.assertTrue(self.state()["pending"])
+        self.assertEqual([f["ok"] for f in self.flips()], [False])  # said once, not 120 times
+
+    def test_the_routes_come_on_once_github_answers_again(self):
+        self.gh.down = True
+        self.run_for(900)
+        self.gh.down = False
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual([f["ok"] for f in self.flips()], [False, True])
+
+    def test_a_missing_permission_is_reported_and_nothing_is_written(self):
+        self.gh.forbidden = True
+        self.run_for(1200)
+        self.assertEqual(self.gh.writes(), [])
+        state = self.state()
+        self.assertEqual(state["permission"], "forbidden")
+        self.assertIn("Resource not accessible", state["error"])
+
+    def test_a_credential_that_cannot_be_read_counts_as_github_unreachable(self):
+        class Broken:
+            def get(self):
+                raise OSError("token file gone")
+
+        self.guard.variables.credential = Broken()
+        self.run_for(1200)
+        self.assertEqual(self.gh.requests, [])
+        self.assertEqual(self.state()["permission"], "error")
+        self.assertEqual(self.routes_on(), [])
+
+    def test_off_still_goes_through_when_github_comes_back_after_an_outage(self):
+        self.arm()
+        self.fcd = "fcd_unreachable"
+        self.gh.down = True
+        self.run_for(300)  # decided at 60 s, but GitHub never answered
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.gh.down = False
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_a_write_github_acknowledges_but_does_not_apply_is_not_a_completed_flip(self):
+        self.gh.lost_writes = {"RUNNER_LINUX_X64_SMALL"}
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), ["RUNNER_LINUX_ARM_SMALL"])
+        self.assertIn("RUNNER_LINUX_X64_SMALL: readback None", self.state()["error"])
+        self.assertEqual([f["ok"] for f in self.flips()], [False])
+        self.gh.lost_writes = set()
+        self.tick()  # retried, then confirmed
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual([f["ok"] for f in self.flips()], [False, True])
+
+
+class ReleaseCliRouteTests(GuardCase):
+    NAME = "RUNNER_RELEASE_CLI_LINUX_ARM64"
+
+    def test_a_set_release_cli_route_is_unset_when_unhealthy_and_restored_exactly_when_healthy(self):
+        for classes in (("small", "medium"), ("small", self.NAME)):
+            with self.subTest(classes=classes):
+                self.gh = FakeGithub({self.NAME: MEDIUM})  # set by hand before the guard knew it
+                self.guard = self.make(classes=classes)
+                self.tick(0)
+                self.assertEqual(self.gh.writes(), [])  # a starting guard only looks
+                self.fcd = "fcd_unreachable"
+                self.run_for(120)
+                self.assertNotIn(self.NAME, self.gh.vars)
+                self.assertIn(self.NAME, self.flips()[-1]["changed"])
+                self.fcd = None
+                self.tick(0)
+                self.run_for(600)
+                self.assertEqual(self.gh.vars[self.NAME], MEDIUM)
+
+    def test_a_config_that_does_not_name_the_route_moves_it_to_hosted_once_healthy(self):
+        # A guard brings only its configured routes to the server, so a classes list without
+        # `medium` or this name sends the release CLI back to hosted ubuntu-24.04-arm.
+        self.gh = FakeGithub({self.NAME: MEDIUM})
+        self.guard = self.make(classes=("small", "RUNNER_LINUX_X64_MEDIUM"))
+        self.tick(0)
+        self.run_for(585)
+        self.assertEqual(self.gh.vars[self.NAME], MEDIUM)  # untouched before the first decision
+        self.tick()
+        self.assertNotIn(self.NAME, self.gh.vars)
+
+
+class IdempotenceTests(GuardCase):
+    def test_a_settled_guard_reads_but_does_not_write(self):
+        self.arm()
+        before = len(self.gh.writes())
+        self.run_for(300)
+        self.assertEqual(len(self.gh.writes()), before)
+        self.assertEqual(len(self.flips()), 1)
+
+    def test_a_route_set_by_hand_while_off_is_unset_again(self):
+        self.fcd = "fcd_unreachable"
+        self.run_for(75)
+        self.gh.vars["RUNNER_LINUX_X64_LARGE"] = MEDIUM
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_routes_beyond_the_first_page_of_variables_are_found(self):
+        self.gh = FakeGithub({name: SMALL for name in ALL_ROUTES}, filler=70)
+        self.guard = self.make()
+        self.fcd = "fcd_unreachable"
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(sum(1 for n in self.gh.vars if n.startswith("OTHER_")), 70)  # untouched
+
+    def test_other_variables_are_never_written(self):
+        self.gh = FakeGithub({"RUNNER_CI_CONTROL_ARM64": "[]"}, filler=3)
+        self.guard = self.make()
+        self.arm()
+        self.fcd = "fcd_unreachable"
+        self.run_for(75)
+        self.assertEqual(self.gh.vars["RUNNER_CI_CONTROL_ARM64"], "[]")
+        self.assertTrue(all(w[1].lstrip("/") in ROUTES or w[1] == "/" for w in self.gh.writes()))
+
+
+class ExternalChangeTests(GuardCase):
+    def test_routes_unset_by_someone_else_are_left_off_until_ten_healthy_minutes_pass(self):
+        self.arm()
+        del self.gh.vars["RUNNER_LINUX_X64_SMALL"]  # the off-host guard, or a person
+        sets = len(self.gh.sets())
+        self.tick()
+        self.assertEqual(len(self.gh.sets()), sets)  # not fought
+        self.assertEqual(self.routes_on(), [])  # the other one is unset too: off means all
+        self.assertEqual(self.flips()[-1]["reasons"], ["external_change:RUNNER_LINUX_X64_SMALL"])
+        self.run_for(570)
+        self.assertEqual(self.routes_on(), [])
+        self.run_for(30)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+    def test_a_changed_class_list_is_a_config_change_not_an_external_one(self):
+        self.arm()
+        self.guard.cfg.classes = ("small", "large")
+        self.tick()
+        self.assertEqual(
+            self.routes_on(),
+            sorted(SMALL_ROUTES + ["RUNNER_LINUX_ARM_LARGE", "RUNNER_LINUX_X64_LARGE"]),
+        )
+        self.assertEqual([f["direction"] for f in self.flips()], ["on"])
+
+
+class CapacityCase(GuardCase):
+    """Small and medium are on the server and its scheduler reports admission."""
+
+    def setUp(self):
+        super().setUp()
+        self.guard.cfg.classes = ("small", "medium")
+        self.admission = True
+
+    def arm_both(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def fill(self, kind="medium", age=120.0, reason="slice_growth"):
+        """The server has no room: a job of `kind` has waited, and every pass refuses its VM."""
+        self.unserved = {kind: age}
+        self.refusing = reason
+
+    def drain(self):
+        """Room again: no job waits and nothing is refused any more (the last refusal stays on record)."""
+        self.unserved, self.refusing = {}, None
+
+    def capacity_flips(self):
+        return [f for f in self.flips() if f.get("classes")]
+
+    def fresh(self):
+        self.gh = FakeGithub()
+        shutil.rmtree(self.tmp / "guard", ignore_errors=True)
+        self.states.clear()
+        self.drain()
+        self.refusal, self.held, self.p95, self.fcd = None, {}, None, None
+        self.guard = self.make()
+        self.guard.cfg.classes = ("small", "medium")
+
+
+class FullClassTests(CapacityCase):
+    def test_a_full_medium_class_keeps_every_route(self):
+        self.arm_both()
+        healthy_since = self.state()["healthy_since"]
+        writes = len(self.gh.writes())
+        self.fill("medium", 91.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(len(self.gh.writes()), writes)
+        self.assertEqual(self.capacity_flips(), [])
+        state = self.state()
+        self.assertEqual(state["full"], {"medium": "queued_unserved:medium:91s"})
+        self.assertEqual((state["desired"], state["healthy"], state["reasons"]), ("on", True, []))
+        self.assertEqual(state["healthy_since"], healthy_since)
+
+    def test_a_class_is_full_only_over_the_threshold(self):
+        self.arm_both()
+        self.fill("medium", 90.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))  # 90 s is not over 90 s
+        self.assertEqual(self.state()["full"], {})
+
+    def test_a_refusal_alone_marks_no_class_full(self):
+        self.arm_both()
+        self.refusing = "slice_growth"  # the scheduler is refusing, but no job has waited
+        self.unserved = {"medium": 60.0, "small": 10.0}  # waiting, not for long
+        self.run_for(120)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.capacity_flips(), [])
+
+    def test_only_the_class_with_the_waiting_job_is_full(self):
+        self.arm_both()
+        self.fill("small", 100.0)
+        self.unserved["medium"] = 20.0
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(list(self.state()["full"]), ["small"])
+
+    def test_two_full_classes_are_reported_without_a_flip(self):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.unserved["small"] = 95.0
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.capacity_flips(), [])
+        self.assertEqual(sorted(self.state()["full"]), ["medium", "small"])
+        self.assertEqual(self.state()["desired"], "on")
+
+    def test_a_class_that_is_not_on_the_server_is_not_reported_full(self):
+        self.arm_both()
+        self.fill("large", 200.0)
+        self.run_for(60)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual((self.state()["full"], self.state()["reasons"]), ({}, []))
+        self.assertEqual(self.capacity_flips(), [])
+
+    def test_a_full_class_keeps_its_single_configured_route(self):
+        self.guard.cfg.classes = ("small", "RUNNER_LINUX_ARM_MEDIUM")
+        self.tick(0)
+        self.run_for(600)
+        expected = sorted(SMALL_ROUTES + ["RUNNER_LINUX_ARM_MEDIUM"])
+        self.assertEqual(self.routes_on(), expected)
+        self.fill("medium", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), expected)
+        self.assertEqual(list(self.state()["full"]), ["medium"])
+        self.assertEqual(self.capacity_flips(), [])
+
+    def test_every_resource_refusal_is_room_and_nothing_else_is(self):
+        for reason, is_room in (
+            ("slice_growth", True), ("slice_high", True), ("available_memory", True),
+            ("memory_pressure", True), ("cpu_pressure", True),
+            ("slice_max", True), ("cpu_idle", True), ("io_pressure", True), ("disk_write", True),
+            ("memory_start_budget", True), ("settle", True),
+            ("starting_limit", False), ("unknown_metrics", False), ("stale_metrics", False),
+            ("unknown_forecast", False), ("disk_capacity_unknown", False), ("dynamic_error", False),
+            ("something_new", False),
+        ):  # fmt: skip
+            with self.subTest(reason):
+                self.fresh()
+                self.arm_both()
+                self.fill("medium", 100.0, reason)
+                self.tick()
+                if is_room:
+                    self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+                    expected = "queued_unserved:medium:100s"
+                    if reason in route_guard.DYNAMIC_CAPACITY_REFUSALS:
+                        expected += f":{reason}"
+                    self.assertEqual(self.state()["full"], {"medium": expected})
+                    self.assertEqual(self.state()["capacity"], [expected])
+                    self.assertEqual(self.capacity_flips(), [])
+                else:
+                    self.assertEqual(self.routes_on(), [])
+                    self.assertEqual(self.state()["full"], {})
+                    self.assertTrue(self.flips()[-1]["reasons"][0].startswith("queued_unserved:medium"))
+
+
+class FullBacklogTests(GuardCase):
+    """A full class keeps its routes and its jobs wait on the server.
+    The status is the live scheduler's, with `last_capacity_refusal` kept apart from pacing."""
+
+    def setUp(self):
+        super().setUp()
+        self.guard.cfg.classes = ("small", "medium")
+        self.admission = True
+        self.capacity_refusal = None
+
+    def probe_scheduler(self):
+        status, reason = super().probe_scheduler()
+        if status is not None and "admission" in status:
+            if self.refusing in set(route_guard.CAPACITY_REFUSALS) - {"settle"}:
+                self.capacity_refusal = (self.refusing, self.clock() - 1)
+            status["admission"]["last_capacity_refusal"] = self.capacity_refusal
+        return status, reason
+
+    def arm_both(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_leftover_capacity_spill_true_warns_and_never_unsets_a_full_class(self):
+        path = self.tmp / "config.json"
+        path.write_text(json.dumps({
+            "repositories": ["o/r"], "github_app": {},
+            "route_guard": {"enabled": True, "classes": ["small", "medium"], "capacity_spill": True,
+                            "route_variables": ROUTES},
+        }))
+        self.guard.cfg = route_guard.load_config(path, env={}, root=self.tmp)
+        self.log.assert_called_once_with(
+            "warning", message="route_guard.capacity_spill is retired and ignored; full classes keep their routes"
+        )
+        self.arm_both()
+        writes = len(self.gh.writes())
+        self.unserved, self.refusing = {"medium": 3600.0}, "memory_start_budget"
+        self.tick()
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.state()["full"], {"medium": "queued_unserved:medium:3600s:memory_start_budget"})
+        self.assertEqual(len(self.gh.writes()), writes)
+        self.assertEqual(self.capacity_flips(), [])
+
+    def test_a_full_class_keeps_every_route_for_as_long_as_its_queue_waits(self):
+        self.arm_both()
+        healthy_since = self.state()["healthy_since"]
+        writes = len(self.gh.writes())
+        self.unserved, self.refusing = {"medium": 95.0}, "disk_write"
+        self.tick()
+        self.assertEqual(self.state()["full"], {"medium": "queued_unserved:medium:95s:disk_write"})
+        self.refusing = "settle"  # later passes only pace starts: the resource refusal ages out
+        for age in range(110, 3600, 15):  # an hour of backlog never changes routing
+            self.unserved = {"medium": float(age)}
+            self.tick()
+        state = self.state()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(len(self.gh.writes()), writes)  # nothing was unset, nothing set again
+        self.assertEqual((state["desired"], state["reasons"]), ("on", []))
+        self.assertEqual(list(state["full"]), ["medium"])
+        self.assertEqual(state["healthy_since"], healthy_since)  # being full is not ill health
+        self.assertEqual(self.capacity_flips(), [])
+        self.unserved = {}
+        self.run_for(self.guard.cfg.capacity_restore_s - 15)
+        self.assertEqual(list(self.state()["full"]), ["medium"])  # one empty view is not a drain
+        self.tick()
+        self.assertEqual(self.state()["full"], {})  # known only until the queue has stayed drained
+
+    def capacity_flips(self):
+        return [f for f in self.flips() if f.get("classes")]
+
+    def test_a_dead_fcd_still_unsets_every_route_while_a_class_is_full(self):
+        self.arm_both()
+        self.unserved, self.refusing = {"medium": 95.0}, "available_memory"
+        self.tick()
+        self.fcd = "fcd_unreachable"
+        self.run_for(45)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.run_for(30)
+        self.assertEqual(self.routes_on(), [])  # the failover to Blacksmith is unchanged
+        self.assertEqual(self.flips()[-1]["reasons"], ["fcd_unreachable"])
+        self.assertEqual(list(self.state()["full"]), ["medium"])  # still waiting for room, not the cause
+
+    def test_a_waiting_job_with_no_refusal_for_room_is_still_ill_health(self):
+        self.arm_both()
+        self.unserved = {"medium": 95.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["queued_unserved:medium:95s"])
+
+    def paced_backlog_then_restart(self, gap, unserved_after=None):
+        """Medium is full on a disk_write refusal, later passes only pace, and the guard process is replaced
+        `gap` seconds after its last tick, with the backlog still waiting and its refusal long past."""
+        del self.guard.save_state  # the real writer: a restart reads state.json
+        self.arm_both()
+        self.unserved, self.refusing = {"medium": 95.0}, "disk_write"
+        self.tick()
+        self.refusing = "settle"
+        self.unserved = {"medium": 230.0}
+        self.run_for(135)
+        self.assertEqual(list(self.guard.full), ["medium"])
+        writes = len(self.gh.writes())
+        if unserved_after is not None:
+            self.unserved = unserved_after
+        self.clock.advance(gap)
+        self.guard = self.make(classes=("small", "medium"))
+        del self.guard.save_state
+        self.tick()
+        return writes
+
+    def saved_state(self):
+        return json.loads((self.tmp / "guard" / "state.json").read_text())
+
+    def test_a_restarted_guard_still_knows_a_backlog_it_saw_moments_before(self):
+        writes = self.paced_backlog_then_restart(gap=30)
+        state = self.saved_state()
+        self.assertEqual((state["reasons"], list(state["full"])), ([], ["medium"]))
+        self.assertEqual(len(self.gh.writes()), writes)  # nothing unset
+        self.assertEqual([f for f in self.flips() if f["direction"] == "off"], [])
+
+    def test_a_reloaded_backlog_that_never_comes_back_is_forgotten_after_the_quiet_window(self):
+        self.paced_backlog_then_restart(gap=30, unserved_after={})  # drained while the guard was down
+        self.run_for(self.guard.cfg.capacity_restore_s - 30)
+        self.assertEqual(list(self.saved_state()["full"]), ["medium"])
+        self.tick()
+        self.assertEqual(self.saved_state()["full"], {})
+
+    def test_a_restart_long_after_the_last_state_trusts_none_of_it(self):
+        self.paced_backlog_then_restart(gap=self.guard.cfg.capacity_restore_s + 15)
+        self.assertEqual(self.saved_state()["reasons"], ["queued_unserved:medium:230s"])
+        self.assertEqual(self.routes_on(), [])  # a stale backlog is health, as before the restart rule
+
+    def test_a_backlog_known_before_the_guard_was_disabled_explains_nothing_after(self):
+        self.arm_both()
+        self.unserved, self.refusing = {"medium": 95.0}, "disk_write"
+        self.tick()
+        self.guard.cfg.enabled = False
+        self.tick()
+        self.assertEqual(self.state()["full"], {})
+        self.guard.cfg.enabled = True
+        self.refusing = "starting_limit"  # not room: VMs slow to boot
+        self.unserved = {"medium": 200.0}
+        self.tick()
+        self.assertEqual(self.state()["reasons"], ["queued_unserved:medium:200s"])
+        self.assertEqual(self.routes_on(), [])
+
+    def test_a_backlog_that_vanishes_for_one_view_is_still_capacity_when_it_returns(self):
+        """A scheduler restart answers with an empty queue until its first reconcile, then the same jobs return."""
+        self.arm_both()
+        self.unserved, self.refusing = {"medium": 95.0}, "disk_write"
+        self.tick()
+        self.refusing, self.unserved = "settle", {"medium": 230.0}
+        self.run_for(135)  # the resource refusal is now long past; only pacing since
+        writes = len(self.gh.writes())
+        self.unserved = {}
+        self.tick()
+        self.unserved = {"medium": 260.0}
+        self.tick()
+        self.assertEqual((self.state()["reasons"], list(self.state()["full"])), ([], ["medium"]))
+        self.assertEqual(len(self.gh.writes()), writes)
+
+    def test_a_state_file_that_cannot_be_trusted_restores_no_backlog(self):
+        path = self.tmp / "guard" / "state.json"
+        path.parent.mkdir()
+        now = self.clock()
+        good = {"at": now - 10, "full": {"medium": "queued_unserved:medium:95s:disk_write"}}
+        for state in ({**good, "at": now + 5}, {**good, "at": True}, {**good, "at": "now"},
+                      {**good, "full": {"medium": 7}}, {**good, "full": ["medium"]}, {"full": good["full"]}):
+            with self.subTest(state=state):
+                path.write_text(json.dumps(state))
+                self.assertEqual(self.make(classes=("small", "medium")).full, {})
+        path.write_text(json.dumps(good))
+        self.assertEqual(self.make(classes=("small",)).full, {})  # a class no longer on the server
+        self.assertEqual(list(self.make(classes=("small", "medium")).full), ["medium"])
+
+    def test_a_class_taken_off_the_server_is_not_full(self):
+        self.arm_both()
+        self.unserved, self.refusing = {"medium": 95.0}, "disk_write"
+        self.tick()
+        self.guard.cfg.classes = ("small",)
+        self.tick()
+        self.assertEqual(self.state()["full"], {})
+
+
+class QueueWaitTests(GuardCase):
+    def by_class_windows(self, medium_p90):
+        empty = {"count": 0, "p50": None, "p90": None, "max": None}
+        window = {kind: dict(empty) for kind in route_guard.CLASSES}
+        window["medium"] = {"count": 12, "p50": 40.0, "p90": medium_p90, "max": medium_p90 + 5}
+        return {"600": window, "900": window, "86400": window}
+
+    def queue_wait_logs(self):
+        return [c.kwargs for c in self.log.call_args_list if c.args == ("queue_wait",)]
+
+    def test_the_per_class_wait_goes_to_the_state_and_to_journald_every_five_minutes(self):
+        self.by_class = self.by_class_windows(300.0)
+        self.tick(0)
+        self.assertEqual(self.state()["queue_wait"], self.by_class)
+        [first] = self.queue_wait_logs()
+        self.assertEqual(first, {"windows": self.by_class, "full": []})
+        self.run_for(285)
+        self.assertEqual(len(self.queue_wait_logs()), 1)
+        self.by_class = self.by_class_windows(480.0)
+        self.tick()
+        logs = self.queue_wait_logs()
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(logs[-1]["windows"]["600"]["medium"]["p90"], 480.0)
+
+    def test_an_older_scheduler_without_the_figure_is_reported_as_none_and_logs_nothing(self):
+        self.tick(0)
+        self.run_for(600)
+        self.assertIsNone(self.state()["queue_wait"])
+        self.assertEqual(self.queue_wait_logs(), [])
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # and routing is unaffected
+
+
+class FastLaneTests(CapacityCase):
+    """The fast lane's route belongs to the guard like the others: `fast` is a class, health unsets it
+    with the rest, and a full lane keeps its route."""
+
+    def setUp(self):
+        super().setUp()
+        self.guard.cfg.classes = ("small", "fast")
+
+    def arm_fast(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
+
+    def test_the_fast_route_comes_on_only_when_fast_is_a_configured_class_and_holds_the_fast_labels(self):
+        self.guard.cfg.classes = ("small",)
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # off until the Orchestrator adds `fast`
+        self.guard.cfg.classes = ("small", "fast")
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
+        self.assertEqual(self.gh.vars["RUNNER_LINUX_X64_FAST"], FAST)
+        self.assertEqual(self.gh.vars["RUNNER_LINUX_X64_SMALL"], SMALL)  # and small keeps its own
+
+    def test_removing_fast_from_the_classes_unsets_only_its_route(self):
+        self.arm_fast()
+        self.guard.cfg.classes = ("small",)  # the rollback
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+
+    def test_a_health_failure_unsets_the_fast_route_with_the_others_and_it_returns_after_ten_healthy_minutes(self):
+        self.arm_fast()
+        self.fcd = "fcd_unreachable"
+        started = self.clock()
+        while self.routes_on() and self.clock() - started < 120:
+            self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertGreaterEqual(self.clock() - started, 60)
+        self.assertIn("RUNNER_LINUX_X64_FAST", self.flips()[-1]["changed"])
+        self.fcd = None
+        self.tick(0)
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
+
+    def test_a_job_unserved_in_the_fast_lane_with_no_refusal_is_a_health_reason_that_unsets_every_route(self):
+        self.arm_fast()
+        self.unserved = {"fast": 95.0}  # waiting, and the server is not out of room
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["queued_unserved:fast:95s"])
+
+    def test_a_full_fast_lane_keeps_its_route_through_the_quiet_window(self):
+        self.arm_fast()
+        self.fill("fast", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
+        self.assertEqual(self.state()["full"], {"fast": "queued_unserved:fast:100s"})
+        self.assertEqual(self.capacity_flips(), [])
+        self.drain()
+        self.run_for(105)
+        self.assertEqual(list(self.state()["full"]), ["fast"])
+        self.tick()
+        self.assertEqual(self.state()["full"], {})
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
+
+    def test_a_full_small_class_leaves_the_fast_route_alone(self):
+        self.arm_fast()
+        self.fill("small", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))  # both full and fast routes stay set
+        self.assertEqual(list(self.state()["full"]), ["small"])
+
+    def test_the_fast_route_alone_can_be_the_stage(self):
+        self.guard.cfg.classes = ("RUNNER_LINUX_X64_FAST",)
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), FAST_ROUTES)
+        self.fill("fast", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), FAST_ROUTES)
+        self.assertEqual(list(self.state()["full"]), ["fast"])
+
+
+class NotCapacityTests(CapacityCase):
+    """What is not provably a full server unsets every route and waits ten healthy minutes, as before."""
+
+    def assert_all_off_then_ten_minutes(self):
+        self.arm_both()
+        self.unserved = {"medium": 120.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.state()["full"], {})
+        self.assertEqual(self.flips()[-1]["direction"], "off")
+        self.assertTrue(self.flips()[-1]["reasons"][0].startswith("queued_unserved:medium"))
+        self.assertNotIn("classes", self.flips()[-1])  # every route, not a class
+        self.drain()
+        self.refusal = None
+        self.tick(0)  # healthy again: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_a_status_without_the_admission_fields_behaves_exactly_as_today(self):
+        self.admission = False
+        self.assert_all_off_then_ten_minutes()
+
+    def test_an_admission_block_missing_a_field_or_malformed_is_unknown_capacity(self):
+        original = self.probe_scheduler
+        breakages = {
+            "no last_refusal": lambda a: a.pop("last_refusal"),
+            "no blocked_until": lambda a: a.pop("blocked_until"),
+            "no no_create_until": lambda a: a.pop("no_create_until"),
+            "last_refusal a string": lambda a: a.update(last_refusal="slice_growth"),
+            "last_refusal with no time": lambda a: a.update(last_refusal=["slice_growth"]),
+            "blocked_until missing a class": lambda a: a["blocked_until"].pop("large"),
+            "blocked_until not numbers": lambda a: a.update(blocked_until=dict.fromkeys(route_guard.CLASSES, "soon")),
+        }  # fmt: skip
+        for name, break_it in breakages.items():
+            with self.subTest(name):
+                self.fresh()
+                self.refusing = "slice_growth"
+
+                def probe(break_it=break_it):
+                    status, reason = original()
+                    break_it(status["admission"])
+                    return status, reason
+
+                self.guard.scheduler_probe = probe
+                self.assert_all_off_then_ten_minutes()
+
+    def test_a_scheduler_that_never_refused_has_no_full_class(self):
+        self.refusal = None
+        self.assert_all_off_then_ten_minutes()
+
+    def test_a_refusal_older_than_two_ticks_is_not_a_full_class(self):
+        self.arm_both()
+        self.refusal = ("slice_growth", self.clock() - 31)
+        self.unserved = {"medium": 120.0}
+        self.tick(0)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.state()["full"], {})
+
+    def test_a_refusal_two_ticks_old_still_counts(self):
+        self.arm_both()
+        self.refusal = ("slice_growth", self.clock() - 30)
+        self.unserved = {"medium": 120.0}
+        self.tick(0)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_a_class_the_scheduler_holds_off_after_failures_is_unhealthy_not_full(self):
+        self.held = {"medium": 20.0}  # blocked_until: serve, mint or assign failed
+        self.refusing = "slice_growth"
+        self.assert_all_off_then_ten_minutes()
+
+
+class CapacitySignalTests(CapacityCase):
+    """New scheduler status keeps resource refusals separate from pacing."""
+
+    def setUp(self):
+        super().setUp()
+        self.capacity_refusal = None
+
+    def probe_scheduler(self):
+        status, reason = super().probe_scheduler()
+        if status is not None and "admission" in status:
+            if self.refusing in set(route_guard.CAPACITY_REFUSALS) - {"settle"}:
+                self.capacity_refusal = (self.refusing, self.clock() - 1)
+            status["admission"]["last_capacity_refusal"] = self.capacity_refusal
+        return status, reason
+
+    def test_1328_settle_cannot_mask_disk_write_60_seconds_ago_at_p95_770(self):
+        self.arm_both()
+        self.capacity_refusal = ("disk_write", self.clock() - 60)
+        self.refusing, self.p95, self.samples = "settle", 770.0, 76
+        self.tick(0)
+        self.assertEqual(self.guard.desired, "on")
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertEqual(self.state()["capacity"], ["slow_start:p95=770.0s:n=76"])
+
+    def test_recent_resource_refusal_masked_by_settle_marks_only_waiting_class_full(self):
+        self.arm_both()
+        self.capacity_refusal = ("disk_write", self.clock() - 1)
+        self.refusing, self.unserved = "settle", {"medium": 100.0}
+        self.tick(0)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.guard.full, {"medium": "queued_unserved:medium:100s:disk_write"})
+
+    def test_high_p95_without_capacity_in_wait_span_still_unsets_all_routes(self):
+        for age in (None, 1371, 3 * 3600):  # 600-second window + p95 770
+            with self.subTest(capacity_age=age):
+                self.fresh()
+                self.arm_both()
+                self.capacity_refusal = ("disk_write", self.clock() - age) if age is not None else None
+                self.refusing, self.p95, self.samples = "settle", 770.0, 76
+                self.tick(0)
+                self.assertEqual(self.routes_on(), [])
+                self.assertEqual(self.state()["reasons"], ["slow_start:p95=770.0s:n=76"])
+                self.assertNotIn("classes", self.flips()[-1])
+
+    def test_1530_drained_classes_and_605_second_old_refusal_explain_p95_1031(self):
+        self.clock.t = 1793372400.0  # October 30, 15:00 UTC
+        self.guard.cfg.classes = ("small", "medium", "large")
+        self.tick(0)
+        self.run_for(600)
+        self.clock.t = 1793373300.0  # 15:15: all three classes wait for room
+        self.refusing = "slice_high"
+        self.unserved = dict.fromkeys(self.guard.cfg.classes, 120.0)
+        self.tick(0)
+        self.assertEqual(set(self.guard.full), {"small", "medium", "large"})
+        self.refusing, self.unserved = None, {}
+        self.capacity_refusal = ("slice_high", 1793373598.73)
+        self.clock.t = 1793373720.0  # 15:22: all drained
+        self.tick(0)
+        self.assertEqual(self.guard.full, {})
+        since = self.guard.healthy_since
+        self.clock.t = 1793374203.73  # 15:30:03, refusal now 605 seconds old
+        self.p95, self.samples = 1031.0, 20
+        self.tick(0)
+        self.assertEqual(self.guard.desired, "on")
+        want = route_guard.wanted("on", self.guard.cfg.classes, ROUTES, LABEL_PREFIX)
+        self.assertEqual(self.routes_on(), sorted(n for n, v in want.items() if v))
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertEqual(self.state()["capacity"], ["slow_start:p95=1031.0s:n=20"])
+        self.assertEqual(self.guard.healthy_since, since)
+        self.assertEqual(len([f for f in self.flips() if not f.get("classes")]), 1)  # arming only
+
+    def test_resource_refusal_wait_span_includes_boundary_but_not_settle(self):
+        for resource, age, capacity in (("slice_high", 1631, True), ("disk_write", 1631.01, False),
+                                        ("settle", 1, False)):
+            with self.subTest(resource=resource, age=age):
+                self.fresh()
+                self.arm_both()
+                self.capacity_refusal = (resource, self.clock() - age)
+                self.p95, self.samples = 1031.0, 20
+                self.tick(0)
+                self.assertEqual(self.guard.desired, "on" if capacity else "off")
+
+    def test_full_observation_explains_wait_span_after_restart_then_expires(self):
+        self.arm_both()
+        self.fill("medium", 100.0, "disk_write")
+        self.tick()
+        self.refusing, self.unserved = None, {}
+        self.run_for(120)
+        self.assertEqual(self.guard.full, {})
+        ended = self.guard.last_full_at
+        del self.guard.save_state  # exercise the production atomic writer and startup reader
+        self.guard.write_state(self.clock(), [])
+        self.capacity_refusal = None  # the full-class observation alone must explain the waits
+        self.guard = self.make(classes=("small", "medium"))
+        self.assertEqual(self.guard.last_full_at, ended)
+        self.p95, self.samples = 1031.0, 20
+        self.tick(0)
+        self.run_for(600)  # the normal healthy-start observation period still applies
+        self.assertEqual(self.guard.desired, "on")
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.tick(ended + 600 + 1031 - self.clock())  # exactly latency_window_s + p95 after full
+        self.assertEqual(self.guard.desired, "on")
+        self.tick(0.01)
+        self.assertEqual(self.routes_on(), [])
+
+    def test_upgrade_keeps_the_previous_guards_capacity_wait_history(self):
+        self.arm_both()
+        at = self.clock()
+        self.guard.directory.mkdir(parents=True, exist_ok=True)
+        (self.guard.directory / "state.json").write_text(json.dumps({"last_spill_at": at}))
+        self.guard = self.make(classes=("small", "medium"))
+        self.assertEqual(self.guard.last_full_at, at)
+        self.capacity_refusal = None
+        self.p95, self.samples = 1031.0, 20
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.guard.desired, "on")
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.state()["last_full_at"], at)
+        self.assertNotIn("last_spill_at", self.state())
+
+    def test_active_full_observation_survives_restart_after_refusal_ages_out(self):
+        self.arm_both()
+        self.fill("medium", 100.0, "disk_write")
+        self.tick()
+        self.refusing, self.unserved = None, {"medium": 30.0}
+        self.run_for(1800)
+        del self.guard.save_state
+        self.guard.write_state(self.clock(), [])
+        self.guard = self.make()
+        self.unserved, self.p95 = {}, 41.0
+        self.tick(0)
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertEqual(self.state()["capacity"], ["slow_start:p95=41.0s:n=10"])
+
+    def test_resource_backlog_stays_full_until_queue_drain_despite_settle(self):
+        for reason in ("disk_write", "slice_high", "io_pressure", "available_memory", "memory_pressure", "memory_start_budget"):
+            with self.subTest(reason=reason):
+                self.fresh()
+                self.arm_both()
+                self.fill("medium", 100.0, reason)
+                self.tick()
+                self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+                self.refusing = "settle"
+                self.run_for(360)  # the refusal is old; the same queue still waits
+                self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+                self.assertEqual(set(self.guard.full), {"medium"})
+                self.assertEqual(self.state()["reasons"], [])
+                self.unserved = {}
+                self.run_for(105)
+                self.assertEqual(set(self.guard.full), {"medium"})
+                self.tick()
+                self.assertEqual(self.guard.full, {})
+                self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_failure_hold_still_turns_resource_backlog_into_health_failure(self):
+        self.arm_both()
+        self.fill("medium", 100.0, "disk_write")
+        self.tick()
+        self.refusing, self.held = "settle", {"medium": 20.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertNotIn("classes", self.flips()[-1])
+
+
+class LegacyBootGraceTests(CapacityCase):
+    def fill_and_hold(self, seconds):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.run_for(seconds)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))  # still full; its routes stay set
+
+    def test_a_job_whose_vm_is_still_booting_after_admission_stops_refusing_is_not_unhealthy(self):
+        self.fill_and_hold(360)
+        self.refusing = None  # the last job was granted a VM: admission has nothing left to refuse
+        self.unserved = {"medium": 180.0}  # but the status counts it until its runner is online
+        self.run_for(105)  # 30 s past the two-tick window, inside capacity_restore_s
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual((self.state()["reasons"], self.state()["full"].keys()), ([], {"medium"}))
+        self.assertEqual([f for f in self.flips() if f["direction"] == "off" and not f.get("classes")], [])
+        self.unserved = {}  # its runner came online
+        self.run_for(105)
+        self.assertEqual(list(self.state()["full"]), ["medium"])  # not yet the full drain window
+        self.tick()
+        self.assertEqual(self.state()["full"], {})
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_a_vm_that_never_comes_up_is_unhealthy_once_the_restore_window_has_passed(self):
+        self.fill_and_hold(360)
+        self.refusing = None
+        self.unserved = {"medium": 180.0}  # still unserved long after admission stopped refusing
+        self.run_for(105)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.run_for(30)  # 135 s since the last refusal, past capacity_restore_s
+        self.assertEqual(self.routes_on(), [])  # every route: this is a boot that does not finish
+        flip = self.flips()[-1]
+        self.assertEqual(flip["direction"], "off")
+        self.assertNotIn("classes", flip)
+        self.assertTrue(flip["reasons"][0].startswith("queued_unserved:medium"))
+
+
+class HealthWinsTests(CapacityCase):
+    def test_fcd_down_for_sixty_seconds_unsets_every_route_even_when_a_class_was_full(self):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.drain()  # capacity is fine from here on
+        self.fcd = "fcd_unreachable"
+        started = self.clock()
+        while self.routes_on() and self.clock() - started < 120:
+            self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertGreaterEqual(self.clock() - started, 60)  # not before the 60 s of doubt
+        flip = self.flips()[-1]
+        self.assertEqual(flip["direction"], "off")
+        self.assertIn("fcd_unreachable", flip["reasons"])
+        self.assertNotIn("classes", flip)
+        self.assertEqual(self.state()["full"], {})
+        self.fcd = None
+        restarted = self.clock()
+        self.tick(0)  # healthy again: the window opens here
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])  # the capacity is free, the health is not yet proven
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertGreaterEqual(self.clock() - restarted, 600)
+
+    def test_a_down_tunnel_or_scheduler_is_health_whatever_the_capacity(self):
+        for broken in ("tunnel_down", "scheduler_down"):
+            with self.subTest(broken):
+                self.fresh()
+                self.arm_both()
+                setattr(self, broken, True)
+                self.run_for(75)
+                self.assertEqual(self.routes_on(), [])
+                self.assertEqual(self.state()["full"], {})
+                setattr(self, broken, False)
+
+    def test_a_route_changed_by_someone_else_while_a_class_is_full_is_the_external_change(self):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.tick()
+        self.drain()
+        del self.gh.vars["RUNNER_LINUX_X64_SMALL"]
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["external_change:RUNNER_LINUX_X64_SMALL"])
+        self.assertEqual(self.state()["full"], {})
+
+
+class SlowStartTests(CapacityCase):
+    """Jobs that waited for room on a full server start late; that is capacity, not slow boots."""
+
+    def test_a_slow_start_during_a_capacity_refusal_keeps_every_route(self):
+        self.arm_both()
+        self.refusing = "slice_growth"
+        self.p95 = 41.0
+        self.run_for(300)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        state = self.state()
+        self.assertEqual((state["healthy"], state["reasons"]), (True, []))
+        self.assertEqual(state["capacity"], ["slow_start:p95=41.0s:n=10"])
+        self.assertEqual(self.capacity_flips(), [])
+        self.assertEqual(len(self.flips()), 1)  # only the arming
+
+    def test_a_slow_start_beside_a_full_class_keeps_every_route(self):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.p95 = 41.0
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(list(self.state()["full"]), ["medium"])
+        self.assertEqual(self.state()["reasons"], [])
+
+    def test_a_slow_start_does_not_restart_the_healthy_clock(self):
+        self.arm_both()
+        since = self.state()["healthy_since"]
+        self.refusing, self.p95 = "memory_pressure", 90.0
+        self.run_for(120)
+        self.assertEqual(self.state()["healthy_since"], since)
+
+    def test_a_slow_start_is_capacity_for_as_long_as_a_class_is_full(self):
+        self.arm_both()
+        self.fill("medium", 100.0)
+        self.tick()
+        self.refusing, self.unserved = None, {"medium": 30.0}  # the last jobs wait, no longer refused
+        self.p95 = 41.0
+        self.run_for(1200)  # the refusal is long past the window; the class is still full
+        self.assertGreater(self.clock() - self.refusal[1], self.guard.cfg.latency_window_s)
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+        self.assertEqual(self.state()["reasons"], [])
+        self.p95, self.unserved = None, {}  # the slow starts age out of the window and the queue is empty
+        self.run_for(120)  # back after the room
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def assert_slow_start_unsets_every_route(self):
+        self.arm_both()
+        self.p95 = 41.0
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        flip = self.flips()[-1]
+        self.assertEqual(flip["direction"], "off")
+        self.assertTrue(flip["reasons"][0].startswith("slow_start:p95=41.0s"))
+        self.assertNotIn("classes", flip)
+        self.p95 = None
+        self.tick(0)
+        self.run_for(585)
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
+
+    def test_a_slow_start_with_no_refusal_still_unsets_every_route(self):
+        self.refusal = None
+        self.assert_slow_start_unsets_every_route()
+
+    def test_a_slow_start_after_the_refusal_left_the_window_still_unsets_every_route(self):
+        self.refusal = ("slice_growth", self.clock() - 100000)
+        self.assert_slow_start_unsets_every_route()
+
+    def test_a_slow_start_beside_a_refusal_that_is_not_about_room_still_unsets_every_route(self):
+        for reason in ("starting_limit", "unknown_metrics"):
+            with self.subTest(reason):
+                self.fresh()
+                self.refusing = reason
+                self.assert_slow_start_unsets_every_route()
+                self.refusing = None
+
+    def test_a_slow_start_from_a_scheduler_that_does_not_report_admission_still_unsets_every_route(self):
+        self.admission = False
+        self.assert_slow_start_unsets_every_route()
+
+
+class StateFileTests(GuardCase):
+    def test_old_missing_or_malformed_state_supplies_no_full_history(self):
+        path = self.tmp / "guard" / "state.json"
+        path.parent.mkdir()
+        for value in ({}, [], None, {"last_full_at": "yesterday"}, {"last_full_at": True},
+                      {"last_full_at": float("nan")}, {"last_full_at": float("inf")},
+                      {"last_full_at": self.clock() + 1}):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                self.assertIsNone(self.make().last_full_at)
+        path.write_text("incomplete JSON")
+        self.assertIsNone(self.make().last_full_at)
+        path.unlink()
+        self.assertIsNone(self.make().last_full_at)
+
+    def test_the_state_file_is_written_atomically_where_the_status_page_reads_it(self):
+        guard = self.make()
+        del guard.save_state  # the real writer
+        guard.tick()
+        path = self.tmp / "guard" / "state.json"
+        self.assertEqual(json.loads(path.read_text()), self.states_after(guard))
+        self.assertFalse((self.tmp / "guard" / "state.json.tmp").exists())
+        self.assertEqual(oct(path.parent.stat().st_mode & 0o777), "0o700")
+
+    def states_after(self, guard):
+        captured = []
+        guard.save_state = captured.append
+        guard.write_state(self.clock(), [])
+        return captured[-1]
+
+    def test_the_state_file_says_which_classes_are_full(self):
+        self.guard.cfg.classes = ("small", "medium")
+        self.admission = True
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual((self.state()["full"], self.state()["capacity"]), ({}, []))
+        self.unserved, self.refusing = {"medium": 95.0}, "slice_growth"
+        self.tick()
+        state = self.state()
+        self.assertEqual(state["full"], {"medium": "queued_unserved:medium:95s"})
+        self.assertEqual(state["capacity"], ["queued_unserved:medium:95s"])
+        self.assertEqual(state["capacity_restore_s"], 120.0)
+        self.assertEqual(json.loads(json.dumps(state)), state)  # what the status page reads back
+
+    def test_the_state_file_says_what_the_status_page_needs(self):
+        self.arm()
+        state = self.state()
+        self.assertEqual((state["desired"], state["healthy"], state["permission"]), ("on", True, "ok"))
+        self.assertEqual(state["classes"], ["small"])
+        self.assertEqual(sorted(state["routes"]), ALL_ROUTES)
+        self.fcd = "fcd_degraded"
+        self.tick()
+        state = self.state()
+        self.assertEqual((state["healthy"], state["reasons"]), (False, ["fcd_degraded"]))
+
+
+class JudgeTests(unittest.TestCase):
+    def cfg(self):
+        return route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x")
+
+    def status(self, **over):
+        status = {
+            "now": 1000.0,
+            "uptime_s": 50.0,
+            "reconcile": {"last_at": 990.0},
+            "queue": {k: {"oldest_unserved_s": None} for k in route_guard.CLASSES},
+            "latency_windows": {"600": {"count": 0, "p95": None}},
+        }
+        status.update(over)
+        return status
+
+    def test_a_scheduler_that_has_never_reconciled_is_judged_by_its_uptime(self):
+        cfg = self.cfg()
+        young = self.status(reconcile={"last_at": None}, uptime_s=100.0)
+        self.assertEqual(route_guard.judge(cfg, young), ([], []))
+        old = self.status(reconcile={"last_at": None}, uptime_s=901.0)
+        self.assertEqual(route_guard.judge(cfg, old), (["scheduler_reconcile_stale"], []))
+
+    def test_a_slow_p95_counts_only_with_enough_samples(self):
+        cfg = self.cfg()
+        for count, expected in ((9, []), (10, ["slow_start:p95=31.0s:n=10"]), (70, ["slow_start:p95=31.0s:n=70"])):
+            status = self.status(latency_windows={"600": {"count": count, "p95": 31.0}})
+            self.assertEqual(route_guard.judge(cfg, status), ([], expected), count)
+        status = self.status(latency_windows={"600": {"count": 40, "p95": 30.0}})
+        self.assertEqual(route_guard.judge(cfg, status), ([], []))  # exactly 30 is fine
+
+    def test_a_slow_p95_needs_three_slow_jobs_among_the_longest_waits(self):
+        # Once: 15 starts, one cold start of 87 s and the rest 1-16 s. Below 20 starts a
+        # nearest-rank p95 is the slowest job alone, so that one job turned every route off.
+        cfg = self.cfg()
+        for longest, expected in (
+            ([13.0, 14.0, 16.0, 16.0, 87.0], []),
+            ([14.0, 16.0, 16.0, 45.0, 87.0], []),
+            ([16.0, 16.0, 31.0, 45.0, 87.0], ["slow_start:p95=87.0s:n=15"]),
+            ([31.0, 40.0, 45.0, 60.0, 87.0], ["slow_start:p95=87.0s:n=15"]),
+        ):
+            with self.subTest(longest=longest):
+                window = {"count": 15, "p95": 87.0, "max": 87.0, "longest": longest}
+                status = self.status(latency_windows={"600": window})
+                self.assertEqual(route_guard.judge(cfg, status), ([], expected))
+        # A scheduler that predates `longest` keeps the p95-only rule.
+        status = self.status(latency_windows={"600": {"count": 15, "p95": 87.0, "max": 87.0}})
+        self.assertEqual(route_guard.judge(cfg, status), ([], ["slow_start:p95=87.0s:n=15"]))
+        # Fewer starts than latency_min_slow need every one of them slow.
+        small = route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x", latency_min_samples=2)
+        for longest, expected in (([5.0, 40.0], []), ([35.0, 40.0], ["slow_start:p95=40.0s:n=2"])):
+            status = self.status(latency_windows={"600": {"count": 2, "p95": 40.0, "longest": longest}})
+            self.assertEqual(route_guard.judge(small, status), ([], expected))
+        status = self.status(latency_windows={"600": {"count": 15, "p95": 87.0, "longest": 87.0}})
+        self.assertEqual(route_guard.judge(cfg, status), (["scheduler_status_invalid"], []))
+
+    def test_never_online_health_needs_the_threshold_and_no_bound_job_in_the_same_class(self):
+        cfg = self.cfg()
+        for failed, bound, expected in (
+            (1, 0, []),
+            (1, 1, []),
+            (5, 0, []),
+            (6, 0, ["runners_never_online:small:n=6"]),
+            (6, 1, []),
+            (7, 0, ["runners_never_online:small:n=7"]),
+        ):
+            with self.subTest(failed=failed, bound=bound):
+                status = self.status(runner_health_windows=runner_health_windows(small=(failed, bound)))
+                self.assertEqual(route_guard.judge(cfg, status), ([], expected))
+
+    def test_never_online_health_is_isolated_by_class_and_window(self):
+        cfg = self.cfg()
+        for kind in route_guard.CLASSES:
+            with self.subTest(kind=kind):
+                counts = {k: (0, 1) for k in route_guard.CLASSES}
+                counts[kind] = (6, 0)
+                status = self.status(runner_health_windows=runner_health_windows(**counts))
+                self.assertEqual(route_guard.judge(cfg, status), ([], [f"runners_never_online:{kind}:n=6"]))
+        windows = runner_health_windows(small=(6, 0)) | runner_health_windows(window_s=600, small=(1, 1))
+        cfg.never_online_window_s = 600
+        self.assertEqual(route_guard.judge(cfg, self.status(runner_health_windows=windows)), ([], []))
+        cfg.never_online_min_samples = 1
+        windows["600"]["small"]["job_bound"] = 0
+        self.assertEqual(
+            route_guard.judge(cfg, self.status(runner_health_windows=windows)),
+            ([], ["runners_never_online:small:n=1"]),
+        )
+
+    def test_an_older_scheduler_without_runner_health_windows_remains_healthy(self):
+        self.assertEqual(route_guard.judge(self.cfg(), self.status()), ([], []))
+
+    def test_capacity_cannot_suppress_never_online_health(self):
+        cfg = self.cfg()
+        waiting = {k: {"oldest_unserved_s": 120.0 if k == "small" else None} for k in route_guard.CLASSES}
+        status = self.status(
+            queue=waiting,
+            latency_windows={"600": {"count": 40, "p95": 55.0}},
+            runner_health_windows=runner_health_windows(small=(6, 0)),
+            **self.room(),
+        )
+        explained = {}
+        self.assertEqual(
+            route_guard.judge(cfg, status, explained, full=("small",)),
+            ([], ["runners_never_online:small:n=6"]),
+        )
+        self.assertEqual(explained["blocked"], {"small": "queued_unserved:small:120s"})
+        self.assertEqual(explained["slow"], "slow_start:p95=55.0s:n=40")
+
+    def test_a_window_the_scheduler_does_not_serve_is_an_unreadable_status(self):
+        cfg = self.cfg()
+        cfg.latency_window_s = 300
+        self.assertEqual(route_guard.judge(cfg, self.status()), (["scheduler_status_invalid"], []))
+
+    def room(self, reason="slice_growth", age=1.0, **over):
+        admission = {
+            "last_refusal": [reason, 1000.0 - age],
+            "refusals": {reason: 5},
+            "blocked_until": dict.fromkeys(route_guard.CLASSES, 0.0),
+            "no_create_until": dict.fromkeys(route_guard.CLASSES, 0.0),
+        }
+        admission.update(over)
+        return {"admission": admission}
+
+    def test_a_waiting_class_is_capacity_only_when_asked_and_only_with_a_refusal_for_room(self):
+        cfg = self.cfg()
+        waiting = {k: {"oldest_unserved_s": 120.0 if k == "medium" else None} for k in route_guard.CLASSES}
+        full = self.status(queue=waiting, **self.room())
+        self.assertEqual(route_guard.judge(cfg, full), ([], ["queued_unserved:medium:120s"]))  # not asked
+        explained = {}
+        self.assertEqual(route_guard.judge(cfg, full, explained), ([], []))
+        self.assertEqual(explained, {"blocked": {"medium": "queued_unserved:medium:120s"}, "paced": {}, "slow": None})
+        for name, status in {
+            "no admission block": self.status(queue=waiting),
+            "never refused": self.status(queue=waiting, admission={
+                "last_refusal": None, "blocked_until": dict.fromkeys(route_guard.CLASSES, 0.0),
+                "no_create_until": dict.fromkeys(route_guard.CLASSES, 0.0)}),
+            "an old refusal": self.status(queue=waiting, **self.room(age=31.0)),
+            "a refusal for something else": self.status(queue=waiting, **self.room("starting_limit")),
+            "medium held off": self.status(queue=waiting, **self.room(blocked_until={**dict.fromkeys(route_guard.CLASSES, 0.0), "medium": 1001.0})),
+            "medium cannot create": self.status(queue=waiting, **self.room(no_create_until={**dict.fromkeys(route_guard.CLASSES, 0.0), "medium": 1001.0})),
+        }.items():  # fmt: skip
+            with self.subTest(name):
+                explained = {}
+                self.assertEqual(route_guard.judge(cfg, status, explained), ([], ["queued_unserved:medium:120s"]))
+                self.assertEqual(explained["blocked"], {})
+
+    def test_a_full_class_keeps_a_booting_jobs_wait_as_capacity_until_the_restore_window_ends(self):
+        cfg = self.cfg()
+        waiting = {k: {"oldest_unserved_s": 120.0 if k == "medium" else None} for k in route_guard.CLASSES}
+        reason = "queued_unserved:medium:120s"
+        for age, full, capacity in (
+            (31.0, (), False),  # no known backlog: the refusal must be recent
+            (31.0, ("small",), False),  # another full class changes nothing for medium
+            (31.0, ("medium",), True),
+            (120.0, ("medium",), True),  # capacity_restore_s
+            (121.0, ("medium",), False),  # the boot outlasted it: health again
+        ):
+            with self.subTest(age=age, full=full):
+                explained = {}
+                status = self.status(queue=waiting, **self.room(age=age))
+                self.assertEqual(
+                    route_guard.judge(cfg, status, explained, full), ([], []) if capacity else ([], [reason])
+                )
+                self.assertEqual(list(explained["blocked"]), ["medium"] if capacity else [])
+
+    def test_a_hold_on_another_class_does_not_make_this_one_unhealthy(self):
+        cfg = self.cfg()
+        waiting = {k: {"oldest_unserved_s": 120.0 if k == "medium" else None} for k in route_guard.CLASSES}
+        held = {**dict.fromkeys(route_guard.CLASSES, 0.0), "small": 1001.0}
+        explained = {}
+        status = self.status(queue=waiting, **self.room(blocked_until=held))
+        self.assertEqual(route_guard.judge(cfg, status, explained), ([], []))
+        self.assertEqual(list(explained["blocked"]), ["medium"])
+
+    def test_a_slow_p95_is_capacity_with_a_recent_refusal_for_room_or_a_full_class(self):
+        cfg = self.cfg()
+        slow = {"latency_windows": {"600": {"count": 40, "p95": 55.0}}}
+        reason = "slow_start:p95=55.0s:n=40"
+        for name, status, full, capacity in (
+            ("refused within the window", self.status(**slow, **self.room(age=600.0)), (), True),
+            ("refused before the window", self.status(**slow, **self.room(age=601.0)), (), False),
+            ("not about room", self.status(**slow, **self.room("starting_limit")), (), False),
+            ("no admission block", self.status(**slow), (), False),
+            ("a class is full", self.status(**slow, **self.room(age=5000.0)), ("medium",), True),
+            ("a class is full but the block is gone", self.status(**slow), ("medium",), True),
+        ):
+            with self.subTest(name):
+                explained = {}
+                result = route_guard.judge(cfg, status, explained, full)
+                self.assertEqual(result, ([], []) if capacity else ([], [reason]))
+                self.assertEqual(explained["slow"], reason if capacity else None)
+        self.assertEqual(route_guard.judge(cfg, self.status(**slow, **self.room())), ([], [reason]))  # not asked
+
+    def test_status_without_last_capacity_refusal_keeps_existing_decisions(self):
+        cfg = self.cfg()
+        for reason, age, expected_capacity in (
+            ("disk_write", 60, True), ("settle", 1, True),
+            ("starting_limit", 1, False), ("disk_write", 601, False),
+        ):
+            with self.subTest(reason=reason, age=age):
+                status = self.status(latency_windows={"600": {"count": 76, "p95": 770.0}},
+                                     **self.room(reason, age))
+                self.assertNotIn("last_capacity_refusal", status["admission"])
+                explained = {}
+                slow = "slow_start:p95=770.0s:n=76"
+                self.assertEqual(route_guard.judge(cfg, status, explained, last_full_at=status["now"]),
+                                 ([], []) if expected_capacity else ([], [slow]))
+                capacity = route_guard.read_capacity(status, explained)
+                self.assertEqual(capacity.slow, slow if expected_capacity else None)
+
+    def test_malformed_capacity_refusal_does_not_fall_back_to_overall_refusal(self):
+        for refusal in ("disk_write", ["disk_write"], ["disk_write", "bad time"]):
+            with self.subTest(refusal=refusal):
+                status = self.status(**self.room(last_capacity_refusal=refusal))
+                self.assertIsNone(route_guard.admission_view(status))
+
+    def test_new_failure_hold_does_not_change_legacy_status_decisions(self):
+        status = self.status(**self.room(runner_failure_hold={"medium": True}))
+        self.assertNotIn("last_capacity_refusal", status["admission"])
+        self.assertEqual(route_guard.admission_view(status), ("slice_growth", 1.0, frozenset()))
+
+    def test_an_unreadable_status_explains_nothing(self):
+        explained = {}
+        self.assertEqual(route_guard.judge(self.cfg(), {"now": 1.0}, explained), (["scheduler_status_invalid"], []))
+        self.assertEqual(explained, {})  # so the guard treats the room as unknown and returns nothing
+
+    def test_the_real_scheduler_status_is_one_the_guard_reads(self):
+        async def build():
+            clock = Clock()
+            sched = scheduler.Scheduler(
+                scheduler.Config(
+                    repo="o/r", app={}, secret_path="x", root=Path("/nowhere"), warm={}
+                ),
+                None, None, None, clock=clock,
+            )  # fmt: skip
+            sched.reconciled_at = clock() - 5
+            sched.jobs[1] = scheduler.Job(
+                id=1, kind="small", seen_at=clock(), queued_at=clock() - 200, trusted=True
+            )
+            return sched.status(), clock()
+
+        status, now = asyncio.run(build())
+        service, immediate = route_guard.judge(self.cfg(), status)
+        self.assertEqual(service, [])
+        self.assertEqual(immediate, ["queued_unserved:small:200s"])
+
+
+class ConfigTests(unittest.TestCase):
+    def write(self, tmp, **section):
+        path = Path(tmp) / "config.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "repositories": ["o/r"],
+                    "github_app": {"app_id": 1, "private_key_path": "/k"},
+                    "webhook": {"secret_path": "/s", "port": 9999},
+                    "route_guard": {"route_variables": ROUTES, **section},
+                }
+            )
+        )
+        return path
+
+    def test_defaults_are_disabled_and_the_issues_thresholds(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
+        self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.classes, ())
+        self.assertEqual(
+            (cfg.unhealthy_s, cfg.restore_after_s, cfg.latency_window_s),
+            (60.0, 600.0, 600),
+        )
+        self.assertEqual((cfg.latency_p95_max_s, cfg.queued_unserved_s), (30.0, 90.0))
+        self.assertEqual(cfg.latency_min_samples, 10)
+        self.assertEqual((cfg.never_online_window_s, cfg.never_online_min_samples), (300, 6))
+        self.assertEqual(cfg.status_url, "http://127.0.0.1:9999/status.json")
+        self.assertIsNone(cfg.public_url)  # no default: the public /health is not probed
+        self.assertEqual((cfg.routes, cfg.names), (ROUTES, ci_names.DEFAULT))
+
+    def test_the_capacity_drain_timer_defaults_to_two_minutes_and_is_a_knob(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
+            self.assertEqual(cfg.capacity_restore_s, 120.0)
+            cfg = route_guard.load_config(
+                self.write(tmp, capacity_restore_s=60), env={"GUARD_CAPACITY_RESTORE_S": "10"}, root=tmp
+            )
+            self.assertEqual(cfg.capacity_restore_s, 10.0)
+
+    def test_the_failure_hold_thresholds_default_to_three_failures_or_two_minutes_and_are_knobs(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
+            self.assertEqual((cfg.failure_hold_streak, cfg.failure_hold_s), (3, 120.0))
+            cfg = route_guard.load_config(self.write(tmp, failure_hold_streak=5), root=tmp,
+                                          env={"GUARD_FAILURE_HOLD_S": "30"})
+            self.assertEqual((cfg.failure_hold_streak, cfg.failure_hold_s), (5, 30.0))
+            for section in ({"failure_hold_streak": 0}, {"failure_hold_s": -1}):
+                with self.subTest(section=section), self.assertRaises(ValueError):
+                    route_guard.load_config(self.write(tmp, **section), env={}, root=tmp)
+
+    def test_retired_capacity_spill_settings_are_ignored_and_warn(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            with mock.patch.object(route_guard, "log") as log:
+                cfg = route_guard.load_config(
+                    self.write(tmp, capacity_spill=True, capacity_spill_after_s=0, capacity_spill_restore_s=0),
+                    env={"GUARD_CAPACITY_SPILL_AFTER_S": "bad", "GUARD_CAPACITY_SPILL_RESTORE_S": "bad",
+                         "GUARD_QUEUE_WAIT_LOG_S": "5"}, root=tmp,
+                )
+            self.assertEqual(cfg.queue_wait_log_s, 5.0)
+            self.assertFalse(hasattr(cfg, "capacity_spill"))
+            self.assertFalse(hasattr(cfg, "capacity_spill_after_s"))
+            self.assertFalse(hasattr(cfg, "capacity_spill_restore_s"))
+            log.assert_called_once_with(
+                "warning", message="route_guard.capacity_spill is retired and ignored; full classes keep their routes"
+            )
+
+    def test_never_online_operational_knobs_use_config_and_env_overrides_as_integers(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            path = self.write(tmp, never_online_window_s=600, never_online_min_samples=8)
+            cfg = route_guard.load_config(path, env={}, root=tmp)
+            self.assertEqual((cfg.never_online_window_s, cfg.never_online_min_samples), (600, 8))
+            cfg = route_guard.load_config(
+                path, env={"GUARD_NEVER_ONLINE_WINDOW_S": "900", "GUARD_NEVER_ONLINE_MIN_SAMPLES": "3"}, root=tmp
+            )
+        self.assertEqual((cfg.never_online_window_s, cfg.never_online_min_samples), (900, 3))
+        self.assertIsInstance(cfg.never_online_window_s, int)
+        self.assertIsInstance(cfg.never_online_min_samples, int)
+
+    def test_a_window_the_scheduler_does_not_publish_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            for knob, value in (("never_online_window_s", 120), ("latency_window_s", 300)):
+                with self.assertRaisesRegex(ValueError, knob):
+                    route_guard.load_config(self.write(tmp, **{knob: value}), env={}, root=tmp)
+            with self.assertRaisesRegex(ValueError, "never_online_window_s"):
+                route_guard.load_config(self.write(tmp), env={"GUARD_NEVER_ONLINE_WINDOW_S": "450"}, root=tmp)
+        self.assertEqual(route_guard.PUBLISHED_WINDOWS_S["latency_window_s"], scheduler.LATENCY_WINDOWS_S)
+        self.assertEqual(route_guard.PUBLISHED_WINDOWS_S["never_online_window_s"], scheduler.RUNNER_HEALTH_WINDOWS_S)
+
+    def test_the_slow_job_count_is_a_knob_bounded_by_the_waits_the_scheduler_lists(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(route_guard.load_config(self.write(tmp), env={}, root=tmp).latency_min_slow, 3)
+            cfg = route_guard.load_config(self.write(tmp), env={"GUARD_LATENCY_MIN_SLOW": "1"}, root=tmp)
+            self.assertEqual(cfg.latency_min_slow, 1)
+            for value in (0, 6):
+                with self.assertRaisesRegex(ValueError, "latency_min_slow"):
+                    route_guard.load_config(self.write(tmp, latency_min_slow=value), env={}, root=tmp)
+        self.assertEqual(route_guard.LONGEST_PUBLISHED, scheduler.LONGEST_WAITS)
+
+    def test_the_public_url_can_be_set_and_loses_a_trailing_slash(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp, public_url="https://t.example/"), env={}, root=tmp)
+            self.assertEqual(cfg.public_url, "https://t.example")
+            cfg = route_guard.load_config(self.write(tmp, public_url=""), env={}, root=tmp)
+            self.assertIsNone(cfg.public_url)  # empty is unset: not probed, never a built-in URL
+
+    def test_only_a_boolean_true_arms_it(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            for value in ("true", 1, "yes", None):
+                cfg = route_guard.load_config(self.write(tmp, enabled=value), env={}, root=tmp)
+                self.assertFalse(cfg.enabled, value)
+            cfg = route_guard.load_config(self.write(tmp, enabled=True, classes=["small"]), env={}, root=tmp)
+            self.assertTrue(cfg.enabled)
+
+    def test_env_overrides_the_file_for_operational_knobs_only(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            path = self.write(tmp, restore_after_s=300, enabled=False)
+            cfg = route_guard.load_config(
+                path, env={"GUARD_RESTORE_AFTER_S": "120", "GUARD_ENABLED": "true"}, root=tmp
+            )
+        self.assertEqual(cfg.restore_after_s, 120.0)
+        self.assertFalse(cfg.enabled)  # arming is the config file's decision alone
+
+    def test_unknown_classes_and_repositories_are_refused(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            with self.assertRaises(ValueError):
+                route_guard.load_config(self.write(tmp, classes=["huge"]), env={}, root=tmp)
+            with self.assertRaises(ValueError):  # a variable name that is not one of the routes
+                route_guard.load_config(self.write(tmp, classes=["RUNNER_LINUX_X64_HUGE"]), env={}, root=tmp)
+            cfg = route_guard.load_config(self.write(tmp, classes=["small", "RUNNER_LINUX_ARM_MEDIUM"]), env={}, root=tmp)
+            self.assertEqual(cfg.classes, ("small", "RUNNER_LINUX_ARM_MEDIUM"))
+            for classes in (["small", "fast"], ["RUNNER_LINUX_X64_FAST"]):
+                self.assertEqual(
+                    route_guard.load_config(self.write(tmp, classes=classes), env={}, root=tmp).classes, tuple(classes)
+                )
+            bad = Path(tmp) / "bad.json"
+            bad.write_text(json.dumps({"repo": "no-slash"}))
+            with self.assertRaises(ValueError):
+                route_guard.load_config(bad, env={}, root=tmp)
+
+    def test_a_config_without_route_variables_is_refused_by_name(self):
+        # Negative: the guard owns no route it was not given, so it refuses to start without them.
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"repositories": ["o/r"], "github_app": {}, "route_guard": {"enabled": True}}))
+            with self.assertRaises(route_guard.ci_runtime_config.RuntimeConfigError) as refused:
+                route_guard.load_config(path, env={}, root=tmp)
+        self.assertEqual(refused.exception.code, "missing_route_variables")
+
+    def test_the_route_values_use_the_configured_label_prefix(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            default = route_guard.load_config(self.write(tmp, classes=["small"]), env={}, root=tmp)
+            path = Path(tmp) / "codepress.json"
+            path.write_text(json.dumps({**json.loads(self.write(tmp, classes=["small"]).read_text()),
+                                        "name_prefix": "codepress"}))
+            codepress = route_guard.load_config(path, env={}, root=tmp)
+        for cfg, label, agent in ((default, "ci-runners-small", "ci-runners-route-guard"),
+                                  (codepress, "codepress-ci-small", "codepress-ci-route-guard")):
+            with self.subTest(label=label):
+                want = route_guard.wanted("on", cfg.classes, cfg.routes, cfg.names.label_prefix)
+                value = json.dumps(["self-hosted", "Linux", "X64", label], separators=(",", ":"))
+                self.assertEqual(want, {name: value if kind == "small" else None for name, kind in ROUTES.items()})
+                self.assertEqual(cfg.names.user_agent, agent)
+
+
+class ValueTests(unittest.TestCase):
+    def test_server_values_are_the_compact_class_arrays(self):
+        self.assertEqual(route_guard.route_value("small", LABEL_PREFIX), SMALL)
+        self.assertEqual(route_guard.route_value("medium", LABEL_PREFIX), MEDIUM)
+        self.assertEqual(route_guard.route_value("large", LABEL_PREFIX),
+                         '["self-hosted","Linux","X64","ci-runners-large"]')
+        self.assertEqual(route_guard.route_value("fast", LABEL_PREFIX), FAST)
+        codepress = ci_names.derive("codepress").label_prefix
+        self.assertEqual(route_guard.route_value("small", codepress),
+                         '["self-hosted","Linux","X64","codepress-ci-small"]')
+
+    def test_the_module_has_no_built_in_routes_or_public_url(self):
+        for name in ("ROUTES", "PUBLIC_URL", "OFFHOST_EXTRA_ROUTES"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(route_guard, name))
+        cfg = route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x")
+        self.assertEqual((cfg.routes, cfg.public_url), ({}, None))
+        self.assertEqual(route_guard.Variables("o/r", Token()).routes, {})
+
+    def test_the_routes_and_their_classes(self):
+        self.assertEqual(len(ROUTES), 9)
+        self.assertEqual(sorted(n for n, k in ROUTES.items() if k == "medium"), MEDIUM_ROUTES)
+        self.assertEqual(sorted(n for n, k in ROUTES.items() if k == "fast"), FAST_ROUTES)
+        self.assertTrue(all(v is None for v in route_guard.wanted("off", ("small",), ROUTES, LABEL_PREFIX).values()))
+        one = route_guard.wanted("on", ("RUNNER_LINUX_ARM_MEDIUM",), ROUTES, LABEL_PREFIX)
+        self.assertEqual([n for n, v in one.items() if v], ["RUNNER_LINUX_ARM_MEDIUM"])
+        self.assertTrue(all(v is None for v in
+                            route_guard.wanted("off", ("RUNNER_LINUX_ARM_MEDIUM",), ROUTES, LABEL_PREFIX).values()))
+
+
+    def test_release_cli_route_is_guarded_and_restored_to_its_current_value(self):
+        name = "RUNNER_RELEASE_CLI_LINUX_ARM64"
+        # The medium label set, as every other medium route.
+        for classes in (("medium",), (name,), ("small", name)):
+            with self.subTest(classes=classes):
+                self.assertIsNone(route_guard.wanted("off", classes, ROUTES, LABEL_PREFIX)[name])
+                self.assertEqual(route_guard.wanted("on", classes, ROUTES, LABEL_PREFIX)[name], MEDIUM)
+        # Listing the other medium routes one by one does not bring this one along.
+        self.assertIsNone(route_guard.wanted("on", ("RUNNER_LINUX_X64_MEDIUM", "RUNNER_LINUX_ARM_MEDIUM"),
+                                             ROUTES, LABEL_PREFIX)[name])
+
+
+class ProbeTests(unittest.TestCase):
+    def serve_unix(self, handler):
+        directory = tempfile.mkdtemp(prefix="guard-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = os.path.join(directory, "fcd.sock")
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(handler())
+
+        server = socketserver.ThreadingUnixStreamServer(path, Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return route_guard.Config(
+            repo="o/r", app={}, root=Path(directory), status_url="x", socket=path, probe_timeout_s=2.0
+        )
+
+    def test_fcd_health_over_its_real_socket_protocol(self):
+        cases = [
+            (b'{"ok":true,"status":"ok"}\n', None),
+            (b'{"ok":true,"status":"degraded"}\n', "fcd_degraded"),
+            (b'{"ok":false,"error":"forbidden"}\n', "fcd_error"),
+            (b"not json\n", "fcd_unreachable"),
+            (b"", "fcd_unreachable"),
+        ]
+        for reply, expected in cases:
+            cfg = self.serve_unix(lambda reply=reply: reply)
+            self.assertEqual(route_guard.probe_fcd(cfg), expected, reply)
+
+    def test_a_missing_socket_is_unreachable(self):
+        cfg = route_guard.Config(
+            repo="o/r", app={}, root=Path("/nowhere"), status_url="x", socket="/nonexistent/fcd.sock"
+        )
+        self.assertEqual(route_guard.probe_fcd(cfg), "fcd_unreachable")
+
+    def test_status_json_over_the_real_listener(self):
+        server = github_app.serve(
+            github_app.WebhookJobs("o/r"), b"s", port=0, status=lambda: {"v": 1, "now": 1.0}
+        )
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        cfg = route_guard.Config(
+            repo="o/r", app={}, root=Path("/nowhere"),
+            status_url=f"http://127.0.0.1:{server.server_address[1]}/status.json",
+        )  # fmt: skip
+        self.assertEqual(route_guard.probe_scheduler(cfg), ({"v": 1, "now": 1.0}, None))
+        cfg.status_url = f"http://127.0.0.1:{server.server_address[1]}/nothing"
+        self.assertEqual(route_guard.probe_scheduler(cfg), (None, "scheduler_unreachable"))
+
+
+class OffHostTests(unittest.TestCase):
+    """The hosted-runner half: it can only unset."""
+
+    BASE = "https://ci-hooks.example"
+
+    def opener(self, routes):
+        """`routes` maps a path to (status, body); anything else is unreachable."""
+        calls = []
+
+        def open_(request, timeout=0):
+            url = request.full_url
+            calls.append(url)
+            path = url[len(self.BASE) :]
+            if path not in routes:
+                raise urllib.error.URLError("unreachable")
+            status, body = routes[path]
+            if status != 200:
+                raise urllib.error.HTTPError(url, status, "x", {}, io.BytesIO(b""))
+            return Response(body)
+
+        open_.calls = calls
+        return open_
+
+    def probe(self, routes, max_age=120.0):
+        opener = self.opener(routes)
+        sleeps = []
+        result = route_guard.offhost_probe(
+            self.BASE, max_age, opener=opener, sleep=sleeps.append
+        )
+        return result, opener.calls, sleeps
+
+    @staticmethod
+    def health(age):
+        return (200, json.dumps({"v": 1, "heartbeat_age_s": age}).encode())
+
+    def test_a_fresh_heartbeat_is_healthy_and_a_stale_one_is_not(self):
+        (stale, reason), _, _ = self.probe({"/health": self.health(3.2)})
+        self.assertEqual((stale, reason), (False, "heartbeat_age=3s"))
+        (stale, _), _, _ = self.probe({"/health": self.health(120)})
+        self.assertFalse(stale)  # exactly the limit is still fresh
+        (stale, reason), _, _ = self.probe({"/health": self.health(121)})
+        self.assertEqual((stale, reason), (True, "heartbeat_age=121s"))
+
+    def test_an_unreachable_server_is_tried_twice_and_then_stale(self):
+        (stale, reason), calls, sleeps = self.probe({})
+        self.assertEqual((stale, reason), (True, "unreachable:None"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [10])
+
+    def test_a_tunnel_error_page_is_stale(self):
+        (stale, reason), _, _ = self.probe({"/health": (530, b"")})
+        self.assertEqual((stale, reason), (True, "unreachable:530"))
+
+    def test_a_blip_that_clears_on_the_retry_is_healthy(self):
+        answers = iter([None, self.health(1)])
+
+        def open_(request, timeout=0):
+            answer = next(answers)
+            if answer is None:
+                raise urllib.error.URLError("blip")
+            return Response(answer[1])
+
+        stale, _ = route_guard.offhost_probe(self.BASE, 120, opener=open_, sleep=lambda _s: None)
+        self.assertFalse(stale)
+
+    def test_without_the_health_route_the_tunnel_liveness_must_answer(self):
+        (stale, reason), calls, _ = self.probe({"/health": (404, b""), "/healthz": (200, b"")})
+        self.assertEqual((stale, reason), (False, "healthz_only"))
+        (stale, _), _, _ = self.probe({"/health": (404, b""), "/healthz": (404, b"")})
+        self.assertTrue(stale)
+
+    def test_a_health_body_that_is_not_a_heartbeat_is_stale(self):
+        for body in (b"not json", b"{}", b'{"heartbeat_age_s": null}', b'{"heartbeat_age_s": true}',
+                     b'{"heartbeat_age_s": "3"}', b'{"heartbeat_age_s": NaN}'):  # fmt: skip
+            (stale, reason), _, _ = self.probe({"/health": (200, body)})
+            self.assertEqual((stale, reason), (True, "health_invalid"), body)
+
+    def runs(self, *conclusions):
+        return Response(
+            json.dumps(
+                {"workflow_runs": [{"id": 100 + i, "conclusion": c} for i, c in enumerate(conclusions)]}
+            ).encode()
+        )
+
+    def test_the_previous_runs_verdict_is_the_first_strike(self):
+        env = {"GH_TOKEN": "t", "GITHUB_RUN_ID": "999"}
+        with mock.patch.dict(os.environ, env):
+            for conclusions, expected in (
+                (("failure", "success"), True),
+                (("success", "failure"), False),
+                (("cancelled", "skipped", "failure"), True),  # those say nothing
+                (("cancelled",), None),
+                ((), None),
+            ):
+                result = route_guard.previous_run_failed(
+                    "o/r", "ci-route-guard.yml", opener=lambda r, timeout=0, c=conclusions: self.runs(*c)
+                )
+                self.assertEqual(result, expected, conclusions)
+            self.assertIsNone(
+                route_guard.previous_run_failed(
+                    "o/r", "w.yml", opener=lambda r, timeout=0: (_ for _ in ()).throw(OSError("x"))
+                )
+            )
+
+    def test_the_current_run_is_not_its_own_previous_run(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "t", "GITHUB_RUN_ID": "100"}):
+            result = route_guard.previous_run_failed(
+                "o/r", "w.yml", opener=lambda r, timeout=0: self.runs("failure", "success")
+            )
+        self.assertFalse(result)  # run 100 is skipped; run 101 succeeded
+
+    def command(self, stale, previous, tmp):
+        output = Path(tmp) / "out"
+        env = {"GITHUB_OUTPUT": str(output), "GH_TOKEN": "t"}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(route_guard, "offhost_probe", return_value=(stale, "why")),
+            mock.patch.object(route_guard, "previous_run_failed", return_value=previous),
+            mock.patch.object(route_guard, "log"),
+        ):
+            code = route_guard.main(["offhost-probe", "--config", str(FIXTURE_CONFIG)])
+        return code, output.read_text().split()
+
+    @staticmethod
+    def config(tmp, **changes):
+        """A copy of the fixture config with `changes` (a None value removes the key; route_guard replaces it)."""
+        raw = {**json.loads(FIXTURE_CONFIG.read_text()), **changes}
+        path = Path(tmp) / "config.json"
+        path.write_text(json.dumps({key: value for key, value in raw.items() if value is not None}))
+        return str(path)
+
+    def run_main(self, argv, opener, tmp, env=None, jwt=None):
+        """route_guard.main(argv) with GITHUB_OUTPUT in `tmp`: (exit status, the JSON lines on stderr, the outputs
+        written, or None when the file was never written)."""
+        output = Path(tmp) / "out"
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GH_TOKEN": "t", **self.ENV, **(env or {})}),
+            contextlib.redirect_stderr(err),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = route_guard.main(argv, opener=opener, jwt=jwt or (lambda app_id, path: "jwt-of-the-app"))
+        events = [json.loads(line) for line in err.getvalue().splitlines() if line.startswith("{")]
+        return code, events, output.read_text().split() if output.exists() else None
+
+    @staticmethod
+    def never(request, timeout=0):
+        raise AssertionError(f"no request expected, got {getattr(request, 'full_url', request)}")
+
+    def test_without_a_config_neither_command_reports_stale_nor_unsets_anything(self):
+        # Negative: no --config is a named refusal with exit 2, never a probe of some built-in URL or an unset of
+        # some built-in routes.
+        for command in ("offhost-probe", "offhost-unset"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+                gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+                opener = mock.Mock(side_effect=gh)
+                code, events, outputs = self.run_main([command], opener, tmp)
+                self.assertEqual(code, route_guard.OFFHOST_REFUSED)
+                self.assertEqual(code, 2)
+                self.assertEqual([(e["event"], e["code"]) for e in events],
+                                 [(f"{command.replace('-', '_')}_refused", "missing_config")])
+                self.assertIsNone(outputs)  # no stale=, no confirmed=
+                opener.assert_not_called()
+                self.assertEqual(gh.vars, {name: SMALL for name in ALL_ROUTES})
+
+    def test_a_config_file_that_is_not_there_is_missing_config(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            absent = str(Path(tmp) / "absent.json")
+            for command in ("offhost-probe", "offhost-unset"):
+                with self.subTest(command=command):
+                    code, events, outputs = self.run_main([command, "--config", absent], self.never, tmp)
+                    self.assertEqual((code, events[-1]["code"], outputs), (2, "missing_config", None))
+
+    def test_a_config_without_what_a_command_needs_is_refused_by_name(self):
+        # Negative: each command names the key it lacks, writes no output and makes no request.
+        cases = (
+            ("offhost-probe", {"public_url": None}, "missing_public_url"),
+            ("offhost-probe", {"repositories": None}, "missing_repositories"),
+            ("offhost-unset", {"route_guard": {}}, "missing_route_variables"),
+            ("offhost-unset", {"route_guard": None}, "missing_route_variables"),
+            ("offhost-unset", {"repositories": None}, "missing_repositories"),
+        )
+        for command, changes, code_name in cases:
+            with (self.subTest(command=command, changes=changes),
+                  tempfile.TemporaryDirectory(prefix="guard-test-") as tmp):
+                gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+                opener = mock.Mock(side_effect=gh)
+                code, events, outputs = self.run_main([command, "--config", self.config(tmp, **changes)], opener, tmp)
+                self.assertEqual((code, events[-1]["code"], outputs), (2, code_name, None))
+                opener.assert_not_called()
+                self.assertEqual(gh.events, [])
+
+    def test_with_a_config_the_probe_reads_the_configs_public_url(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            opener = self.opener({"/health": self.health(2)})
+            agents = []
+            spy = lambda request, timeout=0: (agents.append(request.get_header("User-agent")), opener(request))[1]
+            code, events, outputs = self.run_main(["offhost-probe", "--config", str(FIXTURE_CONFIG)], spy, tmp)
+        self.assertEqual((code, outputs), (0, ["stale=false", "confirmed=false"]))
+        self.assertEqual(opener.calls, [FIXTURE["public_url"] + "/health"])
+        self.assertEqual(agents, [ci_names.DEFAULT.user_agent])
+        self.assertEqual(events[-1]["event"], "offhost_probe")
+
+    def test_the_url_and_repository_flags_override_the_config(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            seen = []
+            with mock.patch.object(route_guard, "offhost_probe", return_value=(True, "why")), \
+                    mock.patch.object(route_guard, "previous_run_failed",
+                                      side_effect=lambda repo, *_a: seen.append(repo) or True):
+                code, _, outputs = self.run_main(
+                    ["offhost-probe", "--config", self.config(tmp, public_url=None, repositories=None),
+                     "--url", "https://other.example", "--repo", "acme/widgets"], self.never, tmp)
+                self.assertEqual(route_guard.offhost_probe.call_args.args[0], "https://other.example")
+        self.assertEqual((code, outputs, seen), (1, ["stale=true", "confirmed=true"], ["acme/widgets"]))
+
+    def test_two_stale_runs_in_a_row_confirm_and_one_does_not(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(self.command(False, None, tmp), (0, ["stale=false", "confirmed=false"]))
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(self.command(True, None, tmp), (1, ["stale=true", "confirmed=false"]))
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(self.command(True, False, tmp), (1, ["stale=true", "confirmed=false"]))
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(self.command(True, True, tmp), (1, ["stale=true", "confirmed=true"]))
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            self.assertEqual(self.command(False, True, tmp), (0, ["stale=false", "confirmed=false"]))
+
+    ENV = {"CI_APP_ID": "12345", "CI_APP_PRIVATE_KEY": "-----BEGIN RSA PRIVATE KEY-----\nkey\n-----END RSA PRIVATE KEY-----\n"}
+
+    def unset(self, gh, env=None, jwt=None, config=FIXTURE_CONFIG):
+        class Tap(io.StringIO):
+            def write(inner, text):  # noqa: N805 - a print lands in the same order as the calls
+                gh.events.append(("stdout", text))
+                return super().write(text)
+
+        out = Tap()
+        with (
+            mock.patch.dict(os.environ, {**self.ENV, **(env or {})}, clear=False),
+            mock.patch.object(route_guard, "log"),
+            contextlib.redirect_stdout(out),
+        ):
+            self.stdout = out
+            return route_guard.main(["offhost-unset", "--config", str(config)], opener=gh,
+                                    jwt=jwt or (lambda app_id, path: "jwt-of-the-app"))
+
+    def test_the_off_host_guard_unsets_every_route_and_never_sets_one(self):
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES}, filler=40)
+        self.assertEqual(self.unset(gh), 0)
+        self.assertEqual([n for n in gh.vars if n in ROUTES], [])
+        self.assertEqual(gh.sets(), [])
+        self.assertEqual(len([w for w in gh.writes() if w[0] == "DELETE"]), len(ALL_ROUTES))
+        self.assertEqual(self.unset(gh), 0)  # idempotent: the second run has nothing to do
+        self.assertEqual(len(gh.writes()), len(ALL_ROUTES))
+
+    def test_the_off_host_guard_unsets_exactly_the_configs_routes_and_extra_routes(self):
+        unrelated = {"RUNNER_UNRELATED": SMALL, "OTHER": "x"}
+        gh = FakeGithub({**{name: SMALL for name in [*ALL_ROUTES, *EXTRA_ROUTES]}, **unrelated})
+        self.assertEqual(self.unset(gh), 0)
+        self.assertEqual(gh.vars, unrelated)
+        self.assertEqual(sorted(w[1].lstrip("/") for w in gh.writes()), sorted([*ROUTES, *EXTRA_ROUTES]))
+        self.assertEqual(gh.sets(), [])
+        # Another config's routes are the only ones another run unsets.
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            config = self.config(tmp, route_guard={"route_variables": {"RUNNER_X": "small"}})
+            gh = FakeGithub({"RUNNER_X": SMALL, **{name: SMALL for name in ALL_ROUTES}})
+            self.assertEqual(self.unset(gh, config=config), 0)
+        self.assertEqual(gh.vars, {name: SMALL for name in ALL_ROUTES})
+        self.assertEqual(gh.writes(), [("DELETE", "/RUNNER_X", None)])
+
+    def test_the_off_host_guard_also_unsets_the_medium_lite_route_an_operator_configured(self):
+        # medium-lite is configured on the server, outside the route variables: the off-host copy of the config names
+        # it in offhost_extra_routes, so a dead server still loses it and its jobs do not sit queued on a label nobody
+        # serves. Unset, nothing is written for it.
+        lite = "RUNNER_LINUX_X64_MEDIUM_LITE"
+        gh = FakeGithub({**{name: SMALL for name in ALL_ROUTES},
+                         lite: '["self-hosted","Linux","X64","ci-runners-medium-lite"]'})
+        self.assertEqual(self.unset(gh), 0)
+        self.assertNotIn(lite, gh.vars)
+        self.assertEqual(gh.sets(), [])
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        self.assertEqual(self.unset(gh), 0)
+        self.assertFalse(any(lite in str(write) for write in gh.writes()))
+
+    def test_the_token_is_masked_before_anything_uses_it_and_only_it_touches_the_variables(self):
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        self.assertEqual(self.unset(gh), 0)
+        events = gh.events
+        mask = events.index(("stdout", "::add-mask::ghs_scoped"))
+        first_variable_call = next(i for i, e in enumerate(events) if e[0] == "github" and "/actions/variables" in e[2])
+        self.assertLess(mask, first_variable_call)
+        self.assertEqual(set(gh.variable_auth), {"Bearer ghs_scoped"})  # never the App's own JWT
+        self.assertNotIn("jwt-of-the-app", "".join(str(e) for e in events if e[0] == "stdout"))
+
+    def test_without_the_apps_id_or_key_nothing_is_called(self):
+        for missing in ("CI_APP_ID", "CI_APP_PRIVATE_KEY"):
+            gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+            self.assertEqual(self.unset(gh, env={missing: ""}), 1, missing)
+            self.assertEqual((gh.events, gh.requests), ([], []))
+
+    def test_no_token_means_no_variable_is_touched(self):
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        gh.accept_keys = set()  # the App was not granted Variables: write
+        self.assertEqual(self.unset(gh), 1)
+        self.assertEqual(gh.requests, [])
+        self.assertEqual(len([n for n in gh.vars if n in ROUTES]), len(ALL_ROUTES))  # untouched
+        self.assertNotIn("::add-mask::", self.stdout.getvalue())
+
+    def test_a_signing_failure_is_reported_by_type_and_never_leaks_the_key(self):
+        def jwt(app_id, path):
+            raise RuntimeError(Path(path).read_text())  # an error carrying the key text
+
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        logged = []
+        with mock.patch.dict(os.environ, self.ENV), mock.patch.object(route_guard, "log", lambda *a, **k: logged.append((a, k))):
+            code = route_guard.main(["offhost-unset", "--config", str(FIXTURE_CONFIG)], opener=gh, jwt=jwt)
+        self.assertEqual(code, 1)
+        self.assertNotIn("BEGIN RSA", json.dumps(logged))
+        self.assertIn("RuntimeError", json.dumps(logged))
+        self.assertEqual(gh.requests, [])
+
+    def test_the_off_host_guard_reports_a_permission_it_does_not_have(self):
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        gh.forbidden = True
+        self.assertEqual(self.unset(gh), 1)
+        self.assertEqual(gh.writes(), [])
+
+    def test_a_delete_that_does_not_take_fails_the_job(self):
+        gh = FakeGithub({name: SMALL for name in ALL_ROUTES})
+        gh.lost_writes = {"RUNNER_LINUX_X64_SMALL"}
+        self.assertEqual(self.unset(gh), 1)
+        self.assertEqual(gh.sets(), [])
+
+
+class ScopedTokenTests(unittest.TestCase):
+    """The off-host token must carry the repository-variables permission and nothing
+    else: `actions/create-github-app-token` has no input for it, and a request without
+    a permission gives the token everything the App has, administration included."""
+
+    def mint(self, gh, **kwargs):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            return route_guard.mint_variables_token(
+                "12345", OffHostTests.ENV["CI_APP_PRIVATE_KEY"], "o/r", gh,
+                kwargs.pop("jwt", lambda app_id, path: "jwt-of-the-app"), **kwargs
+            )  # fmt: skip
+
+    def test_one_repository_one_permission_asked_for_with_the_apps_jwt(self):
+        gh = FakeGithub()
+        self.assertEqual(self.mint(gh), "ghs_scoped")
+        lookup, mint = gh.app_calls
+        self.assertEqual((lookup[0], lookup[1], lookup[3]), ("GET", "/repos/o/r/installation", "Bearer jwt-of-the-app"))
+        self.assertEqual((mint[0], mint[1], mint[3]), ("POST", "/app/installations/7/access_tokens", "Bearer jwt-of-the-app"))
+        self.assertEqual(mint[2], {"repositories": ["r"], "permissions": {"actions_variables": "write"}})
+        self.assertEqual(gh.requests, [])  # nothing touched a variable
+
+    def test_no_request_ever_leaves_the_permissions_out_or_names_more_than_one(self):
+        gh = FakeGithub()
+        gh.accept_keys = set()  # nothing is accepted: every name is tried
+        with self.assertRaises(route_guard.GithubError):
+            self.mint(gh)
+        posts = [call[2] for call in gh.app_calls if call[0] == "POST"]
+        self.assertEqual([list(p["permissions"]) for p in posts], [["actions_variables"], ["variables"]])
+        for body in posts:
+            self.assertEqual(list(body), ["repositories", "permissions"])
+            self.assertEqual(list(body["permissions"].values()), ["write"])
+            self.assertEqual(body["repositories"], ["r"])
+
+    def test_the_fallback_name_is_used_when_the_first_is_refused(self):
+        gh = FakeGithub()
+        gh.accept_keys = {"variables"}
+        self.assertEqual(self.mint(gh), "ghs_scoped")
+        self.assertEqual([c[2]["permissions"] for c in gh.app_calls if c[0] == "POST"],
+                         [{"actions_variables": "write"}, {"variables": "write"}])  # fmt: skip
+
+    def test_an_installation_without_the_permission_gets_no_token(self):
+        gh = FakeGithub()
+        gh.accept_keys = set()
+        with self.assertRaises(route_guard.GithubError) as caught:
+            self.mint(gh)
+        self.assertEqual(caught.exception.status, 422)
+        self.assertEqual(gh.revoked, [])
+
+    def test_a_token_that_can_do_more_than_variables_is_revoked_and_refused(self):
+        for permissions in (
+            {"metadata": "read", "actions_variables": "write", "administration": "write"},
+            {"metadata": "read", "administration": "write"},
+            {"metadata": "read", "actions_variables": "read"},
+            {"metadata": "read"},
+        ):
+            gh = FakeGithub()
+            gh.token_permissions = permissions
+            with self.assertRaises(route_guard.GithubError):
+                self.mint(gh)
+            self.assertEqual(gh.revoked, ["Bearer ghs_scoped"], permissions)
+
+    def test_a_token_for_other_repositories_is_revoked_and_refused(self):
+        for repositories in ([{"name": "r"}, {"name": "other"}], [{"name": "other"}]):
+            gh = FakeGithub()
+            gh.token_repositories = repositories
+            with self.assertRaises(route_guard.GithubError):
+                self.mint(gh)
+            self.assertEqual(gh.revoked, ["Bearer ghs_scoped"])
+
+    def test_a_real_key_is_signed_by_the_real_openssl_through_the_temporary_file(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            key_path = Path(tmp) / "app.pem"
+            subprocess.run(["openssl", "genrsa", "-out", str(key_path), "2048"], check=True, capture_output=True)
+            gh = FakeGithub()
+            token = route_guard.mint_variables_token("12345", key_path.read_text(), "o/r", gh)
+        self.assertEqual(token, "ghs_scoped")
+        header, claims, signature = gh.app_calls[0][3].removeprefix("Bearer ").split(".")
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(claims + "==="))["iss"], "12345")
+        self.assertTrue(signature)  # the real app_jwt signed it
+
+    def test_the_key_is_a_private_temporary_file_that_is_gone_afterwards(self):
+        seen = {}
+
+        def jwt(app_id, path):
+            seen["mode"] = os.stat(path).st_mode & 0o777
+            seen["text"] = Path(path).read_text()
+            seen["path"] = path
+            return "jwt"
+
+        self.mint(FakeGithub(), jwt=jwt)
+        self.assertEqual(seen["mode"], 0o600)
+        self.assertEqual(seen["text"], OffHostTests.ENV["CI_APP_PRIVATE_KEY"])
+        self.assertFalse(os.path.exists(seen["path"]))
+
+        def failing(app_id, path):
+            seen["path"] = path
+            raise RuntimeError("openssl failed")
+
+        with self.assertRaises(RuntimeError):
+            self.mint(FakeGithub(), jwt=failing)
+        self.assertFalse(os.path.exists(seen["path"]))  # not left behind on failure either
+
+
+STUCK_JOB_STATUS = Path(__file__).with_name("route_guard.stuck-job-status.json")
+
+
+class StuckJobTests(unittest.TestCase):
+    """One medium job GitHub never handed to a runner, during settle pacing
+    after the image refresh, turned every route off while medium served p90 2-3 s."""
+
+    def cfg(self):
+        return route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x")
+
+    def incident(self):
+        """The live status shape, at the values of the 06:34:51 flip."""
+        return json.loads(STUCK_JOB_STATUS.read_text())
+
+    def judged(self, status):
+        explained = {}
+        verdict = route_guard.judge(self.cfg(), status, explained, {}, None)
+        return verdict, explained
+
+    def no_settle(self, status, age=None):
+        """Admission's latest refusal is a settle older than the grace, or (age None) a resource one."""
+        now = status["now"]
+        if age is None:
+            status["admission"]["last_refusal"] = list(status["admission"]["last_capacity_refusal"])
+        else:
+            status["admission"]["last_refusal"] = ["settle", now - age]
+        return status
+
+    def nothing_bound(self, status, kind="medium"):
+        for window in status["runner_health_windows"].values():
+            window[kind]["job_bound"] = 0
+        return status
+
+    def test_the_incident_status_trips_nothing_and_says_why(self):
+        status = self.incident()
+        (service, immediate), explained = self.judged(status)
+        self.assertEqual((service, immediate), ([], []))
+        self.assertEqual(explained["paced"], {"medium": "queued_unserved:medium:172s:settle"})
+        self.assertEqual(explained["blocked"], {})  # pacing does not make the class full
+        # Without the settle refusal, the class still served its other jobs promptly.
+        (service, immediate), explained = self.judged(self.no_settle(self.incident()))
+        self.assertEqual((service, immediate), ([], []))
+        self.assertEqual(explained["paced"], {"medium": "queued_unserved:medium:172s:stranded"})
+
+    def test_the_guard_keeps_the_routes_on_through_the_incident(self):
+        clock, gh = Clock(), FakeGithub()
+        healthy = self.incident()
+        healthy["queue"]["medium"].update(unserved=0, oldest_unserved_s=None)
+        current = {"status": healthy}
+
+        def probe():
+            return {**current["status"], "now": clock(), "reconcile": {"last_at": clock() - 10}}, None
+
+        tmp = Path(tempfile.mkdtemp(prefix="guard-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cfg = route_guard.Config(repo="o/r", app={}, root=tmp, status_url="x", enabled=True, classes=("medium",),
+                                 routes=dict(ROUTES))
+        states = []
+        guard = route_guard.Guard(cfg, route_guard.Variables("o/r", Token(), gh, routes=cfg.routes), clock=clock,
+                                  scheduler_probe=probe, fcd_probe=lambda: None,
+                                  public_probe=lambda: (False, "heartbeat_age=1s"))
+        guard.save_state = states.append
+        with mock.patch.object(route_guard, "log"):
+            for _ in range(int(cfg.restore_after_s // 15) + 1):
+                clock.advance(15)
+                guard.tick()
+            on = sorted(n for n, v in gh.vars.items() if n in ROUTES and v)
+            self.assertEqual(on, MEDIUM_ROUTES)
+            stuck = self.no_settle(self.incident())  # the settle grace runs out; the job stays stranded
+            current["status"] = stuck
+            for _ in range(40):  # ten minutes: the job sat until its run was cancelled at 06:53
+                clock.advance(15)
+                guard.tick()
+        self.assertEqual(sorted(n for n, v in gh.vars.items() if n in ROUTES and v), MEDIUM_ROUTES)
+        self.assertEqual((states[-1]["healthy"], states[-1]["full"]), (True, {}))
+        self.assertEqual(states[-1]["capacity"], ["queued_unserved:medium:172s:stranded"])
+
+    def test_a_class_that_binds_nothing_still_trips_without_a_refusal(self):
+        status = self.nothing_bound(self.no_settle(self.incident()))
+        status["admission"]["last_capacity_refusal"] = None
+        status["admission"]["last_refusal"] = None
+        (service, immediate), explained = self.judged(status)
+        self.assertEqual(immediate, ["queued_unserved:medium:172s"])
+        self.assertEqual(explained["paced"], {})
+
+    def test_two_unserved_jobs_with_nothing_bound_trip_after_the_settle_grace(self):
+        status = self.nothing_bound(self.no_settle(self.incident(), age=121.0))
+        status["queue"]["medium"].update(queued=2, unserved=2)
+        (service, immediate), explained = self.judged(status)
+        self.assertEqual(immediate, ["queued_unserved:medium:172s"])
+        # Inside the grace the same backlog is pacing.
+        status["admission"]["last_refusal"] = ["settle", status["now"] - 120.0]
+        self.assertEqual(self.judged(status)[0], ([], []))
+
+    def test_settle_explains_a_wait_only_up_to_the_grace_past_the_threshold(self):
+        status = self.nothing_bound(self.incident())
+        for age, expected in ((210.0, []), (211.0, ["queued_unserved:medium:211s"])):
+            with self.subTest(age=age):
+                status["queue"]["medium"]["oldest_unserved_s"] = age
+                self.assertEqual(self.judged(status)[0], ([], expected))
+
+    def test_settle_counts_only_on_a_status_that_keeps_capacity_refusals_apart(self):
+        # An older scheduler's last_refusal was its only refusal: today's 30 s window applies to settle there.
+        status = self.nothing_bound(self.incident())
+        del status["admission"]["last_capacity_refusal"]
+        self.assertEqual(self.judged(status)[0], ([], ["queued_unserved:medium:172s"]))
+
+    def test_a_stranded_job_needs_prompt_starts_and_more_binds_than_waiting_jobs(self):
+        for name, change in {
+            "slow p90": lambda s: s["latency_windows_by_class"]["600"]["medium"].update(p90=31.0),
+            "no starts": lambda s: s["latency_windows_by_class"]["600"]["medium"].update(count=0, p90=None),
+            "as many waiting as bound": lambda s: s["queue"]["medium"].update(
+                unserved=s["runner_health_windows"]["300"]["medium"]["job_bound"]),
+            "held for failures": lambda s: s["admission"]["runner_failure_hold"].update(medium=True),
+            "older scheduler, no per-class waits": lambda s: s.pop("latency_windows_by_class"),
+            "older scheduler, no runner health": lambda s: s.pop("runner_health_windows"),
+            "older scheduler, no unserved count": lambda s: s["queue"]["medium"].pop("unserved"),
+        }.items():
+            with self.subTest(name):
+                status = self.no_settle(self.incident())
+                change(status)
+                self.assertEqual(self.judged(status)[0], ([], ["queued_unserved:medium:172s"]))
+        # Only the bound count of the never-online window counts, not a longer one.
+        status = self.no_settle(self.incident())
+        status["runner_health_windows"]["300"]["medium"]["job_bound"] = 1
+        self.assertEqual(self.judged(status)[0], ([], ["queued_unserved:medium:172s"]))
+
+    def test_without_the_capacity_argument_every_wait_is_health(self):
+        self.assertEqual(route_guard.judge(self.cfg(), self.incident()), ([], ["queued_unserved:medium:172s"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+MINT_FAILURE_STATUS = Path(__file__).with_name("route_guard.mint-failure-status.json")
+SMALL_ON = ["RUNNER_LINUX_ARM_SMALL", "RUNNER_LINUX_X64_SMALL"]
+
+
+class TransientMintFailureTests(unittest.TestCase):
+    """Twice in one evening: one GitHub error minting a small runner put a 30 s backoff on a small class
+    that admission was refusing for available_memory, so the guard saw it held, not full, and turned every route
+    off for at least ten minutes. A backoff now holds a class only once its failures are sustained."""
+
+    def cfg(self, **over):
+        return route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x", **over)
+
+    def incident(self, moment):
+        return json.loads(MINT_FAILURE_STATUS.read_text())[moment]
+
+    def judged(self, status, **over):
+        explained = {}
+        verdict = route_guard.judge(self.cfg(**over), status, explained, {}, None)
+        return verdict, explained
+
+    @staticmethod
+    def streak(status, count, since_ago=0.0, kind="small"):
+        status["admission"]["failure_streak"][kind] = {"count": count, "since": status["now"] - since_ago}
+        return status
+
+    @staticmethod
+    def legacy(status):
+        """The status the installed scheduler serves: no failure_streak."""
+        del status["admission"]["failure_streak"]
+        return status
+
+    def test_one_mint_failure_during_the_backlog_leaves_small_full(self):
+        for moment, age in (("2026-12-02T21:01:42Z", 113), ("2026-12-02T21:24:47Z", 223)):
+            with self.subTest(moment=moment):
+                status = self.incident(moment)
+                self.assertGreater(status["admission"]["blocked_until"]["small"], status["now"])  # the backoff
+                (service, immediate), explained = self.judged(status)
+                self.assertEqual((service, immediate), ([], []))
+                self.assertEqual(explained["blocked"], {"small": f"queued_unserved:small:{age}s:available_memory"})
+                self.assertEqual(route_guard.admission_view(status)[2], frozenset())
+
+    def test_the_installed_scheduler_status_flips_exactly_as_it_did_that_night(self):
+        # The guard's journal: decision off, reasons ["queued_unserved:small:113s"], then ["queued_unserved:small:223s"].
+        for moment, age in (("2026-12-02T21:01:42Z", 113), ("2026-12-02T21:24:47Z", 223)):
+            with self.subTest(moment=moment):
+                status = self.legacy(self.incident(moment))
+                self.assertEqual(route_guard.admission_view(status)[2], frozenset({"small"}))
+                (service, immediate), explained = self.judged(status)
+                self.assertEqual((service, immediate), ([], [f"queued_unserved:small:{age}s"]))
+                self.assertNotIn("small", explained["blocked"])
+                # Whatever the thresholds, a status without the field keeps today's rule.
+                self.assertEqual(self.judged(status, failure_hold_streak=99, failure_hold_s=1e9)[0],
+                                 ([], [f"queued_unserved:small:{age}s"]))
+
+    def test_sustained_failures_still_hold_the_class_and_turn_the_routes_off(self):
+        for name, count, since_ago in (("three in a row", 3, 5.0), ("seven in a row", 7, 60.0),
+                                       ("two over two minutes", 2, 120.0)):
+            with self.subTest(name):
+                status = self.streak(self.incident("2026-12-02T21:01:42Z"), count, since_ago)
+                self.assertEqual(route_guard.admission_view(status)[2], frozenset({"small"}))
+                (service, immediate), explained = self.judged(status)
+                self.assertEqual(immediate, ["queued_unserved:small:113s"])
+                self.assertNotIn("small", explained["blocked"])
+        # Two failures 119 s apart are not yet sustained.
+        status = self.streak(self.incident("2026-12-02T21:01:42Z"), 2, 119.0)
+        self.assertEqual(self.judged(status)[0], ([], []))
+
+    def test_a_streak_without_a_backoff_holds_nothing(self):
+        status = self.streak(self.incident("2026-12-02T21:01:42Z"), 9, 600.0)
+        status["admission"]["blocked_until"]["small"] = status["now"] - 1.0  # the backoff has run out
+        self.assertEqual(route_guard.admission_view(status)[2], frozenset())
+        self.assertEqual(self.judged(status)[0], ([], []))
+
+    def test_a_no_create_backoff_follows_the_same_rule(self):
+        status = self.incident("2026-12-02T21:01:42Z")
+        status["admission"]["blocked_until"]["small"] = 0.0
+        status["admission"]["no_create_until"]["small"] = status["now"] + 2.0
+        self.assertEqual(route_guard.admission_view(status)[2], frozenset())
+        self.assertEqual(route_guard.admission_view(self.streak(status, 3))[2], frozenset({"small"}))
+
+    def test_an_unreadable_streak_entry_counts_the_backoff_as_a_hold(self):
+        for entry in (None, {}, {"count": "x", "since": None}, {"count": 1, "since": "x"}):
+            with self.subTest(entry=entry):
+                status = self.incident("2026-12-02T21:01:42Z")
+                status["admission"]["failure_streak"]["small"] = entry
+                self.assertEqual(route_guard.admission_view(status)[2], frozenset({"small"}))
+        status = self.incident("2026-12-02T21:01:42Z")
+        del status["admission"]["failure_streak"]["small"]
+        self.assertEqual(route_guard.admission_view(status)[2], frozenset({"small"}))
+
+    def test_a_failure_with_an_empty_queue_flips_nothing_either_way(self):
+        for status in (self.incident("2026-12-02T21:01:42Z"),
+                       self.streak(self.incident("2026-12-02T21:01:42Z"), 5, 300.0),
+                       self.legacy(self.incident("2026-12-02T21:01:42Z"))):
+            for queue in status["queue"].values():
+                queue.update(queued=0, unserved=0, oldest_unserved_s=None, oldest_s=None)
+            status["latency_windows"]["600"]["longest"] = [1.0] * 5  # nothing waited either
+            self.assertEqual(self.judged(status)[0], ([], []))
+
+    def guard(self, clock, gh, current, tmp):
+        def probe():
+            # The incident status, moved to the guard's clock.
+            status = json.loads(json.dumps(current["status"]))
+            shift = clock() - status["now"]
+            admission = status["admission"]
+            status["now"] += shift
+            status["reconcile"]["last_at"] += shift
+            for key in ("last_refusal", "last_capacity_refusal"):
+                admission[key][1] += shift
+            for key in ("blocked_until", "no_create_until"):
+                admission[key] = {k: v + shift if v else v for k, v in admission[key].items()}
+            for entry in (admission.get("failure_streak") or {}).values():
+                if entry["since"] is not None:
+                    entry["since"] += shift
+            return status, None
+
+        cfg = route_guard.Config(repo="o/r", app={}, root=tmp, status_url="x", enabled=True, classes=("small",),
+                                 routes=dict(ROUTES))
+        states = []
+        guard = route_guard.Guard(cfg, route_guard.Variables("o/r", Token(), gh, routes=cfg.routes), clock=clock,
+                                  scheduler_probe=probe, fcd_probe=lambda: None,
+                                  public_probe=lambda: (False, "heartbeat_age=1s"))
+        guard.save_state = states.append
+        return guard, states
+
+    def replay(self, moment, edit=lambda status: status, restart=False):
+        """Arm the small routes on a drained queue, then serve the incident status for two minutes."""
+        clock, gh = Clock(), FakeGithub()
+        tmp = Path(tempfile.mkdtemp(prefix="guard-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        drained = self.incident(moment)
+        for queue in drained["queue"].values():
+            queue.update(queued=0, unserved=0, oldest_unserved_s=None)
+        drained["admission"]["blocked_until"]["small"] = 0.0
+        drained["admission"].get("failure_streak", {}).pop("small", None)
+        drained["latency_windows"]["600"].update(p95=1.0, longest=[1.0] * 5)
+        current = {"status": drained}
+        guard, states = self.guard(clock, gh, current, tmp)
+        with mock.patch.object(route_guard, "log"):
+            for _ in range(int(guard.cfg.restore_after_s // 15) + 1):
+                clock.advance(15)
+                guard.tick()
+            self.assertEqual(sorted(n for n, v in gh.vars.items() if n in ROUTES and v), SMALL_ON)
+            current["status"] = edit(self.incident(moment))
+            for i in range(8):
+                if restart and i == 4:  # a guard restarted in the middle of the hold
+                    guard, states = self.guard(clock, gh, current, tmp)
+                clock.advance(15)
+                guard.tick()
+        return sorted(n for n, v in gh.vars.items() if n in ROUTES and v), states[-1]
+
+    def test_the_guard_keeps_the_routes_on_through_both_flips(self):
+        for moment in ("2026-12-02T21:01:42Z", "2026-12-02T21:24:47Z"):
+            for restart in (False, True):
+                with self.subTest(moment=moment, restart=restart):
+                    on, state = self.replay(moment, restart=restart)
+                    self.assertEqual(on, SMALL_ON)
+                    self.assertEqual((state["healthy"], state["reasons"]), (True, []))
+                    self.assertIn("small", state["full"])
+
+    def test_the_guard_turns_the_routes_off_for_a_sustained_failure_or_an_installed_scheduler(self):
+        for name, edit in (("three in a row", lambda status: self.streak(status, 3)),
+                           ("installed scheduler", self.legacy)):
+            for restart in (False, True):
+                with self.subTest(name, restart=restart):
+                    on, state = self.replay("2026-12-02T21:01:42Z", edit, restart)
+                    self.assertEqual(on, [])
+                    self.assertFalse(state["healthy"])
+                    self.assertTrue(state["reasons"][0].startswith("queued_unserved:small:"))

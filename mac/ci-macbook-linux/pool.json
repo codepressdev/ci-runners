@@ -1,0 +1,16 @@
+{
+  "max_guests": 4,
+  "max_load5": 12,
+  "memory_reserve_gib": 32,
+  "load_hysteresis": 2,
+  "native_busy_slots": 1,
+  "max_swap_growth_gib": 1,
+  "swap_window_seconds": 300,
+  "sample_seconds": 15,
+  "heartbeat_seconds": 60,
+  "metrics_retention_days": 14,
+  "guest_memory_gib": 12,
+  "slot_retry_limit": 3,
+  "slot_retry_window_seconds": 300,
+  "slot_retry_backoff_seconds": 300
+}

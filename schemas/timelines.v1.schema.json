@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/ci-runners/schemas/timelines.v1.schema.json",
+  "title": "timelines.jsonl v1",
+  "description": "Each line of <root>/sched/timelines.jsonl, written by scheduler.py (Scheduler.record) once per finished job it served. Rows carry `v`: 1.",
+  "$ref": "#/$defs/timeline_row",
+  "$defs": {
+    "timeline_row": {
+      "type": "object",
+      "description": "One finished job the scheduler served: a line of <root>/sched/timelines.jsonl.",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "job_id": {
+          "type": "integer",
+          "description": "GitHub's job id"
+        },
+        "run_id": {
+          "type": ["integer", "null"]
+        },
+        "run_attempt": {
+          "type": ["integer", "null"]
+        },
+        "repository": {
+          "type": "string",
+          "description": "owner/name; only on a job of a repository other than the first configured one (a row without it is the first's)"
+        },
+        "workflow": {
+          "type": ["string", "null"]
+        },
+        "job_name": {
+          "type": ["string", "null"]
+        },
+        "class": {
+          "type": "string",
+          "description": "the runner class (config-driven name)"
+        },
+        "shape": {
+          "type": ["object", "null"],
+          "description": "the VM size fcd reported, e.g. vcpus and memory_gib"
+        },
+        "conclusion": {
+          "type": ["string", "null"]
+        },
+        "vm": {
+          "type": ["string", "null"]
+        },
+        "runner": {
+          "type": ["string", "null"]
+        },
+        "origin": {
+          "enum": ["warm", "created"],
+          "description": "warm: the runner was waiting before the job was queued"
+        },
+        "t": {
+          "$ref": "#/$defs/timeline_marks"
+        },
+        "span_s": {
+          "type": "object",
+          "description": "span name -> seconds, for each span whose two marks are known",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "fcd_phases_ms": {
+          "type": "object",
+          "description": "fcd's create and assign phases",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "vm_end": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": ["string", "null"]
+            },
+            "runner": {
+              "type": ["object", "null"]
+            }
+          },
+          "required": ["reason", "runner"]
+        },
+        "resources": {
+          "$ref": "#/$defs/timeline_resources"
+        }
+      },
+      "required": [
+        "v",
+        "job_id",
+        "run_id",
+        "run_attempt",
+        "workflow",
+        "job_name",
+        "class",
+        "conclusion",
+        "vm",
+        "runner",
+        "origin",
+        "t"
+      ]
+    },
+    "timeline_marks": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": ["number", "null"],
+          "description": "when the job became a runner's to take (unix seconds)"
+        },
+        "created": {
+          "type": "number",
+          "description": "GitHub's creation time; only for a job GitHub held back"
+        },
+        "seen": {
+          "type": "number"
+        },
+        "vm_ready": {
+          "type": ["number", "null"]
+        },
+        "runner_online": {
+          "type": ["number", "null"]
+        },
+        "first_step": {
+          "type": ["number", "null"]
+        },
+        "done": {
+          "type": ["number", "null"]
+        },
+        "held_s": {
+          "type": "number",
+          "description": "seconds GitHub held it queued beside an idle runner; only when nonzero"
+        }
+      },
+      "required": [
+        "queued",
+        "seen",
+        "vm_ready",
+        "runner_online",
+        "first_step",
+        "done"
+      ]
+    },
+    "timeline_resources": {
+      "type": "object",
+      "properties": {
+        "peak_rss_bytes": {
+          "type": ["integer", "null"]
+        },
+        "cpu_seconds": {
+          "type": "number"
+        },
+        "disk_written_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_anon_peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_cache_peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_available_min_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scratch_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["peak_rss_bytes", "cpu_seconds", "disk_written_bytes"]
+    }
+  }
+}

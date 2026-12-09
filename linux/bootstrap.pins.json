@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "about": "The pinned downloads bootstrap.py builds a first image from. Each file is checked against its sha256 here before it is used; the Ubuntu cloud image, its kernel and initrd are checked against Ubuntu's signed checksum lists instead (build_image.py). Firecracker must be a 1.17 release (firecracker_image_snapshot.REQUIRED_FIRECRACKER).",
+  "firecracker": {
+    "version": "v1.17.0",
+    "url": "https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz",
+    "sha256": "06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558",
+    "member": "release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64"
+  },
+  "runner": {
+    "version": "2.338.2",
+    "sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+  },
+  "ubuntu": {
+    "release_date": "20261017",
+    "keyring": "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
+  }
+}

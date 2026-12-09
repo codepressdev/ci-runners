@@ -1,0 +1,1890 @@
+[
+  {
+    "request": {
+      "run_id": "7001",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 33.90909090909091,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 567.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793722497.9154916,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 4,
+        "counts": 5,
+        "completions_15m": 16,
+        "finish_rate_per_min": 1.0666666666666667,
+        "headroom": 7,
+        "running": 4,
+        "p50_runtime_s": 186.5,
+        "service_rate": 3.53887399463807
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 12,
+        "completions_15m": 10,
+        "finish_rate_per_min": 0.6666666666666666,
+        "headroom": 6,
+        "running": 0,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.9523809523809523
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 5,
+        "finish_rate_per_min": 0.3333333333333333,
+        "headroom": 4,
+        "running": 0,
+        "p50_runtime_s": 353.5,
+        "service_rate": 0.6789250353606789
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7002",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 27.0,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 1795.5,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793722733.4303815,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 1,
+        "counts": 4,
+        "completions_15m": 18,
+        "finish_rate_per_min": 1.2,
+        "headroom": 4,
+        "running": 3,
+        "p50_runtime_s": 189.0,
+        "service_rate": 2.2222222222222223
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 20,
+        "completions_15m": 9,
+        "finish_rate_per_min": 0.6,
+        "headroom": 4,
+        "running": 0,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.6349206349206349
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7003",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 9, "medium": 28, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 491.40000000000003,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793722781.2774315,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 4,
+        "counts": 9,
+        "completions_15m": 18,
+        "finish_rate_per_min": 1.2,
+        "headroom": 0,
+        "running": 5,
+        "p50_runtime_s": 189.0,
+        "service_rate": 1.5873015873015872
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 28,
+        "completions_15m": 9,
+        "finish_rate_per_min": 0.6,
+        "headroom": 0,
+        "running": 0,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.6
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 0,
+        "running": 0,
+        "p50_runtime_s": 353.0,
+        "service_rate": 0.4666666666666667
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7004",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 582.3529411764706,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 945.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793723091.6135485,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 6,
+        "counts": 5,
+        "completions_15m": 17,
+        "finish_rate_per_min": 1.1333333333333333,
+        "headroom": 0,
+        "running": 3,
+        "p50_runtime_s": 189.0,
+        "service_rate": 1.1333333333333333
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 13,
+        "counts": 12,
+        "completions_15m": 9,
+        "finish_rate_per_min": 0.6,
+        "headroom": 0,
+        "running": 10,
+        "p50_runtime_s": 378.0,
+        "service_rate": 1.5873015873015872
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 0,
+        "running": 2,
+        "p50_runtime_s": 353.0,
+        "service_rate": 0.4666666666666667
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7005",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 220.5,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793723387.5831819,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 4,
+        "completions_15m": 16,
+        "finish_rate_per_min": 1.0666666666666667,
+        "headroom": 0,
+        "running": 6,
+        "p50_runtime_s": 189.0,
+        "service_rate": 1.9047619047619047
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 20,
+        "completions_15m": 9,
+        "finish_rate_per_min": 0.6,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.6
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7006",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 11, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793724397.9440196,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 5,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 8,
+        "running": 1,
+        "p50_runtime_s": 186.5,
+        "service_rate": 2.89544235924933
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 11,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 7,
+        "running": 0,
+        "p50_runtime_s": 378.0,
+        "service_rate": 1.1111111111111112
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 2,
+        "finish_rate_per_min": 0.13333333333333333,
+        "headroom": 5,
+        "running": 0,
+        "p50_runtime_s": 352.5,
+        "service_rate": 0.851063829787234
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7007",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793724668.5249865,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 4,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 3,
+        "running": 4,
+        "p50_runtime_s": 186.0,
+        "service_rate": 2.2580645161290325
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 20,
+        "completions_15m": 1,
+        "finish_rate_per_min": 0.06666666666666667,
+        "headroom": 3,
+        "running": 6,
+        "p50_runtime_s": 378.0,
+        "service_rate": 1.4285714285714286
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7008",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 3, "large": 1 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 79.07142857142857,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 406.0,
+          "reason": "within_max_wait"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793725558.8389442,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 3,
+        "completions_15m": 21,
+        "finish_rate_per_min": 1.4,
+        "headroom": 3,
+        "running": 4,
+        "p50_runtime_s": 184.5,
+        "service_rate": 2.2764227642276422
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 13,
+        "counts": 3,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 2,
+        "running": 11,
+        "p50_runtime_s": 377.0,
+        "service_rate": 2.0689655172413794
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 1,
+        "completions_15m": 6,
+        "finish_rate_per_min": 0.4,
+        "headroom": 1,
+        "running": 2,
+        "p50_runtime_s": 351.5,
+        "service_rate": 0.5120910384068279
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7009",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 4, "medium": 27, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 1233.8181818181818,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793728074.2971628,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 4,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 12,
+        "running": 3,
+        "p50_runtime_s": 186.0,
+        "service_rate": 4.838709677419355
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 20,
+        "counts": 27,
+        "completions_15m": 2,
+        "finish_rate_per_min": 0.13333333333333333,
+        "headroom": 11,
+        "running": 0,
+        "p50_runtime_s": 377.0,
+        "service_rate": 1.7506631299734747
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 2,
+        "finish_rate_per_min": 0.13333333333333333,
+        "headroom": 9,
+        "running": 0,
+        "p50_runtime_s": 351.5,
+        "service_rate": 1.5362731152204836
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7010",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 0, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        }
+      }
+    },
+    "created_at": 1793728627.853361,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 3,
+        "completions_15m": 13,
+        "finish_rate_per_min": 0.8666666666666667,
+        "headroom": 9,
+        "running": 4,
+        "p50_runtime_s": 186.0,
+        "service_rate": 4.193548387096774
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7011",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 586.4444444444445,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793728757.8833163,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 1,
+        "counts": 4,
+        "completions_15m": 18,
+        "finish_rate_per_min": 1.2,
+        "headroom": 10,
+        "running": 4,
+        "p50_runtime_s": 186.0,
+        "service_rate": 4.516129032258065
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 20,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 8,
+        "running": 1,
+        "p50_runtime_s": 377.0,
+        "service_rate": 1.4323607427055702
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7012",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 11, "large": 1 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793728729.3900416,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 1,
+        "counts": 3,
+        "completions_15m": 16,
+        "finish_rate_per_min": 1.0666666666666667,
+        "headroom": 12,
+        "running": 4,
+        "p50_runtime_s": 186.0,
+        "service_rate": 5.161290322580645
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 11,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 11,
+        "running": 0,
+        "p50_runtime_s": 377.0,
+        "service_rate": 1.7506631299734747
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 1,
+        "completions_15m": 6,
+        "finish_rate_per_min": 0.4,
+        "headroom": 9,
+        "running": 0,
+        "p50_runtime_s": 350.0,
+        "service_rate": 1.542857142857143
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7013",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 11, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 31.416666666666668,
+          "reason": "within_max_wait"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793729266.254898,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 5,
+        "completions_15m": 17,
+        "finish_rate_per_min": 1.1333333333333333,
+        "headroom": 13,
+        "running": 1,
+        "p50_runtime_s": 186.5,
+        "service_rate": 4.50402144772118
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 11,
+        "completions_15m": 1,
+        "finish_rate_per_min": 0.06666666666666667,
+        "headroom": 12,
+        "running": 0,
+        "p50_runtime_s": 377.0,
+        "service_rate": 1.909814323607427
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 6,
+        "finish_rate_per_min": 0.4,
+        "headroom": 10,
+        "running": 0,
+        "p50_runtime_s": 350.0,
+        "service_rate": 1.7142857142857142
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7014",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 565.5,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793729614.4141405,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 4,
+        "completions_15m": 12,
+        "finish_rate_per_min": 0.8,
+        "headroom": 11,
+        "running": 3,
+        "p50_runtime_s": 188.0,
+        "service_rate": 4.468085106382978
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 20,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 7,
+        "running": 3,
+        "p50_runtime_s": 377.0,
+        "service_rate": 1.5915119363395225
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7015",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 2, "medium": 0, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 373.0,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793730173.9229724,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 10,
+        "counts": 2,
+        "completions_15m": 17,
+        "finish_rate_per_min": 1.1333333333333333,
+        "headroom": 0,
+        "running": 6,
+        "p50_runtime_s": 186.5,
+        "service_rate": 1.9302949061662198
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7016",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 7, "medium": 26, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 183.0,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 7650.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 450.0,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793731468.8096373,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 1,
+        "promised_not_arrived": 3,
+        "counts": 7,
+        "completions_15m": 29,
+        "finish_rate_per_min": 1.9333333333333333,
+        "headroom": 0,
+        "running": 11,
+        "p50_runtime_s": 183.0,
+        "service_rate": 3.6065573770491803
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 8,
+        "counts": 26,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.26666666666666666
+      },
+      "large": {
+        "unserved": 2,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 2,
+        "p50_runtime_s": 349.5,
+        "service_rate": 0.5333333333333333
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7017",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 16, "large": 1 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 122.0,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793731399.7755156,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 5,
+        "completions_15m": 27,
+        "finish_rate_per_min": 1.8,
+        "headroom": 0,
+        "running": 12,
+        "p50_runtime_s": 183.0,
+        "service_rate": 3.9344262295081966
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 16,
+        "completions_15m": 5,
+        "finish_rate_per_min": 0.3333333333333333,
+        "headroom": 0,
+        "running": 0,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.3333333333333333
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 1,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 349.5,
+        "service_rate": 0.5333333333333333
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7018",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 27, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 38.526315789473685,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 1890.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        }
+      }
+    },
+    "created_at": 1793731459.2914968,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 10,
+        "counts": 3,
+        "completions_15m": 27,
+        "finish_rate_per_min": 1.8,
+        "headroom": 9,
+        "running": 10,
+        "p50_runtime_s": 183.0,
+        "service_rate": 6.229508196721311
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 8,
+        "counts": 27,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 5,
+        "running": 1,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.9523809523809523
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 2,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 4,
+        "running": 2,
+        "p50_runtime_s": 349.5,
+        "service_rate": 1.0300429184549356
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7019",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 279.75,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 1212.8000000000002,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "hosted",
+          "expected_wait_s": 600.0,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793732909.316242,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 3,
+        "promised_not_arrived": 9,
+        "counts": 6,
+        "completions_15m": 24,
+        "finish_rate_per_min": 1.6,
+        "headroom": 0,
+        "running": 12,
+        "p50_runtime_s": 186.5,
+        "service_rate": 3.8605898123324396
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 20,
+        "counts": 12,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 10,
+        "p50_runtime_s": 379.0,
+        "service_rate": 1.5831134564643798
+      },
+      "large": {
+        "unserved": 2,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 6,
+        "finish_rate_per_min": 0.4,
+        "headroom": 0,
+        "running": 2,
+        "p50_runtime_s": 353.0,
+        "service_rate": 0.4
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7020",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 2, "medium": 3, "large": 1 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 187.5,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 210.55555555555554,
+          "reason": "within_max_wait"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 225.0,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793732814.7619367,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 3,
+        "promised_not_arrived": 6,
+        "counts": 2,
+        "completions_15m": 21,
+        "finish_rate_per_min": 1.4,
+        "headroom": 0,
+        "running": 11,
+        "p50_runtime_s": 187.5,
+        "service_rate": 3.52
+      },
+      "medium": {
+        "unserved": 2,
+        "promised_not_arrived": 0,
+        "counts": 3,
+        "completions_15m": 7,
+        "finish_rate_per_min": 0.4666666666666667,
+        "headroom": 0,
+        "running": 9,
+        "p50_runtime_s": 379.0,
+        "service_rate": 1.424802110817942
+      },
+      "large": {
+        "unserved": 1,
+        "promised_not_arrived": 0,
+        "counts": 1,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 0,
+        "p50_runtime_s": 353.0,
+        "service_rate": 0.5333333333333333
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7021",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 3, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 219.33333333333331,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 189.25,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793732789.4861634,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 2,
+        "promised_not_arrived": 6,
+        "counts": 6,
+        "completions_15m": 21,
+        "finish_rate_per_min": 1.4,
+        "headroom": 0,
+        "running": 12,
+        "p50_runtime_s": 188.0,
+        "service_rate": 3.8297872340425534
+      },
+      "medium": {
+        "unserved": 1,
+        "promised_not_arrived": 0,
+        "counts": 3,
+        "completions_15m": 6,
+        "finish_rate_per_min": 0.4,
+        "headroom": 0,
+        "running": 8,
+        "p50_runtime_s": 378.5,
+        "service_rate": 1.2681638044914134
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7022",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 522.5806451612902,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 1188.0,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793732611.4231343,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 8,
+        "promised_not_arrived": 6,
+        "counts": 4,
+        "completions_15m": 31,
+        "finish_rate_per_min": 2.066666666666667,
+        "headroom": 0,
+        "running": 2,
+        "p50_runtime_s": 188.0,
+        "service_rate": 2.066666666666667
+      },
+      "medium": {
+        "unserved": 2,
+        "promised_not_arrived": 0,
+        "counts": 20,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 0,
+        "running": 7,
+        "p50_runtime_s": 378.0,
+        "service_rate": 1.1111111111111112
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7023",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 7, "medium": 26, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 530.8076923076923,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 2175.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "hosted",
+          "expected_wait_s": 614.25,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793733761.9573774,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 18,
+        "promised_not_arrived": 12,
+        "counts": 7,
+        "completions_15m": 44,
+        "finish_rate_per_min": 2.933333333333333,
+        "headroom": 0,
+        "running": 13,
+        "p50_runtime_s": 186.5,
+        "service_rate": 4.18230563002681
+      },
+      "medium": {
+        "unserved": 1,
+        "promised_not_arrived": 2,
+        "counts": 26,
+        "completions_15m": 12,
+        "finish_rate_per_min": 0.8,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 379.0,
+        "service_rate": 0.8
+      },
+      "large": {
+        "unserved": 5,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 4,
+        "p50_runtime_s": 351.0,
+        "service_rate": 0.6837606837606838
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7024",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 5, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 141.75,
+          "reason": "within_max_wait"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 174.5,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793736169.1307795,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 4,
+        "promised_not_arrived": 6,
+        "counts": 5,
+        "completions_15m": 37,
+        "finish_rate_per_min": 2.466666666666667,
+        "headroom": 0,
+        "running": 20,
+        "p50_runtime_s": 189.0,
+        "service_rate": 6.349206349206349
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 12,
+        "completions_15m": 3,
+        "finish_rate_per_min": 0.2,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 379.5,
+        "service_rate": 0.2
+      },
+      "large": {
+        "unserved": 1,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 13,
+        "finish_rate_per_min": 0.8666666666666667,
+        "headroom": 0,
+        "running": 6,
+        "p50_runtime_s": 349.0,
+        "service_rate": 1.0315186246418337
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7025",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 426.37499999999994,
+          "reason": "within_max_wait"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793741932.8949418,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 6,
+        "completions_15m": 17,
+        "finish_rate_per_min": 1.1333333333333333,
+        "headroom": 5,
+        "running": 6,
+        "p50_runtime_s": 188.5,
+        "service_rate": 3.5013262599469495
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 12,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 6,
+        "running": 2,
+        "p50_runtime_s": 379.0,
+        "service_rate": 1.266490765171504
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 4,
+        "running": 1,
+        "p50_runtime_s": 350.0,
+        "service_rate": 0.8571428571428571
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7026",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 12, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 2274.0,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793742143.393843,
+    "utc_date": "2026-11-03",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 6,
+        "completions_15m": 16,
+        "finish_rate_per_min": 1.0666666666666667,
+        "headroom": 0,
+        "running": 8,
+        "p50_runtime_s": 188.5,
+        "service_rate": 2.546419098143236
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 6,
+        "counts": 12,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 0,
+        "running": 3,
+        "p50_runtime_s": 379.0,
+        "service_rate": 0.47493403693931396
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 350.0,
+        "service_rate": 0.26666666666666666
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7027",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 4, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 283.5,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793755562.50036,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 3,
+        "completions_15m": 22,
+        "finish_rate_per_min": 1.4666666666666666,
+        "headroom": 3,
+        "running": 11,
+        "p50_runtime_s": 197.0,
+        "service_rate": 4.2639593908629445
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 4,
+        "completions_15m": 2,
+        "finish_rate_per_min": 0.13333333333333333,
+        "headroom": 3,
+        "running": 1,
+        "p50_runtime_s": 378.0,
+        "service_rate": 0.6349206349206349
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7028",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 13, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 756.1999999999999,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        },
+        "large": {
+          "route": "hosted",
+          "expected_wait_s": 675.0,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793756952.936705,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 4,
+        "promised_not_arrived": 9,
+        "counts": 6,
+        "completions_15m": 16,
+        "finish_rate_per_min": 1.0666666666666667,
+        "headroom": 0,
+        "running": 5,
+        "p50_runtime_s": 199.0,
+        "service_rate": 1.5075376884422111
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 13,
+        "completions_15m": 14,
+        "finish_rate_per_min": 0.9333333333333333,
+        "headroom": 0,
+        "running": 5,
+        "p50_runtime_s": 376.0,
+        "service_rate": 0.9333333333333333
+      },
+      "large": {
+        "unserved": 1,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 4,
+        "finish_rate_per_min": 0.26666666666666666,
+        "headroom": 0,
+        "running": 1,
+        "p50_runtime_s": 347.0,
+        "service_rate": 0.26666666666666666
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7029",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 9, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 0,
+          "reason": "health_off"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 0,
+          "reason": "health_off"
+        },
+        "large": {
+          "route": "hosted",
+          "expected_wait_s": 0,
+          "reason": "health_off"
+        }
+      }
+    },
+    "created_at": 1793764521.887582,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 6,
+        "completions_15m": 14,
+        "finish_rate_per_min": 0.9333333333333333,
+        "headroom": 7,
+        "running": 2,
+        "p50_runtime_s": 193.0,
+        "service_rate": 2.7979274611398965
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 9,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 4,
+        "running": 1,
+        "p50_runtime_s": 377.0,
+        "service_rate": 0.7957559681697612
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 2,
+        "completions_15m": 3,
+        "finish_rate_per_min": 0.2,
+        "headroom": 8,
+        "running": 0,
+        "p50_runtime_s": 347.0,
+        "service_rate": 1.38328530259366
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7030",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 0,
+          "reason": "health_off"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 0,
+          "reason": "health_off"
+        }
+      }
+    },
+    "created_at": 1793764525.888074,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 4,
+        "completions_15m": 14,
+        "finish_rate_per_min": 0.9333333333333333,
+        "headroom": 7,
+        "running": 2,
+        "p50_runtime_s": 193.0,
+        "service_rate": 2.7979274611398965
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 20,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 4,
+        "running": 1,
+        "p50_runtime_s": 377.0,
+        "service_rate": 0.7957559681697612
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7031",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 3, "medium": 0, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793805284.3211231,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 3,
+        "completions_15m": 20,
+        "finish_rate_per_min": 1.3333333333333333,
+        "headroom": 0,
+        "running": 7,
+        "p50_runtime_s": 163.5,
+        "service_rate": 2.5688073394495414
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7032",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 2, "medium": 0, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": null,
+          "reason": "max_wait_exceeded"
+        }
+      }
+    },
+    "created_at": 1793814452.72714,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 3,
+        "counts": 2,
+        "completions_15m": 0,
+        "finish_rate_per_min": 0.0,
+        "headroom": 0,
+        "running": 0,
+        "p50_runtime_s": 152.0,
+        "service_rate": 0.0
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7033",
+      "run_attempt": "1",
+      "workflow": "CI",
+      "counts": { "small": 6, "medium": 11, "large": 2 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "hosted",
+          "expected_wait_s": 743.6,
+          "reason": "max_wait_exceeded"
+        },
+        "medium": {
+          "route": "hosted",
+          "expected_wait_s": 776.7857142857142,
+          "reason": "max_wait_exceeded"
+        },
+        "large": {
+          "route": "server",
+          "expected_wait_s": 450.0,
+          "reason": "within_max_wait"
+        }
+      }
+    },
+    "created_at": 1793821300.9794037,
+    "utc_date": "2026-11-04",
+    "inputs": {
+      "small": {
+        "unserved": 5,
+        "promised_not_arrived": 15,
+        "counts": 6,
+        "completions_15m": 22,
+        "finish_rate_per_min": 1.4666666666666666,
+        "headroom": 0,
+        "running": 5,
+        "p50_runtime_s": 143.0,
+        "service_rate": 2.097902097902098
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 19,
+        "counts": 11,
+        "completions_15m": 23,
+        "finish_rate_per_min": 1.5333333333333334,
+        "headroom": 0,
+        "running": 14,
+        "p50_runtime_s": 362.5,
+        "service_rate": 2.317241379310345
+      },
+      "large": {
+        "unserved": 0,
+        "promised_not_arrived": 2,
+        "counts": 2,
+        "completions_15m": 8,
+        "finish_rate_per_min": 0.5333333333333333,
+        "headroom": 0,
+        "running": 2,
+        "p50_runtime_s": 330.0,
+        "service_rate": 0.5333333333333333
+      }
+    }
+  },
+  {
+    "request": {
+      "run_id": "7034",
+      "run_attempt": "1",
+      "workflow": "Web E2E",
+      "counts": { "small": 4, "medium": 20, "large": 0 }
+    },
+    "answer": {
+      "routes": {
+        "small": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "capacity_available"
+        },
+        "medium": {
+          "route": "server",
+          "expected_wait_s": 0,
+          "reason": "empty_queue"
+        }
+      }
+    },
+    "created_at": 1793838174.3685544,
+    "utc_date": "2026-11-05",
+    "inputs": {
+      "small": {
+        "unserved": 0,
+        "promised_not_arrived": 1,
+        "counts": 4,
+        "completions_15m": 19,
+        "finish_rate_per_min": 1.2666666666666666,
+        "headroom": 10,
+        "running": 3,
+        "p50_runtime_s": 142.5,
+        "service_rate": 5.473684210526316
+      },
+      "medium": {
+        "unserved": 0,
+        "promised_not_arrived": 0,
+        "counts": 20,
+        "completions_15m": 22,
+        "finish_rate_per_min": 1.4666666666666666,
+        "headroom": 7,
+        "running": 2,
+        "p50_runtime_s": 373.5,
+        "service_rate": 1.4666666666666666
+      }
+    }
+  }
+]

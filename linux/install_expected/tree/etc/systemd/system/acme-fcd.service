@@ -1,0 +1,33 @@
+[Unit]
+Description=Acme Firecracker VM daemon (fcd)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/fcd
+# A daemon that cannot start (volume unmounted, preflight failed) should stop
+# retrying and stay visibly failed rather than loop forever.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/acme-fcd/fcd.py serve
+# Runs after every exit, SIGKILL included: destroy every VM, TAP and rule fcd owns.
+ExecStopPost=/usr/bin/python3 -I /usr/local/libexec/acme-fcd/fcd.py sweep
+Restart=always
+RestartSec=1
+TimeoutStartSec=180
+TimeoutStopSec=120
+# VMs run as their own fcd-vm-*.service units under acmeci.slice, never in
+# this unit's cgroup, so stopping fcd must not signal them; sweep destroys them.
+KillMode=process
+LimitNOFILE=1048576
+# The snapshot memory files are mlock()ed (FCD_PIN_MEMORY): ~56 GiB for the three classes; FCD_PIN_CLASSES names which.
+LimitMEMLOCK=infinity
+UMask=0077
+Environment=FCD_ROOT=/var/lib/fcd
+# Operational knobs (timeouts, slot count, ...): FCD_* variables, one per line.
+EnvironmentFile=-/etc/default/acme-fcd
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "repositories": ["acme/widgets"],
+  "router": {
+    "enabled": true,
+    "max_wait_s": 480,
+    "hosted_daily_job_cap": null,
+    "promise_ttl_s": 600
+  },
+  "profile": "ci-server-vm",
+  "instance_type": "virtual-machine",
+  "vm_overhead_gib": 2,
+  "cpu_budget": 120,
+  "memory_budget_gib": 192,
+  "host_reserve_gib": 48,
+  "disk_budget_gib": 900,
+  "disk_free_gib": 200,
+  "vm_disk_gib": 80,
+  "max_load": 120,
+  "max_starting": 3,
+  "idle": { "small": 1, "medium": 1, "large": 1 },
+  "poll_seconds": 15,
+  "heartbeat_seconds": 60,
+  "startup_seconds": 600,
+  "command_seconds": 120,
+  "agent_seconds": 180,
+  "agent_poll_seconds": 2
+}

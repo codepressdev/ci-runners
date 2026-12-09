@@ -1,0 +1,1297 @@
+"""SIMULATED native-image boundaries; never runs KVM, mounts, networking or apt."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zlib
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name+".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+image, builder = load("firecracker_image"), load("firecracker_image_builder")
+ID = "a"*32
+
+
+
+def load_fcd():
+    """The daemon's own module (fcd/fcd.py), for holding the builder's parsers to its."""
+    spec = importlib.util.spec_from_file_location("fcd_for_image_test", Path(__file__).with_name("fcd") / "fcd.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+# The profile's own files, staged under profile/, and the inputs a pnpm monorepo's profile would name from its root.
+HERE = Path(__file__).resolve().parent
+PROFILE_FILES = ("profile/profile.json", "profile/bake.sh")
+REPOSITORY_INPUTS = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".node-version", "scripts/ci-service-images.json")
+
+
+class SIMULATEDNativeImageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="fc-native-SIMULATED-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.calls = []
+        self.markers = []
+        self.original_marker = builder.serial_marker
+        marker = patch.object(builder, "serial_marker", side_effect=lambda identity, stage, error_type=None:
+                              self.markers.append((identity, stage, error_type)))
+        marker.start();self.addCleanup(marker.stop)
+
+    def file(self, name, content=b"SIMULATED"):
+        path = self.root/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def signed(self, value="a"*64, name="image.img"):
+        return {"file": str(self.file("SHA256SUMS", (value+" *"+name+"\n").encode())),
+                "signature": str(self.file("signature")), "keyring": str(self.file("keyring")),
+                "signing_fingerprint": image.SIGNER}
+
+    def signature_run(self, argv, **kwargs):
+        self.calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=("[GNUPG:] VALIDSIG "+image.SIGNER+" synthetic\n").encode(), stderr=b"")
+
+    def test_exact_signature_and_filename_are_required(self):
+        row = self.signed()
+        proof = image.signed_checksum(row, "image.img", "a"*64, self.root, "good", self.signature_run)
+        self.assertEqual(proof["signing_fingerprint"], image.SIGNER)
+        for mutation, code in (({"signing_fingerprint": "F"*40}, "untrusted_signing_identity"),
+                               ({}, "signed_checksum_missing_or_mismatch")):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(RuntimeError, code):
+                image.signed_checksum({**row, **mutation}, "wrong.img", "a"*64, self.root, "bad", self.signature_run)
+        self.assertEqual(len(self.calls), 2)  # untrusted identity refuses before gpg invocation
+
+    def test_invalid_signature_preserves_raw_failure(self):
+        row = self.signed()
+        def bad(argv):
+            raise subprocess.CalledProcessError(1, argv, output=b"SIMULATED BAD SIGNATURE", stderr=b"bad")
+        with self.assertRaisesRegex(RuntimeError, "signature_invalid"):
+            image.signed_checksum(row, "image.img", "a"*64, self.root, "bad", bad)
+        self.assertEqual((self.root/"bad-signature.status").read_bytes(), b"SIMULATED BAD SIGNATURE")
+
+    def config(self):
+        prefix = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/"
+        kernel = bytearray(4096)
+        kernel[0x202:0x206] = b"HdrS"
+        struct.pack_into("<H", kernel, 0x20e, 0x100)
+        version = b"6.8.0-147-generic (SIMULATED)\0"
+        kernel[0x300:0x300+len(version)] = version
+        assets = {"ubuntu_image": self.file("ubuntu.img"), "kernel": self.file("kernel", kernel),
+                  "initrd": self.file("initrd"), "firecracker": self.file("firecracker")}
+        cfg = {"schema": 1, "origin": {"kind": "canonical-cloud-image", "release_date": "20261017",
+               "url": prefix+"ubuntu-24.04-server-cloudimg-amd64.img", "sha256": image.sha(assets["ubuntu_image"])},
+               "ubuntu_image": str(assets["ubuntu_image"]), "kernel": {"release": "6.8.0-147-generic"},
+               "initrd": {}, "firecracker": {}, "runner": {"version": "2.1.0", "sha256": "a"*64},
+               "pnpm": {"version": "12.1.0", "sha256": "b"*64}}
+        for key, suffix in (("kernel", "vmlinuz-generic"), ("initrd", "initrd-generic"), ("firecracker", "binary")):
+            cfg[key].update(file=str(assets[key]), sha256=image.sha(assets[key]),
+                            url=prefix+"unpacked/ubuntu-24.04-server-cloudimg-amd64-"+suffix)
+        cfg["checksums"] = self.signed(cfg["origin"]["sha256"], "ubuntu-24.04-server-cloudimg-amd64.img")
+        sums = self.file("boot-sums", "".join(f'{cfg[k]["sha256"]} *ubuntu-24.04-server-cloudimg-amd64-{s}\n'
+                         for k, s in (("kernel", "vmlinuz-generic"), ("initrd", "initrd-generic"))).encode())
+        cfg["boot_checksums"] = {**cfg["checksums"], "file": str(sums)}
+        return cfg
+
+    def verify_run(self, argv, **kwargs):
+        if argv[0] == "lsinitramfs":
+            return SimpleNamespace(stdout=b"usr/lib/modules/6.8.0-147-generic/modules.dep\n")
+        return self.signature_run(argv, **kwargs)
+
+    def test_corruption_and_mismatched_initrd_refuse_before_boot(self):
+        cfg = self.config()
+        image.verify_inputs(cfg, self.root, self.verify_run)
+        cfg["origin"]["sha256"] = "0"*64
+        with self.assertRaisesRegex(RuntimeError, "ubuntu_hash_mismatch"):
+            image.verify_inputs(cfg, self.root, self.verify_run)
+        cfg = self.config()
+        def wrong_initrd(argv, **kwargs):
+            if argv[0] == "lsinitramfs":
+                return SimpleNamespace(stdout=b"lib/modules/6.8.0-999-generic/modules.dep\n")
+            return self.signature_run(argv, **kwargs)
+        with self.assertRaisesRegex(RuntimeError, "initrd_kernel_release_mismatch"):
+            image.verify_inputs(cfg, self.root, wrong_initrd)
+
+    def test_the_kernel_pattern_and_the_tool_pins_come_from_the_profile(self):
+        minimal = image.profiles.load(HERE/"profiles/minimal")
+        # The minimal profile installs no pnpm, so a config without a pnpm pin is complete for it, and not for the
+        # builder without a profile (an image from before profiles always carried pnpm).
+        cfg = self.config()
+        del cfg["pnpm"]
+        image.verify_inputs(cfg, self.root, self.verify_run, minimal)
+        with self.assertRaisesRegex(RuntimeError, "tool_pin_required"):
+            image.verify_inputs(cfg, self.root, self.verify_run)
+        # The guest kernel release must match the profile's pattern, whatever it is.
+        other = {**minimal, "readiness": {**minimal["readiness"], "kernel_release": r"6\.11\.0-[0-9]+-generic"}}
+        with self.assertRaisesRegex(RuntimeError, "matching_ubuntu_generic_kernel_required"):
+            image.verify_inputs(self.config(), self.root, self.verify_run, other)
+        wide = {**minimal, "readiness": {**minimal["readiness"], "kernel_release": r"6\.8\.0-147-generic"}}
+        image.verify_inputs(self.config(), self.root, self.verify_run, wide)
+        # A profile that installs pnpm needs its pin.
+        with self.assertRaisesRegex(RuntimeError, "tool_pin_required"):
+            image.verify_inputs(cfg, self.root, self.verify_run, {**minimal, "toolchains": {**minimal["toolchains"], "pnpm": True}})
+
+    def test_apt_quiesce_bound_is_an_optional_finite_whole_number_of_seconds(self):
+        image.verify_inputs({**self.config(), "apt_quiesce_seconds": 5}, self.root, self.verify_run)
+        for bad in (0, 3601, True, "30", 1.5, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "finite_apt_quiesce_required"):
+                image.verify_inputs({**self.config(), "apt_quiesce_seconds": bad}, self.root, self.verify_run)
+
+    def test_backing_images_snapshots_and_unbounded_disks_refuse(self):
+        baseline = {"format": "qcow2", "virtual-size": 4*image.GIB}
+        image.qcow_info(baseline)
+        for mutation in ({"backing-filename": "other"}, {"snapshots": [{}]}, {"format": "raw"},
+                         {"virtual-size": 81*image.GIB}):
+            with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
+                image.qcow_info({**baseline, **mutation})
+
+    def gpt(self, partitions=((8, 31, b"cloudimg-rootfs"),)):
+        disk = bytearray(128*512)
+        entries = bytearray(4*128)
+        for i, (first, last, label) in enumerate(partitions):
+            row = memoryview(entries)[i*128:(i+1)*128]
+            row[:16] = b"x"*16
+            struct.pack_into("<QQ", row, 32, first, last)
+            offset = first*512+1024
+            disk[offset+56:offset+58] = b"\x53\xef"
+            disk[offset+120:offset+136] = label.ljust(16, b"\0")
+        disk[1024:1024+len(entries)] = entries
+        header = bytearray(512)
+        header[:8] = b"EFI PART"
+        struct.pack_into("<II", header, 12, 92, 0)
+        struct.pack_into("<QQ", header, 40, 8, 120)
+        struct.pack_into("<QIII", header, 72, 2, 4, 128, zlib.crc32(entries))
+        struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+        disk[512:1024] = header
+        return disk
+
+    def test_gpt_checks_crc_unique_root_and_overlap(self):
+        self.assertEqual(image.root_partition(io.BytesIO(self.gpt()))["offset"], 8*512)
+        for bad in (self.gpt(((8, 31, b"cloudimg-rootfs"), (32, 63, b"cloudimg-rootfs"))),
+                    self.gpt(((8, 31, b"cloudimg-rootfs"), (16, 47, b"BOOT"))),
+                    self.gpt(((8, 31, b"other"),))):
+            with self.subTest(), self.assertRaises(RuntimeError):
+                image.root_partition(io.BytesIO(bad))
+        bad = self.gpt();bad[1024] ^= 1
+        with self.assertRaisesRegex(RuntimeError, "gpt_entries_crc"):
+            image.root_partition(io.BytesIO(bad))
+
+    def test_mount_identity_drift_retains_fence_and_never_detaches(self):
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[0] == "losetup":
+                return SimpleNamespace(stdout=b"/dev/loop42\n")
+            if argv[0] == "findmnt":
+                return SimpleNamespace(stdout=b"/dev/loop99\n")
+            return SimpleNamespace(stdout=b"")
+        with self.assertRaisesRegex(RuntimeError, "IMAGE_CLEANUP_UNCERTAIN"):
+            image.mounted(self.root/"disk", self.root, lambda root: None, run)
+        self.assertFalse(any("--detach" in x or x[0] == "umount" for x in self.calls))
+
+    def test_lost_create_response_never_retries_and_cleanup_failure_is_retained(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        scope = patch.object(image, "BUILD_ROOT", self.root)
+        scope.start();self.addCleanup(scope.stop)
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            raise subprocess.CalledProcessError(1, argv)
+        with self.assertRaises(subprocess.CalledProcessError):
+            image.build(self.root, ID, helper, run, clock=lambda: 0, wait=lambda seconds: self.fail("unexpected wait"))
+        self.assertEqual([x[1] for x in self.calls], ["create", "seal-image"])
+        failure = json.loads((self.root/"builder-failure.json").read_text())
+        self.assertIn("cleanup_uncertain", failure)
+        self.assertFalse((self.root/"native/manifest.json").exists())
+
+    def test_builder_create_gets_the_long_bound_and_readiness_polls_stay_short(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 5400}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        scope = patch.object(image, "BUILD_ROOT", self.root)
+        scope.start();self.addCleanup(scope.stop)
+        timeouts = {}
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            timeouts.setdefault(argv[1], kwargs["timeout"])
+            if argv[1] == "create":
+                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(self.root/"runs"/ID),
+                    "manifest_sha256": image.sha(self.root/"manifest.json")}).encode())
+            if argv[1] == "info":
+                raise subprocess.CalledProcessError(1, argv)
+            raise subprocess.CalledProcessError(1, argv)
+        stop = RuntimeError("stop after first poll")
+        def wait(seconds):
+            raise stop
+        with patch.object(image, "BuilderConsole", lambda *a: SimpleNamespace(read=lambda: [])):
+            with self.assertRaises(RuntimeError):
+                image.build(self.root, ID, helper, run, clock=lambda: 0, wait=wait)
+        self.assertEqual(timeouts["create"], 900)
+        self.assertEqual(timeouts["info"], 120)
+        self.assertEqual([x[1] for x in self.calls], ["create", "info", "seal-image"])
+
+    def test_builder_expiry_still_allows_owned_cleanup_outside_envelope(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        scope = patch.object(image, "BUILD_ROOT", self.root)
+        scope.start();self.addCleanup(scope.stop)
+        tick = [0]
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[1] == "create":
+                tick[0] = 61
+                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(self.root/"runs"/ID),
+                    "manifest_sha256": image.sha(self.root/"manifest.json")}).encode())
+            return SimpleNamespace(stdout=b'{}')
+        with self.assertRaisesRegex(RuntimeError, "builder_deadline_expired"):
+            image.build(self.root, ID, helper, run, clock=lambda: tick[0], wait=lambda seconds: self.fail("unexpected wait"))
+        self.assertEqual([x[1] for x in self.calls], ["create", "seal-image"])
+
+    def test_unknown_or_incomplete_seal_receipt_never_publishes(self):
+        receipt = self.file("seal.json", json.dumps({"id": ID, "artifact": "/tmp/wrong", "sha256": "0"*64}).encode())
+        with self.assertRaisesRegex(RuntimeError, "exact_stopped_builder_receipt_required"):
+            image.finalize(self.root, receipt, run=lambda *a, **k: self.fail("external command before receipt validation"))
+        self.assertFalse((self.root/"native").exists())
+
+    def builder_fixture(self):
+        payload = self.root/str(builder.PAYLOAD).lstrip("/")
+        payload.mkdir(parents=True)
+        names = ("guest-setup.sh", "guest_client_probe.py", "guest_loopback_probe.py", "hostcache_preload.mjs", "firecracker_guest_agent.py", "firecracker-guest-agent.service")
+        for name in names:
+            (payload/name).write_text("SIMULATED "+name)
+        for directory in ("etc/systemd/system/multi-user.target.wants", "etc/sysctl.d", "proc/sys/kernel/random"):
+            (self.root/directory).mkdir(parents=True, exist_ok=True)
+        (self.root/"proc/cmdline").write_text("SIMULATED")
+        (self.root/"proc/sys/kernel/random/boot_id").write_text("SIMULATED_BOOT")
+        inputs = {"files": {n: builder.sha(payload/n) for n in names}, "build_seconds": 60,
+                  "runner": {"version": "2.1.0", "sha256": "a"*64}, "pnpm": {"version": "12.1.0", "sha256": "b"*64},
+                  "origin": {"kind": "canonical-cloud-image"}, "kernel": {"sha256": "c"*64, "release": "6.8.0-147-generic"}, "initrd": {"sha256": "d"*64}, "firecracker": {"sha256": "e"*64}}
+        image.save(self.root/"etc/ci-server-inputs.json", inputs)
+        readiness = {"ready": True, "docker_ready": True, "uid": 1001}
+        class Guest:
+            def __init__(self, *args, **kwargs):
+                pass
+            def prepare(self):
+                return {"ready": True, "smoke": "SIMULATED published service"}
+            def info(self):
+                return readiness
+        return inputs, SimpleNamespace(boot_config=lambda text: {"id": ID}, configure_network=lambda *a, **k: None, Guest=Guest)
+
+    def test_failed_installer_never_enables_agent_or_claims_readiness(self):
+        inputs, agent = self.builder_fixture()
+        def fail(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[0] == "uname":
+                return inputs["kernel"]["release"]
+            if argv[0] == "bash":
+                raise RuntimeError("SIMULATED installer failure")
+            return ""
+        with self.assertRaises(RuntimeError):
+            builder.provision(inputs, agent, self.root, fail, clock=lambda: 0)
+        result = json.loads((self.root/"etc/ci-firecracker-build-result.json").read_text())
+        self.assertEqual((result["status"], result["stage"]), ("FAIL", "guest-setup"))
+        self.assertEqual(sum(x[0] == "bash" for x in self.calls), 1)
+        self.assertFalse((self.root/"etc/systemd/system/multi-user.target.wants/ci-firecracker-agent.service").exists())
+
+    def test_success_calls_installer_once_then_smoke_and_preserves_typed_agent(self):
+        inputs, agent = self.builder_fixture()
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            return inputs["kernel"]["release"] if argv[0] == "uname" else ""
+        result = builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+        self.assertEqual(result["status"], "READY_NOT_QUALIFIED")
+        self.assertEqual(sum(x[0] == "bash" for x in self.calls), 1)
+        self.assertTrue((self.root/"etc/systemd/system/multi-user.target.wants/ci-firecracker-agent.service").is_symlink())
+        with self.assertRaisesRegex(RuntimeError, "dirty_builder_refused"):
+            builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+
+    def test_ci_probe_is_accessible_under_private_builder_umask(self):
+        inputs, agent = self.builder_fixture()
+        checked = []
+        def run(argv, **kwargs):
+            if argv[0] == "uname":
+                return inputs["kernel"]["release"]
+            if argv[0] == "bash":
+                probe = self.root/"usr/local/lib/ci-server/guest_client_probe.py"
+                # The shared installer executes this path as the other ci UID.
+                # Its required directory traversal/file read must survive the
+                # same restrictive umask as the actual one-shot unit.
+                self.assertEqual(probe.parent.stat().st_mode & 0o777, 0o755)
+                self.assertTrue(probe.stat().st_mode & 0o004)
+                checked.append(True)
+            return ""
+        previous = os.umask(0o077)
+        try:
+            builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+        finally:
+            os.umask(previous)
+        self.assertEqual(checked, [True])
+
+    def test_running_kernel_mismatch_stops_before_any_installer(self):
+        inputs, agent = self.builder_fixture()
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            return "6.18.54"
+        with self.assertRaisesRegex(RuntimeError, "running_kernel_mismatch"):
+            builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+        self.assertFalse(any(x[0] == "bash" for x in self.calls))
+
+    def test_readiness_and_credential_failure_prevent_sealing(self):
+        inputs, agent = self.builder_fixture()
+        result = {"status": "READY_NOT_QUALIFIED", "id": ID, "sources": inputs["files"],
+                  "inputs_sha256": image.sha(self.root/"etc/ci-server-inputs.json"),
+                  "readiness": {"ready": True, "docker_ready": True, "uid": 1001}}
+        path = self.root/"etc/ci-firecracker-build-result.json"
+        path.write_text(json.dumps(result))
+        control = self.root/"etc/ci-firecracker-image.json"
+        def pin_control():
+            control.write_text(json.dumps({"build_result_sha256": image.sha(path)}))
+        pin_control()
+        expected_inputs = image.sha(self.root/"etc/ci-server-inputs.json")
+        cache = self.root/"home/ci/.cache";cache.mkdir(parents=True)
+        for mutation in ({"id": "b"*32}, {"status": "FAIL"}, {"readiness": {"ready": True}}):
+            path.write_text(json.dumps({**result, **mutation}))
+            pin_control()
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(RuntimeError, "readiness_missing_or_mismatch"):
+                image.seal_root(self.root, inputs["files"], {"id": ID}, expected_inputs)
+            self.assertTrue(cache.exists())
+        path.write_text(json.dumps(result))
+        pin_control()
+        credential = self.file("opt/runner/.credentials")
+        with self.assertRaisesRegex(RuntimeError, "credentials_or_launch_state_refused"):
+            image.seal_root(self.root, inputs["files"], {"id": ID}, expected_inputs)
+        self.assertTrue(credential.exists())
+        self.assertTrue(cache.exists())
+
+    def test_actual_guest_prepare_and_info_shapes_feed_builder_receipt(self):
+        inputs, _ = self.builder_fixture()
+        agent = load("firecracker_guest_agent")
+        (self.root/"proc/cmdline").write_text(f"ci.fc_id={ID} ci.fc_ip=172.31.254.2/30 ci.fc_gateway=172.31.254.1 ci.fc_dns=1.1.1.1")
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[:2] == ["uname", "-r"]:
+                return inputs["kernel"]["release"]
+            if "id" in argv and "-u" in argv:
+                return "1001"
+            return "SIMULATED_TOOL_VERSION"
+        with patch.object(agent.os, "chown"), patch.object(agent.Guest, "smoke", return_value={"service_network": True}):
+            result = builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+        self.assertTrue(result["readiness"]["prepare"]["ipv6_loopback"])
+        self.assertTrue(result["readiness"]["docker_ready"])
+        self.assertEqual(result["readiness"]["uid"], 1001)
+        self.assertIsNone(result["readiness"]["job"]["launch_request_id"])
+
+    def test_guest_deadline_stops_later_business_commands(self):
+        inputs, agent = self.builder_fixture()
+        tick = [0]
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            tick[0] = 61
+            return inputs["kernel"]["release"]
+        with self.assertRaisesRegex(RuntimeError, "builder_deadline_expired"):
+            builder.provision(inputs, agent, self.root, run, clock=lambda: tick[0])
+        self.assertEqual(self.calls, [["systemctl", "stop", *builder.APT_UNITS]])
+        self.assertEqual(json.loads((self.root/"etc/ci-firecracker-build-result.json").read_text())["status"], "FAIL")
+
+    def test_input_bytes_drift_never_reaches_sealing_mutations(self):
+        inputs, agent = self.builder_fixture()
+        expected = image.sha(self.root/"etc/ci-server-inputs.json")
+        builder.provision(inputs, agent, self.root,
+                          lambda argv, **kwargs: inputs["kernel"]["release"] if argv[0] == "uname" else "",
+                          clock=lambda: 0)
+        with (self.root/"etc/ci-server-inputs.json").open("a") as stream:
+            stream.write(" ")
+        with self.assertRaisesRegex(RuntimeError, "guest_input_or_result_bytes_mismatch"):
+            image.seal_root(self.root, inputs["files"], {"id": ID}, expected)
+        self.assertTrue((self.root/str(builder.PAYLOAD).lstrip("/")).exists())
+
+    def test_installed_manifest_mismatch_refuses_before_create(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        self.file("manifest.json", b'{"purpose":"image-builder"}')
+        self.file("assets/manifest.json", b'{"purpose":"different"}')
+        with patch.object(image, "BUILD_ROOT", self.root), self.assertRaisesRegex(RuntimeError, "installed_builder_manifest_mismatch"):
+            image.build(self.root, ID, helper, run=lambda *a, **k: self.fail("command before manifest admission"))
+
+    def test_guest_symlink_ancestors_refuse_reads_writes_and_deletes(self):
+        external = self.root/"external"
+        external.mkdir()
+        sentinel = external/"sentinel";sentinel.write_text("KEEP EXTERNAL")
+        guest = self.root/"guest";guest.mkdir()
+        for ancestor, relative in (("etc", "etc/sentinel"), ("usr", "usr/local/lib/sentinel"),
+                                   ("run", "run/ci-firecracker/sentinel"), ("var", "var/lib/sentinel")):
+            with self.subTest(ancestor=ancestor):
+                link = guest/ancestor;link.symlink_to(external, target_is_directory=True)
+                with self.assertRaisesRegex(RuntimeError, "guest_symlink_path_refused"):
+                    image.guest_path(guest, relative).write_text("ESCAPED")
+                self.assertEqual(sentinel.read_text(), "KEEP EXTERNAL")
+                link.unlink()
+        (guest/"etc").mkdir()
+        leaf = guest/"etc/resolv.conf";leaf.symlink_to(sentinel)
+        with self.assertRaisesRegex(RuntimeError, "guest_symlink_path_refused"):
+            image.guest_path(guest, "etc/resolv.conf").read_text()
+        image.guest_path(guest, "etc/resolv.conf", unlink_leaf=True).unlink()
+        self.assertEqual(sentinel.read_text(), "KEEP EXTERNAL")
+
+    def test_actual_overlay_refuses_ancestor_escape_before_external_mutation(self):
+        guest = self.root/"guest";guest.mkdir()
+        external = self.root/"external";external.mkdir()
+        sentinel = external/"hostname";sentinel.write_text("KEEP EXTERNAL")
+        (guest/"etc").symlink_to(external, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "guest_symlink_path_refused"):
+            image.overlay(guest, self.root, {"kernel": {"release": "6.8.0-147-generic"}}, {})
+        self.assertEqual(sentinel.read_text(), "KEEP EXTERNAL")
+        self.assertEqual(list(external.iterdir()), [sentinel])
+
+    def test_actual_sealer_preserves_external_cache_and_its_sentinel(self):
+        inputs, agent = self.builder_fixture()
+        expected = image.sha(self.root/"etc/ci-server-inputs.json")
+        builder.provision(inputs, agent, self.root,
+                          lambda argv, **kwargs: inputs["kernel"]["release"] if argv[0] == "uname" else "",
+                          clock=lambda: 0)
+        external_temp = tempfile.TemporaryDirectory(prefix="fc-native-external-sentinel-")
+        self.addCleanup(external_temp.cleanup)
+        external = Path(external_temp.name)
+        cache = external/".cache";cache.mkdir()
+        sentinel = cache/"sentinel";sentinel.write_text("KEEP EXTERNAL")
+        (self.root/"home").mkdir()
+        (self.root/"home/ci").symlink_to(external, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "guest_symlink_path_refused"):
+            image.seal_root(self.root, inputs["files"], {"id": ID}, expected)
+        self.assertEqual(sentinel.read_text(), "KEEP EXTERNAL")
+        self.assertTrue((self.root/str(builder.PAYLOAD).lstrip("/")).is_dir())
+
+    def mount_reply_fixture(self, observation, leave_mounted=False):
+        state = {"mounted": True}
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[0] == "losetup":
+                return SimpleNamespace(stdout=b"/dev/loop42\n")
+            if argv[0] == "mount":
+                raise subprocess.CalledProcessError(1, argv, stderr=b"SIMULATED lost mount reply")
+            if argv[0] == "findmnt":
+                if not state["mounted"]:
+                    raise subprocess.CalledProcessError(1, argv, output=b"", stderr=b"")
+                if isinstance(observation, Exception):
+                    raise observation
+                return SimpleNamespace(stdout=json.dumps({"filesystems": observation}).encode())
+            if argv[0] == "umount" and not leave_mounted:
+                state["mounted"] = False
+            return SimpleNamespace(stdout=b"")
+        return run
+
+    def test_lost_mount_reply_unmounts_only_exact_owned_mount_before_detach(self):
+        run = self.mount_reply_fixture([{"target": str(self.root), "source": "/dev/loop42"}])
+        with self.assertRaises(subprocess.CalledProcessError):
+            image.mounted(self.root/"disk", self.root, lambda root: self.fail("action after failed mount"), run)
+        operations = [argv[0] for argv in self.calls]
+        self.assertEqual(operations, ["losetup", "mount", "findmnt", "umount", "findmnt", "losetup"])
+        self.assertEqual(self.calls[-1], ["losetup", "--detach", "/dev/loop42"])
+
+    def test_unknown_or_ambiguous_mount_observation_retains_loop_without_mutation(self):
+        variants = ([{"target": str(self.root), "source": "/dev/loop99"}],
+                    [{"target": str(self.root), "source": "/dev/loop42"}]*2,
+                    [{"target": "/different", "source": "/dev/loop42"}],
+                    subprocess.CalledProcessError(1, ["findmnt"], output=b"", stderr=b"SIMULATED permission error"))
+        for observation in variants:
+            self.calls.clear()
+            with self.subTest(observation=observation), self.assertRaisesRegex(RuntimeError, "IMAGE_CLEANUP_UNCERTAIN"):
+                image.mounted(self.root/"disk", self.root, lambda root: self.fail("action after mount error"),
+                              self.mount_reply_fixture(observation))
+            self.assertFalse(any(x[0] == "umount" or "--detach" in x for x in self.calls))
+
+    def test_successful_umount_reply_without_actual_absence_never_detaches(self):
+        run = self.mount_reply_fixture([{"target": str(self.root), "source": "/dev/loop42"}], leave_mounted=True)
+        with self.assertRaisesRegex(RuntimeError, "IMAGE_CLEANUP_UNCERTAIN"):
+            image.mounted(self.root/"disk", self.root, lambda root: self.fail("action after mount error"), run)
+        self.assertTrue(any(x[0] == "umount" for x in self.calls))
+        self.assertFalse(any("--detach" in x for x in self.calls))
+
+    def test_diagnostic_or_non_normal_shutdown_export_cannot_be_published(self):
+        receipt = {"id": ID, "artifact": str(image.BUILD_ROOT/"builds"/ID/"rootfs.ext4"),
+                   "sha256": "a"*64, "no_launch_history": True, "process_absent": True,
+                   "cleanup_complete": True, "normal_shutdown": True, "diagnostic_only": False}
+        for changed in ({"normal_shutdown": False}, {"normal_shutdown": None},
+                        {"diagnostic_only": True}, {"diagnostic_only": None}):
+            with self.subTest(changed=changed):
+                path = self.file("shutdown-receipt.json", json.dumps({**receipt, **changed}).encode())
+                with self.assertRaisesRegex(RuntimeError, "exact_stopped_builder_receipt_required"):
+                    image.finalize(self.root, path, run=lambda *a, **k: self.fail("operation before normal shutdown proof"))
+                self.assertFalse((self.root/"native").exists())
+
+    def test_guest_failure_markers_expose_only_identity_stage_and_error_type(self):
+        inputs, agent = self.builder_fixture()
+        private = "SIMULATED_PRIVATE_SETUP_DIAGNOSTIC"
+        def run(argv, **kwargs):
+            if argv[0] == "uname":
+                return inputs["kernel"]["release"]
+            if argv[0] == "systemctl":
+                return ""
+            raise RuntimeError(private)
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream), self.assertRaises(RuntimeError):
+            builder.provision(inputs, agent, self.root, run, clock=lambda: 0, emit=self.original_marker)
+        output = stream.getvalue()
+        self.assertIn("CI_FC_IMAGE_STAGE id="+ID+" stage=guest-setup", output)
+        self.assertIn("CI_FC_IMAGE_FAIL id="+ID+" stage=guest-setup error=RuntimeError", output)
+        self.assertNotIn(private, output)
+
+    def test_console_markers_bind_run_manifest_id_and_file_generation(self):
+        run = self.root/"runs"/ID;run.mkdir(parents=True)
+        console = run/"console.log"
+        console.write_text("CI_FC_IMAGE_FAIL id="+"b"*32+" stage=guest-setup error=RuntimeError\n"
+                           "serial-prefix CI_FC_IMAGE_STAGE id="+ID+" stage=guest-setup")
+        created = {"id": ID, "run": str(run), "manifest_sha256": "c"*64}
+        with patch.object(image, "BUILD_ROOT", self.root):
+            with self.assertRaisesRegex(RuntimeError, "builder_console_identity_mismatch"):
+                image.BuilderConsole(ID, {**created, "run": "/different"}, "c"*64)
+            reader = image.BuilderConsole(ID, created, "c"*64)
+            self.assertEqual(reader.read(), [])
+            with console.open("a") as stream:
+                stream.write("\nCI_FC_IMAGE_FAIL id="+ID+" stage=guest-setup error=RuntimeError\n")
+            markers = reader.read()
+            self.assertEqual([m["kind"] for m in markers], ["STAGE", "FAIL"])
+            replacement = run/"replacement";replacement.write_text("SIMULATED replacement")
+            os.replace(replacement, console)
+            with self.assertRaisesRegex(RuntimeError, "builder_console_generation_changed"):
+                reader.read()
+
+    def test_actual_build_boundary_seals_immediately_on_its_own_failure_marker(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 5400}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        run_dir = self.root/"runs"/ID;run_dir.mkdir(parents=True)
+        (run_dir/"console.log").write_text("CI_FC_IMAGE_FAIL id="+ID+" stage=guest-setup error=CalledProcessError\n")
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[1] == "create":
+                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(run_dir),
+                    "manifest_sha256": image.sha(manifest)}).encode())
+            self.assertEqual(argv[1], "seal-image")
+            return SimpleNamespace(stdout=b'{"cleanup_complete":true,"diagnostic_only":true,"normal_shutdown":false}')
+        with patch.object(image, "BUILD_ROOT", self.root), contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(RuntimeError, "builder_reported_failure"):
+            image.build(self.root, ID, helper, run, clock=lambda: 0,
+                        wait=lambda seconds: self.fail("no wait after explicit failure"))
+        self.assertEqual([argv[1] for argv in self.calls], ["create", "seal-image"])
+        failure = json.loads((self.root/"builder-failure.json").read_text())
+        self.assertTrue(failure["preservation_and_cleanup_receipt"]["diagnostic_only"])
+        self.assertFalse((self.root/"native").exists())
+
+    def test_a_builder_whose_vmm_exited_stops_at_once_instead_of_waiting_out_the_deadline(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 5400}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        run_dir = self.root/"runs"/ID;run_dir.mkdir(parents=True)
+        (run_dir/"console.log").write_text("Firecracker panicked: Unable to open or read from the configuration file\n")
+        infos = []
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[1] == "create":
+                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(run_dir),
+                    "manifest_sha256": image.sha(manifest)}).encode())
+            if argv[1] == "info":
+                infos.append(argv)
+                if len(infos) == 1:  # the guest agent is not up yet: keep waiting
+                    raise subprocess.CalledProcessError(1, argv, stderr=b'{"code": "guest_reply_uncertain"}\n')
+                raise subprocess.CalledProcessError(1, argv, stderr=b'{"code": "unit_absence_unproved", "ok": false}\n')
+            return SimpleNamespace(stdout=b'{"cleanup_complete":true,"diagnostic_only":true,"normal_shutdown":false}')
+        with patch.object(image, "BUILD_ROOT", self.root), contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(RuntimeError, "^builder_vmm_exited$"):
+            image.build(self.root, ID, helper, run, clock=lambda: 0, wait=lambda seconds: None)
+        self.assertEqual([argv[1] for argv in self.calls], ["create", "info", "info", "seal-image"])
+        self.assertEqual(json.loads((self.root/"builder-failure.json").read_text())["outcome"], "FAIL")
+
+    def test_failed_seal_records_the_helper_code_before_the_preserving_retry(self):
+        helper = self.file("helper")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 5400}})
+        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
+        self.file("assets/manifest.json", manifest.read_bytes())
+        run_dir = self.root/"runs"/ID;run_dir.mkdir(parents=True)
+        (run_dir/"console.log").write_text("CI_FC_IMAGE_STAGE id="+ID+" stage=complete\n")
+        seals = []
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[1] == "create":
+                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(run_dir),
+                    "manifest_sha256": image.sha(manifest)}).encode())
+            if argv[1] == "info":
+                return SimpleNamespace(stdout=b'{"uid":1001,"docker_ready":true}')
+            seals.append(argv)
+            if len(seals) == 1:
+                raise subprocess.CalledProcessError(1, argv, stderr=b'{"code": "vmm_identity_changed", '
+                                                    b'"error": "RuntimeError", "ok": false, "retained": true}\n')
+            return SimpleNamespace(stdout=b'{"cleanup_complete":true,"diagnostic_only":true,"normal_shutdown":false}')
+        with patch.object(image, "BUILD_ROOT", self.root), contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaises(subprocess.CalledProcessError):
+            image.build(self.root, ID, helper, run, clock=lambda: 0, wait=lambda seconds: None)
+        self.assertEqual(len(seals), 2)
+        failure = json.loads((self.root/"builder-failure.json").read_text())
+        self.assertEqual(failure["stage_error_code"], "vmm_identity_changed")
+        for stderr in (None, b"", b"not json\n", b'{"code": "Has Spaces"}\n', b'["x"]\n'):
+            with self.subTest(stderr=stderr):
+                self.assertIsNone(image.helper_error_code(subprocess.CalledProcessError(1, ["x"], stderr=stderr)))
+        self.assertIsNone(image.helper_error_code(RuntimeError("builder_reported_failure")))
+
+    def test_installer_child_uses_public_tool_umask_while_parent_logs_stay_private(self):
+        logdir = self.root/"private-setup-logs"
+        argv = ["bash", "/SIMULATED/guest-setup.sh", "2.1.0", "a"*64, "12.1.0", "b"*64]
+        def child(actual_argv, **kwargs):
+            self.assertEqual(actual_argv, argv)
+            self.assertEqual(kwargs["umask"], 0o022)
+            self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["timeout"], 123)
+            for name in ("stdout", "stderr"):
+                self.assertEqual(os.fstat(kwargs[name].fileno()).st_mode & 0o777, 0o600)
+                kwargs[name].write(b"SIMULATED private installer output")
+            # A child-only argument must not relax the parent writing these logs.
+            parent_mask = os.umask(0o077)
+            self.assertEqual(parent_mask, 0o077)
+        previous = os.umask(0o077)
+        try:
+            logdir.mkdir(mode=0o700)
+            with patch.object(builder.subprocess, "run", side_effect=child) as execute:
+                self.assertEqual(builder.run_installer(argv, logdir, timeout=123), "")
+            execute.assert_called_once()
+            self.assertEqual(logdir.stat().st_mode & 0o777, 0o700)
+            for name in ("setup.stdout.raw", "setup.stderr.raw"):
+                self.assertEqual((logdir/name).stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(previous)
+
+    def test_docker_first_initialization_uses_selected_legacy_backends(self):
+        inputs, agent = self.builder_fixture()
+        backend = {"iptables": "nft", "ip6tables": "nft"}
+        daemon = {}
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            if argv[0] == "uname":
+                return inputs["kernel"]["release"]
+            if argv[0] == "update-alternatives":
+                backend[argv[2]] = "legacy"
+            if argv[0] == "bash":
+                # Shared installer/package postinst starts Docker on first use.
+                daemon.update(backend)
+            return ""
+        class BackendGuest:
+            def __init__(self, *args, **kwargs):
+                pass
+            def prepare(self):
+                if daemon != backend:
+                    raise RuntimeError("SIMULATED_DOCKER_NAT_CHAIN_MISSING")
+                return {"ready": True}
+            def info(self):
+                return {"ready": True, "docker_ready": True, "uid": 1001}
+        agent.Guest = BackendGuest
+        result = builder.provision(inputs, agent, self.root, run, clock=lambda: 0)
+        self.assertEqual(result["status"], "READY_NOT_QUALIFIED")
+        self.assertEqual(daemon, {"iptables": "legacy", "ip6tables": "legacy"})
+        self.assertEqual(sum(argv[0] == "bash" for argv in self.calls), 1)
+
+    def test_non_setup_failure_preserves_private_stderr_stdout_without_console_leak(self):
+        logdir = self.root/"private-command-logs"
+        argv = ["docker", "run", "SIMULATED_ARG_NEVER_LOGGED"]
+        private_error, private_output = b"SIMULATED_DNAT_FAILURE", b"SIMULATED_PARTIAL_STDOUT"
+        def failed(actual_argv, **kwargs):
+            self.assertEqual(actual_argv, argv)
+            self.assertEqual(os.fstat(kwargs["stderr"].fileno()).st_mode & 0o777, 0o600)
+            kwargs["stderr"].write(private_error)
+            raise subprocess.CalledProcessError(125, actual_argv, output=private_output)
+        previous = os.umask(0o077)
+        console = io.StringIO()
+        try:
+            logdir.mkdir(mode=0o700)
+            with patch.object(builder.subprocess, "run", side_effect=failed), contextlib.redirect_stdout(console), \
+                 contextlib.redirect_stderr(console), self.assertRaises(subprocess.CalledProcessError):
+                builder.run_command(argv, logdir, timeout=30)
+            stderr = logdir/"commands.stderr.raw"
+            stdout = logdir/"commands.failed-stdout.raw"
+            self.assertIn(private_error, stderr.read_bytes())
+            self.assertIn(private_output, stdout.read_bytes())
+            self.assertEqual(console.getvalue(), "")
+            for path in (stderr, stdout):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(argv[-1].encode(), path.read_bytes())
+        finally:
+            os.umask(previous)
+
+    def test_ipv6_stage_and_full_error_type_survive_exact_console_parser(self):
+        run = self.root/"runs"/ID;run.mkdir(parents=True)
+        console = run/"console.log"
+        stage, error_type = "actual-ci-docker-ipv6-service-readiness", "CalledProcessError"
+        console.write_text(f"serial-prefix CI_FC_IMAGE_FAIL id={ID} stage={stage} error={error_type}\n")
+        created = {"id": ID, "run": str(run), "manifest_sha256": "c"*64}
+        with patch.object(image, "BUILD_ROOT", self.root):
+            reader = image.BuilderConsole(ID, created, "c"*64)
+            self.assertEqual(reader.read(), [{"kind": "FAIL", "id": ID, "stage": stage, "error_type": error_type}])
+            with console.open("a") as stream:
+                stream.write(f"CI_FC_IMAGE_FAIL id={ID} stage="+"a"*65+" error=RuntimeError\n")
+                stream.write(f"CI_FC_IMAGE_FAIL id={ID} stage=ipv6 error="+"E"*129+"\n")
+            self.assertEqual(reader.read(), [])
+
+    def test_failure_result_file_and_parent_are_durable_before_failure_marker(self):
+        inputs, agent = self.builder_fixture()
+        durable = []
+        actual_fsync = os.fsync
+        def sync(fd):
+            actual_fsync(fd)
+            durable.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+        def run(argv, **kwargs):
+            if argv[0] == "uname":
+                return inputs["kernel"]["release"]
+            if argv[0] == "bash":
+                raise RuntimeError("SIMULATED installer failure")
+            return ""
+        failures = []
+        def emit(identity, stage, error_type=None):
+            if error_type:
+                self.assertEqual(durable, ["file", "directory"])
+                result = json.loads((self.root/"etc/ci-firecracker-build-result.json").read_text())
+                self.assertEqual((result["status"], result["stage"], result["error"]), ("FAIL", "guest-setup", "RuntimeError"))
+                failures.append(True)
+        with patch.object(builder.os, "fsync", side_effect=sync), self.assertRaises(RuntimeError):
+            builder.provision(inputs, agent, self.root, run, clock=lambda: 0, emit=emit)
+        self.assertEqual(failures, [True])
+
+    def test_bootstrap_does_not_emit_failure_permission_before_diagnostic_is_durable(self):
+        result_path = self.root/"etc/bootstrap-result.json"
+        with patch.object(builder, "write_result", side_effect=OSError("SIMULATED storage failure")), \
+             patch.object(builder, "serial_marker") as marker, contextlib.redirect_stdout(io.StringIO()):
+            builder.bootstrap_failure(ID, "RuntimeError", result_path)
+        marker.assert_not_called()
+
+
+class SIMULATEDOrchestrationTests(unittest.TestCase):
+    """The one-script flow: config, builder-asset install, ordered stages and the guest module check."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="fc-native-flow-SIMULATED-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def previous_manifest(self):
+        def proof(name):
+            return {"command": ["gpgv", "--status-fd=1", "--keyring", "/d/"+name+"/keyring", "/d/"+name+"/SHA256SUMS.gpg", "/d/"+name+"/SHA256SUMS"]}
+        value = {"origin": {"kind": "canonical-cloud-image", "release_date": "20261017", "url": "https://u/x.img", "sha256": "a"*64,
+                            "verification": {"image": proof("checksums"), "kernel": proof("boot_checksums"), "initrd": proof("boot_checksums")}},
+                 "kernel": {"file": "/d/k", "sha256": "b"*64, "bytes": 1, "url": "https://u/k", "release": "6.8.0-147-generic"},
+                 "initrd": {"file": "/d/i", "sha256": "c"*64, "bytes": 1, "url": "https://u/i"},
+                 "firecracker": {"file": "/d/f", "sha256": "d"*64}}
+        path = self.root/"previous.json"
+        path.write_text(json.dumps(value))
+        return path
+
+    def test_config_reuses_the_authenticated_downloads_and_pins_the_new_tools(self):
+        downloads = self.root/"downloads"
+        downloads.mkdir()
+        (downloads/"ubuntu.img").write_bytes(b"IMG")
+        out = self.root/"config.json"
+        result = image.make_config(self.previous_manifest(), downloads, ("2.338.0", "e"*64), ("12.3.4", "f"*64), out)
+        config = json.loads(out.read_text())
+        self.assertEqual(result["config_sha256"], image.sha(out))
+        self.assertEqual(config["ubuntu_image"], str(downloads/"ubuntu.img"))
+        self.assertEqual(config["checksums"], {"file": "/d/checksums/SHA256SUMS", "signature": "/d/checksums/SHA256SUMS.gpg",
+                                                 "keyring": "/d/checksums/keyring", "signing_fingerprint": image.SIGNER})
+        self.assertEqual(config["boot_checksums"]["file"], "/d/boot_checksums/SHA256SUMS")
+        self.assertEqual((config["runner"], config["pnpm"]), ({"version": "2.338.0", "sha256": "e"*64}, {"version": "12.3.4", "sha256": "f"*64}))
+        self.assertEqual(config["kernel"]["release"], "6.8.0-147-generic")
+        self.assertNotIn("verification", config["origin"])
+        with self.assertRaises(FileExistsError):
+            image.make_config(self.previous_manifest(), downloads, ("2.338.0", "e"*64), ("12.3.4", "f"*64), out)
+
+    def test_config_needs_exactly_one_downloaded_ubuntu_image(self):
+        downloads = self.root/"downloads"
+        downloads.mkdir()
+        for count in (0, 2):
+            for index in range(count):
+                (downloads/("u%d.img" % index)).write_bytes(b"IMG")
+            with self.assertRaisesRegex(RuntimeError, "single_ubuntu_image_required"):
+                image.make_config(self.previous_manifest(), downloads, ("2.338.0", "e"*64), ("12.3.4", "f"*64), self.root/("c%d.json" % count))
+
+    def install_fixture(self):
+        build_root = self.root/"build"
+        (build_root/"assets").mkdir(parents=True)
+        (build_root/"assets/host-policy.json").write_text('{"denied_cidrs": []}')
+        output = self.root/"output"
+        output.mkdir()
+        files = {"kernel": b"KERNEL", "initrd": b"INITRD", "firecracker": b"FC"}
+        config = {}
+        for name, data in files.items():
+            (self.root/name).write_bytes(data)
+            config[name] = {"file": str(self.root/name), "sha256": image.hashlib.sha256(data).hexdigest()}
+        (output/"verified-inputs.json").write_text(json.dumps({"config": config}))
+        (output/"rootfs.ext4").write_bytes(b"ROOTFS")
+        (output/"manifest.json").write_text(json.dumps({"purpose": "image-builder", "rootfs": {"sha256": image.hashlib.sha256(b"ROOTFS").hexdigest()}}))
+        return build_root, output
+
+    def install(self, output, stamp="t1"):
+        copy = lambda argv, timeout=0: subprocess.run(argv, check=True)
+        with patch.object(image, "BUILD_ROOT", self.root/"build"), patch.object(image.os, "chown"):
+            return image.install_builder_assets(output, run=copy, stamp=stamp)
+
+    def test_builder_assets_are_staged_verified_and_swapped_keeping_the_previous(self):
+        build_root, output = self.install_fixture()
+        result = self.install(output)
+        assets = build_root/"assets"
+        self.assertEqual({p.name for p in assets.iterdir()}, {"rootfs.ext4", "manifest.json", "vmlinux", "initrd", "firecracker", "host-policy.json"})
+        self.assertEqual((assets/"vmlinux").read_bytes(), b"KERNEL")
+        self.assertEqual((assets/"host-policy.json").read_text(), '{"denied_cidrs": []}')
+        self.assertEqual(stat.S_IMODE((assets/"rootfs.ext4").stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE((assets/"firecracker").stat().st_mode), 0o555)
+        self.assertEqual(result["previous"], str(build_root/"assets.prev-t1"))
+        self.assertTrue((build_root/"assets.prev-t1/host-policy.json").exists())
+        self.assertFalse((build_root/"assets.new-t1").exists())
+
+    def test_a_first_build_installs_the_assets_with_the_host_policy_it_is_given(self):
+        build_root, output = self.install_fixture()
+        shutil.rmtree(build_root/"assets")
+        copy = lambda argv, timeout=0: subprocess.run(argv, check=True)
+        with patch.object(image, "BUILD_ROOT", build_root), patch.object(image.os, "chown"):
+            with self.assertRaisesRegex(RuntimeError, "first_build_needs_host_policy"):
+                image.install_builder_assets(output, run=copy, stamp="t1")
+            self.assertFalse((build_root/"assets").exists())
+            policy = self.root/"host-policy.json"
+            policy.write_text('{"denied_cidrs": ["192.0.2.10/32"], "require_global_host_cidr": false}')
+            result = image.install_builder_assets(output, run=copy, stamp="t2", host_policy=policy)
+            self.assertIsNone(result["previous"])
+            self.assertEqual((build_root/"assets/host-policy.json").read_text(), policy.read_text())
+            self.assertEqual(stat.S_IMODE((build_root/"assets/host-policy.json").stat().st_mode), 0o444)
+            # A later build carries the installed policy over and refuses another.
+            with self.assertRaisesRegex(RuntimeError, "host_policy_carried_over_from_previous_assets"):
+                image.install_builder_assets(output, run=copy, stamp="t3", host_policy=policy)
+
+    def test_all_stops_after_the_stage_it_is_asked_to(self):
+        order = []
+        stages = {name: (lambda name=name: order.append(name) or {"stage": name}) for name in image.STAGES}
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = image.run_all("/c.json", "/out", "/helper", stages=stages, stop="build")
+        self.assertEqual(order, ["prepare", "install", "build"])
+        self.assertNotIn("snapshot", result)
+
+    def test_the_rootfs_size_is_the_configs_and_bounded(self):
+        self.assertEqual(image.rootfs_gib({}), 80)
+        self.assertEqual(image.rootfs_gib({"rootfs_size_gib": 8}), 8)
+        for bad in (0, 81, "8", 8.0):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "rootfs_size_gib_invalid"):
+                image.rootfs_gib({"rootfs_size_gib": bad})
+
+    def test_a_hash_mismatch_never_replaces_the_live_assets(self):
+        build_root, output = self.install_fixture()
+        (output/"rootfs.ext4").write_bytes(b"TAMPERED")
+        with self.assertRaisesRegex(RuntimeError, "rootfs_ext4_install_hash_mismatch"):
+            self.install(output)
+        self.assertEqual({p.name for p in (build_root/"assets").iterdir()}, {"host-policy.json"})
+        self.assertFalse((build_root/"assets.prev-t1").exists())
+
+    def test_only_a_builder_manifest_may_be_installed_as_builder_assets(self):
+        build_root, output = self.install_fixture()
+        (output/"manifest.json").write_text(json.dumps({"purpose": "ci-runner", "rootfs": {"sha256": "0"*64}}))
+        with self.assertRaisesRegex(RuntimeError, "builder_manifest_required"):
+            self.install(output)
+        self.assertFalse((build_root/"assets.new-t1").exists())
+
+    def test_all_runs_prepare_install_build_snapshot_then_check_in_that_order(self):
+        order = []
+        stages = {name: (lambda name=name: order.append(name) or {"stage": name}) for name in ("prepare", "install", "build", "snapshot", "check")}
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            result = image.run_all("/c.json", "/out", "/helper", stages=stages)
+        self.assertEqual(order, ["prepare", "install", "build", "snapshot", "check"])
+        self.assertRegex(result["builder_id"], "^[a-f0-9]{32}$")
+        self.assertIn("FC_IMAGE_STAGE_DONE check", log.getvalue())
+
+    def test_all_passes_classes_and_boot_input_overrides_to_snapshot_and_check(self):
+        seen = {}
+        with patch.object(image, "snapshot", side_effect=lambda output, classes, overrides, scratch_gib=None: seen.update(snapshot=(output, classes, overrides, scratch_gib)) or {}), \
+             patch.object(image, "check", side_effect=lambda output, boots, overrides: seen.update(check=(output, boots, overrides)) or {}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            stages = {name: (lambda: {}) for name in ("prepare", "install", "build")}
+            image.run_all("/c.json", "/out", "/helper", boots=5, stages=stages, classes=("medium",), overrides={"kernel": "/k"})
+        self.assertEqual(seen["snapshot"], ("/out", ("medium",), {"kernel": "/k"}, None))  # no scratch drive unless asked
+        self.assertEqual(seen["check"], ("/out", 5, {"kernel": "/k"}))
+
+    def test_all_passes_the_scratch_drive_sizes_to_the_snapshot_stage_only(self):
+        seen = {}
+        with patch.object(image, "snapshot", side_effect=lambda output, classes, overrides, scratch_gib=None: seen.update(snapshot=scratch_gib) or {}), \
+             patch.object(image, "check", side_effect=lambda output, boots, overrides: {}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            stages = {name: (lambda: {}) for name in ("prepare", "install", "build")}
+            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages, scratch_gib={"small": 6.0})
+        self.assertEqual(seen["snapshot"], {"small": 6.0})
+
+    def test_all_passes_class_shapes_to_the_snapshot_stage_only_when_given(self):
+        seen = {}
+        with patch.object(image, "snapshot", side_effect=lambda output, classes, overrides, scratch_gib=None, **kw: seen.update(snapshot=kw) or {}), \
+             patch.object(image, "check", side_effect=lambda output, boots, overrides: {}), \
+             contextlib.redirect_stderr(io.StringIO()):
+            stages = {name: (lambda: {}) for name in ("prepare", "install", "build")}
+            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages)
+            self.assertEqual(seen["snapshot"], {})
+            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages, shapes={"medium": (6, 16)})
+        self.assertEqual(seen["snapshot"], {"shapes": {"medium": (6, 16)}})
+
+    def test_class_shapes_take_fcds_form_and_bounds(self):
+        fcd = load_fcd()
+        self.assertEqual(image.class_shapes(""), {})
+        cases = ("medium=6x16", " medium = 6x16 , large=12x48", "small=1x2,large=16x64", "huge=6x16", "medium=6", "medium",
+                 "medium=6.5x16", "medium=-1x16", "medium=6X16", "medium=0x16", "medium=17x16", "medium=6x1", "medium=6x65",
+                 "medium=6x16,medium=8x16", "medium=\u0666x16", "fast=2x2", "fast=2x3", "fats=2x2")
+        for text in cases:
+            with self.subTest(text):
+                try:
+                    want = fcd.parse_class_shapes(text)
+                except ValueError:
+                    with self.assertRaises(RuntimeError):
+                        image.class_shapes(text)
+                else:
+                    self.assertEqual(image.class_shapes(text), want)
+
+    def test_scratch_sizes_are_per_class_gib_and_a_bad_one_is_refused_before_anything_is_built(self):
+        self.assertEqual(image.scratch_sizes(""), {})
+        self.assertEqual(image.scratch_sizes("small=6,medium=12.5,large=24"), {"small": 6.0, "medium": 12.5, "large": 24.0})
+        for bad in ("huge=1", "small", "small=x", "small=0", "small=2000", "small=1,small=2", "small=-1"):
+            with self.subTest(bad), self.assertRaises(RuntimeError):
+                image.scratch_sizes(bad)
+
+    def test_assets_directory_stays_traversable_for_the_builder_vm_under_a_private_umask(self):
+        # main() runs under umask 077; the builder VM runs as another user and must traverse this directory.
+        build_root, output = self.install_fixture()
+        previous = os.umask(0o077)
+        try:
+            self.install(output)
+        finally:
+            os.umask(previous)
+        assets = build_root/"assets"
+        self.assertEqual(stat.S_IMODE(assets.stat().st_mode), 0o755)
+        self.assertEqual({p.name: stat.S_IMODE(p.stat().st_mode) for p in assets.iterdir()},
+                         {"rootfs.ext4": 0o444, "manifest.json": 0o444, "vmlinux": 0o444, "initrd": 0o444, "firecracker": 0o555,
+                          "host-policy.json": 0o444})
+
+    def test_a_rerun_on_the_same_output_keeps_every_earlier_attempts_records(self):
+        helper = self.root/"helper"
+        helper.write_bytes(b"SIMULATED")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        (self.root/"manifest.json").write_bytes(b'{"SIMULATED":true}')
+        (self.root/"assets").mkdir()
+        (self.root/"assets/manifest.json").write_bytes(b'{"SIMULATED":true}')
+        calls = []
+
+        def fail(argv, **kwargs):
+            calls.append(argv[1])
+            raise subprocess.CalledProcessError(1, argv)
+        with patch.object(image, "BUILD_ROOT", self.root):
+            for attempt in (1, 2):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    image.build(self.root, "%032x" % attempt, helper, fail, clock=lambda: 0, wait=lambda seconds: None)
+        self.assertEqual(calls, ["create", "seal-image", "create", "seal-image"])
+        self.assertTrue((self.root/"attempts/1/builder-failure.json").exists())
+        self.assertTrue((self.root/"builder-failure.json").exists())
+        self.assertFalse((self.root/"attempts/2").exists())
+        self.assertEqual(image.archive_attempt(self.root), self.root/"attempts/2")
+        self.assertIsNone(image.archive_attempt(self.root))
+
+    def test_an_unsettled_builder_run_is_named_before_any_create_attempt(self):
+        helper = self.root/"helper"
+        helper.write_bytes(b"SIMULATED")
+        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        (self.root/"manifest.json").write_bytes(b'{"SIMULATED":true}')
+        (self.root/"assets").mkdir()
+        (self.root/"assets/manifest.json").write_bytes(b'{"SIMULATED":true}')
+        for name, phase in (("cleaned0", "cleaned"), ("stuck1", "sealing")):
+            (self.root/"runs"/name).mkdir(parents=True)
+            (self.root/"runs"/name/"state.json").write_text(json.dumps({"phase": phase}))
+        (self.root/"runs/broken2").mkdir()
+        (self.root/"runs/broken2/state.json").write_text("{")
+        with patch.object(image, "BUILD_ROOT", self.root):
+            self.assertEqual(image.unsettled_builder_runs(), ["broken2", "stuck1"])
+            with self.assertRaisesRegex(RuntimeError, r"unsettled_builder_runs broken2,stuck1; settle each with: .*helper cleanup --builder --id"):
+                image.build(self.root, ID, helper, run=lambda *a, **k: self.fail("create attempted past an unsettled run"))
+        self.assertFalse((self.root/"attempts").exists())
+
+    def test_all_can_resume_at_a_later_stage_on_the_same_output(self):
+        order = []
+        stages = {name: (lambda name=name: order.append(name) or {}) for name in image.STAGES}
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            image.run_all(None, "/out", "/helper", stages=stages, start="build")
+        self.assertEqual(order, ["build", "snapshot", "check"])
+        self.assertIn("FC_IMAGE_STAGE_SKIP prepare", log.getvalue())
+        self.assertIn("FC_IMAGE_STAGE_SKIP install", log.getvalue())
+
+    def test_a_failed_stage_stops_the_run_before_later_stages(self):
+        order = []
+
+        def boom():
+            raise RuntimeError("builder_deadline_expired")
+        stages = {"prepare": lambda: order.append("prepare"), "install": lambda: order.append("install"), "build": boom,
+                  "snapshot": lambda: order.append("snapshot"), "check": lambda: order.append("check")}
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "builder_deadline_expired"):
+            image.run_all("/c.json", "/out", "/helper", stages=stages)
+        self.assertEqual(order, ["prepare", "install"])
+
+    def test_overlay_requires_the_balloon_driver_in_the_guest_kernel(self):
+        modules = "usr/lib/modules/6.8.0-147-generic"
+        guest = self.root/"guest"
+        (guest/modules).mkdir(parents=True)
+        self.assertFalse(image.has_module(guest, modules, "virtio_balloon"))
+        (guest/modules/"modules.dep").write_text("kernel/drivers/virtio/virtio_net.ko.zst: kernel/net/core/failover.ko.zst\n")
+        self.assertFalse(image.has_module(guest, modules, "virtio_balloon"))
+        (guest/modules/"modules.dep").write_text("kernel/drivers/virtio/virtio_balloon.ko.zst: kernel/mm/x.ko.zst\n")
+        self.assertTrue(image.has_module(guest, modules, "virtio_balloon"))
+        (guest/modules/"modules.dep").write_text("")
+        (guest/modules/"modules.builtin").write_text("kernel/drivers/virtio/virtio_balloon.ko\n")
+        self.assertTrue(image.has_module(guest, modules, "virtio_balloon"))
+        with self.assertRaisesRegex(RuntimeError, "guest_kernel_lacks_virtio_balloon"):
+            lacking = self.root/"lacking"
+            (lacking/modules).mkdir(parents=True)
+            (lacking/modules/"modules.dep").write_text("")
+            image.overlay(lacking, self.root, {"kernel": {"release": "6.8.0-147-generic"}}, {})
+
+    def make_profile(self, repo, inputs, **extra):
+        """A profile beside a repository (input_root names it), like the one a pnpm monorepo would keep."""
+        directory = self.root/"profile"
+        directory.mkdir(exist_ok=True)
+        (directory/"bake.sh").write_text("# SIMULATED bake\n")
+        row = {"schema": 1, "name": "widgets", "input_root": os.path.relpath(repo, directory), "inputs": list(inputs),
+               "toolchains": {"apt": [], "node": None, "pnpm": True, "docker": True}, "prepull_images": [], "action_archives": [],
+               "readiness": {"docker": True, "pnpm": True, "kernel_release": "6\\.8\\.0-[0-9]+-generic"},
+               "drift": {"toolchain": ["profile.json", "bake.sh"]}, **extra}
+        (directory/"profile.json").write_text(json.dumps(row))
+        return image.profiles.load(directory)
+
+    def test_overlay_stages_the_lockfile_the_pnpm_bake_reads_next_to_the_hash_bound_sources(self):
+        modules = "usr/lib/modules/6.8.0-147-generic"
+        guest = self.root/"guest"
+        (guest/modules).mkdir(parents=True)
+        (guest/modules/"modules.dep").write_text("kernel/drivers/virtio/virtio_balloon.ko.zst:\n")
+        staged = self.root/"inputs"
+        staged.mkdir()
+        names = (*image.SOURCES, *PROFILE_FILES, *REPOSITORY_INPUTS)
+        for name in names:
+            (staged/name).parent.mkdir(parents=True, exist_ok=True)
+            (staged/name).write_text("SERVICE TimeoutStartSec=21600\n" if name.endswith(".service") else "SIMULATED "+name)
+        cfg = {"kernel": {"release": "6.8.0-147-generic"}, "origin": {}, "runner": {}, "pnpm": {},
+               "initrd": {}, "firecracker": {}, "apt_quiesce_seconds": 5}
+        summary = {"name": "widgets", "toolchains": {"pnpm": True}, "readiness": {"docker": True, "pnpm": True}}
+        image.overlay(guest, self.root, cfg, {name: "0"*64 for name in names}, summary)
+        payload = guest/"usr/local/lib/ci-firecracker-build"
+        self.assertEqual(sorted(path.relative_to(payload).as_posix() for path in payload.rglob("*") if path.is_file()),
+                         sorted(names))
+        self.assertEqual((payload/"scripts/ci-service-images.json").read_text(), "SIMULATED scripts/ci-service-images.json")
+        self.assertEqual((payload/"pnpm-lock.yaml").read_text(), "SIMULATED pnpm-lock.yaml")
+        self.assertEqual((payload/"profile/bake.sh").read_text(), "SIMULATED profile/bake.sh")
+        recorded = json.loads((guest/"etc/ci-server-inputs.json").read_text())
+        # A config's apt_quiesce_seconds (QA compresses the builder's 900 s apt-lock wait) reaches the guest inputs.
+        self.assertEqual(recorded["apt_quiesce_seconds"], 5)
+        # The profile reaches the guest: guest-setup.sh and the guest agent read its readiness there.
+        self.assertEqual((recorded["profile"], recorded["pnpm"]), (summary, {}))
+        # Ubuntu's automatic upgrades are masked in the builder rootfs, so not even a boot-time catch-up runs them.
+        for unit in builder.APT_UNITS:
+            self.assertEqual(os.readlink(guest/"etc/systemd/system"/unit), "/dev/null", unit)
+
+    def test_a_profile_without_pnpm_records_no_pnpm_pin_for_the_guest(self):
+        modules = "usr/lib/modules/6.8.0-147-generic"
+        guest = self.root/"guest"
+        (guest/modules).mkdir(parents=True)
+        (guest/modules/"modules.dep").write_text("kernel/drivers/virtio/virtio_balloon.ko.zst:\n")
+        (self.root/"inputs").mkdir()
+        for name in image.SOURCES:
+            (self.root/"inputs"/name).write_text("SERVICE TimeoutStartSec=21600\n" if name.endswith(".service") else "SIMULATED")
+        cfg = {"kernel": {"release": "6.8.0-147-generic"}, "origin": {}, "runner": {}, "pnpm": {"version": "9.0.0"},
+               "initrd": {}, "firecracker": {}}
+        image.overlay(guest, self.root, cfg, {name: "0"*64 for name in image.SOURCES},
+                      {"name": "minimal", "toolchains": {"pnpm": False}, "readiness": {"docker": False, "pnpm": False}})
+        self.assertNotIn("pnpm", json.loads((guest/"etc/ci-server-inputs.json").read_text()))
+
+    def test_rust_target_base_is_optional_and_staged_only_with_an_exact_archive_pin(self):
+        inputs = self.root/"inputs"
+        inputs.mkdir()
+        sources = {}
+        image.stage_rust_target_base({}, inputs, sources)
+        self.assertEqual(sources, {})
+        self.assertEqual(list(inputs.iterdir()), [])
+        archive = self.root/"rust-export.tar.gz"
+        archive.write_bytes(b"PINNED EXPORT")
+        row = {"file": str(archive), "sha256": image.sha(archive)}
+        image.stage_rust_target_base({"rust_target_base": row}, inputs, sources, {"rust_target_base": {"installer": "x.py"}})
+        self.assertEqual((inputs/"terminal-rust-base.tar.gz").read_bytes(), b"PINNED EXPORT")
+        self.assertEqual(json.loads((inputs/"terminal-rust-base.json").read_text()), {"sha256": row["sha256"]})
+        self.assertEqual(sources, {name: image.sha(inputs/name) for name in ("terminal-rust-base.tar.gz", "terminal-rust-base.json")})
+        for mutation in ({"sha256": "0"*64}, {"sha256": "invalid"}, {"file": "relative.tar.gz"}, {"unexpected": True}):
+            with self.subTest(mutation=mutation), self.assertRaises(RuntimeError):
+                image.rust_target_base({"rust_target_base": {**row, **mutation}})
+        with self.assertRaisesRegex(RuntimeError, "profile_takes_no_rust_target_base"):
+            image.rust_target_base({"rust_target_base": row}, {"name": "minimal"})
+        archive.unlink()
+        archive.symlink_to(inputs/"terminal-rust-base.tar.gz")
+        with self.assertRaisesRegex(RuntimeError, "regular_absolute"):
+            image.rust_target_base({"rust_target_base": row})
+
+    WORKSPACE = (
+        "packages:\n  - apps/*\n\n# applied by pnpm install and read again by pnpm fetch\n"
+        "patchedDependencies:\n"
+        '  "@scope/pkg@1.2.3": patches/@scope__pkg@1.2.3.patch\n'
+        "\n  plain@4.5.6: 'patches/plain@4.5.6.patch'\n"
+        "overrides:\n  other: patches/not-a-patch.patch\n"
+    )
+
+    def test_patch_inputs_lists_the_files_pnpm_fetch_reads_and_refuses_what_the_bake_cannot_copy(self):
+        workspace = self.root/"pnpm-workspace.yaml"
+        workspace.write_text(self.WORKSPACE)
+        self.assertEqual(image.profiles.patch_inputs(workspace), ["patches/@scope__pkg@1.2.3.patch", "patches/plain@4.5.6.patch"])
+        workspace.write_text("packages:\n  - apps/*\npatchedDependencies: {}\n")
+        self.assertEqual(image.profiles.patch_inputs(workspace), [])
+        for entry, error in (("a@1: elsewhere/a.patch", "patch_path_unsupported"),
+                             ("a@1: patches/../../etc/passwd", "patch_path_unsupported"),
+                             ("a@1: /patches/a.patch", "patch_path_unsupported"),
+                             ("a@1: patches", "patch_path_unsupported"),
+                             ("a@1: patches/a.patch # note", "patched_dependency_unreadable")):
+            with self.subTest(entry=entry):
+                workspace.write_text("patchedDependencies:\n  "+entry+"\n")
+                with self.assertRaisesRegex(RuntimeError, error):
+                    image.profiles.patch_inputs(workspace)
+
+    def test_profile_inputs_and_listed_patches_are_staged_and_hashed_together(self):
+        repo, inputs, sources = self.root/"repo", self.root/"staged", {}
+        (repo/"patches").mkdir(parents=True)
+        inputs.mkdir()
+        for name in REPOSITORY_INPUTS:
+            (repo/name).parent.mkdir(parents=True, exist_ok=True)
+            (repo/name).write_text("SIMULATED "+name)
+        (repo/"pnpm-workspace.yaml").write_text(self.WORKSPACE)
+        (repo/"patches/@scope__pkg@1.2.3.patch").write_text("SIMULATED patch one")
+        (repo/"patches/plain@4.5.6.patch").write_text("SIMULATED patch two")
+        (repo/"patches/unlisted.patch").write_text("SIMULATED unlisted")
+        profile = self.make_profile(repo, REPOSITORY_INPUTS, pnpm_workspace={"file": "pnpm-workspace.yaml"})
+        image.stage_profile_inputs(profile, inputs, sources)
+        staged = ["patches/@scope__pkg@1.2.3.patch", "patches/plain@4.5.6.patch"]
+        self.assertEqual(sorted(sources), sorted((*PROFILE_FILES, *REPOSITORY_INPUTS, *staged)))
+        self.assertEqual(sources["patches/plain@4.5.6.patch"], image.sha(repo/"patches/plain@4.5.6.patch"))
+        pins = "scripts/ci-service-images.json"
+        self.assertEqual(sources[pins], image.sha(repo/pins))
+        original_pin_hash = sources[pins]
+        (repo/pins).write_text("SIMULATED updated service pin")
+        image.stage_profile_inputs(profile, inputs, sources)
+        self.assertNotEqual(sources[pins], original_pin_hash)
+        self.assertEqual((inputs/pins).read_text(), "SIMULATED updated service pin")
+        self.assertEqual((inputs/staged[0]).read_text(), "SIMULATED patch one")
+        self.assertFalse((inputs/"patches/unlisted.patch").exists())
+        (repo/staged[1]).unlink()
+        with self.assertRaisesRegex(RuntimeError, "profile_input_missing: patches/plain@4.5.6.patch"):
+            image.stage_profile_inputs(profile, self.root/"again", {})
+        self.assertFalse((self.root/"again").exists(), "nothing is copied for a profile with a missing input")
+
+    def make_workspace(self, listing="packages:\n  - apps/*\n  - packages/*\n  - 'infra/*'\n  # not a library\n  - scripts/agent-hooks  # hooks\n"):
+        repo = self.root/"repo"
+        for name in ("package.json", "pnpm-lock.yaml", ".node-version", "scripts/ci-service-images.json"):
+            (repo/name).parent.mkdir(parents=True, exist_ok=True)
+            (repo/name).write_text("SIMULATED "+name)
+        (repo/"pnpm-workspace.yaml").write_text(listing)
+        for name in ("apps/web/package.json", "apps/web/.npmrc", "apps/web/src/package.json", "apps/no-manifest/readme.md",
+                     "apps/node_modules/dep/package.json", "packages/ui/package.json", "infra/terraform/package.json",
+                     "scripts/agent-hooks/package.json", "scripts/other/package.json", "extras/lib/package.json",
+                     "packages/builder/package.json",
+                     "packages/builder/bands/v42/package.json", "packages/builder/bands/v42/pnpm-lock.yaml",
+                     "packages/builder/bands/v42/pnpm-workspace.yaml", "packages/builder/bands/v26/package.json"):
+            (repo/name).parent.mkdir(parents=True, exist_ok=True)
+            (repo/name).write_text("SIMULATED "+name)
+        return repo
+
+    BANDS = ("packages/builder/bands/v42",)
+
+    def test_workspace_inputs_are_the_manifests_the_workspace_file_lists_and_the_extra_projects(self):
+        repo = self.make_workspace()
+        self.assertEqual(image.profiles.workspace_inputs(repo, "pnpm-workspace.yaml", self.BANDS), [
+            "apps/web/package.json", "apps/web/.npmrc", "packages/builder/package.json", "packages/ui/package.json",
+            "infra/terraform/package.json", "scripts/agent-hooks/package.json",
+            "packages/builder/bands/v42/package.json", "packages/builder/bands/v42/pnpm-lock.yaml",
+            "packages/builder/bands/v42/pnpm-workspace.yaml"])
+        self.assertEqual(image.profiles.workspace_inputs(self.make_workspace("packages:\n  - apps/*\n"), "pnpm-workspace.yaml", self.BANDS),
+                         ["apps/web/package.json", "apps/web/.npmrc", *[f"packages/builder/bands/v42/{name}" for name in ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml")]])
+        self.assertEqual(image.profiles.workspace_inputs(self.make_workspace("packages:\n  - nowhere/*\n  - missing\n"), "pnpm-workspace.yaml", self.BANDS)[:1],
+                         ["packages/builder/bands/v42/package.json"])
+        self.assertEqual(image.profiles.workspace_inputs(self.make_workspace("packages:\n  - apps/*\n")),
+                         ["apps/web/package.json", "apps/web/.npmrc"], "no extra project unless the profile names one")
+
+    def test_workspace_inputs_refuse_a_listing_the_bake_would_read_differently_from_pnpm(self):
+        for listing, error in (("packages:\n  - apps/**\n", "workspace_package_glob_unsupported"),
+                               ("packages:\n  - '!apps/web'\n", "workspace_package_glob_unsupported"),
+                               ("packages:\n  - ../outside/*\n", "workspace_package_glob_unsupported"),
+                               ("packages:\n  - apps/*/src\n", "workspace_package_glob_unsupported"),
+                               ("packages: [apps/*]\n", "workspace_packages_unreadable"),
+                               ("packages:\n  apps/*\n", "workspace_packages_unreadable")):
+            with self.subTest(listing=listing):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    image.profiles.workspace_inputs(self.make_workspace(listing))
+
+    def test_a_workspace_manifest_that_is_a_link_is_refused(self):
+        repo = self.make_workspace("packages:\n  - apps/*\n")
+        (repo/"apps/web/package.json").unlink()
+        (repo/"apps/web/package.json").symlink_to("/etc/hostname")
+        with self.assertRaisesRegex(RuntimeError, "workspace_input_is_a_link"):
+            image.profiles.workspace_inputs(repo)
+
+    def test_the_workspace_manifests_are_staged_and_hashed_with_the_lockfile(self):
+        repo, inputs, sources = self.make_workspace(), self.root/"staged", {}
+        inputs.mkdir()
+        profile = self.make_profile(repo, REPOSITORY_INPUTS, pnpm_workspace={"file": "pnpm-workspace.yaml", "extra_projects": list(self.BANDS)})
+        image.stage_profile_inputs(profile, inputs, sources)
+        for name in (*REPOSITORY_INPUTS, "apps/web/package.json", "apps/web/.npmrc", "packages/builder/bands/v42/pnpm-lock.yaml"):
+            self.assertEqual(sources[name], image.sha(repo/name), name)
+            self.assertEqual((inputs/name).read_text(), (repo/name).read_text())
+        self.assertNotIn("packages/builder/bands/v26/package.json", sources, "only the extra projects the profile names")
+        self.assertNotIn("extras/lib/package.json", sources)
+
+    def test_overlay_carries_the_staged_patch_files_into_the_guest_payload(self):
+        modules = "usr/lib/modules/6.8.0-147-generic"
+        guest = self.root/"guest"
+        (guest/modules).mkdir(parents=True)
+        (guest/modules/"modules.dep").write_text("kernel/drivers/virtio/virtio_balloon.ko.zst:\n")
+        staged = self.root/"inputs"
+        (staged/"patches").mkdir(parents=True)
+        names = (*image.SOURCES, *PROFILE_FILES, *REPOSITORY_INPUTS, "patches/a@1.patch")
+        for name in names:
+            (staged/name).parent.mkdir(parents=True, exist_ok=True)
+            (staged/name).write_text("SERVICE TimeoutStartSec=21600\n" if name.endswith(".service") else "SIMULATED "+name)
+        cfg = {"kernel": {"release": "6.8.0-147-generic"}, "origin": {}, "runner": {}, "pnpm": {},
+               "initrd": {}, "firecracker": {}}
+        image.overlay(guest, self.root, cfg, {name: "0"*64 for name in names})
+        payload = guest/"usr/local/lib/ci-firecracker-build"
+        self.assertEqual((payload/"patches/a@1.patch").read_text(), "SIMULATED patches/a@1.patch")
+        self.assertEqual(sorted(path.name for path in payload.iterdir()),
+                         sorted({*image.SOURCES, *[Path(name).parts[0] for name in (*PROFILE_FILES, *REPOSITORY_INPUTS)], "patches"}))
+
+    def test_a_runner_directory_or_link_already_in_the_upstream_image_is_dirty(self):
+        guest = self.root/"guest"
+        (guest/"usr/lib/modules/6.8.0-147-generic").mkdir(parents=True)
+        for name, make in (("opt/runner", lambda p: p.mkdir(parents=True)), ("opt/actions-runner", lambda p: (p.parent.mkdir(parents=True, exist_ok=True), p.symlink_to("/nowhere")))):
+            with self.subTest(name=name):
+                make(guest/name)
+                with self.assertRaisesRegex(RuntimeError, "dirty_upstream_refused|guest_symlink_path_refused"):
+                    image.overlay(guest, self.root, {"kernel": {"release": "6.8.0-147-generic"}}, {})
+                shutil.rmtree(guest/"opt")
+
+
+if __name__ == "__main__":
+    print("SIMULATED_ONLY_NOT_NATIVE_BUILD_OR_CI_QUALIFICATION", flush=True)
+    unittest.main()

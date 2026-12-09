@@ -1,0 +1,88 @@
+name: KVM smoke
+
+# The runtime on a clean, small machine with KVM: linux/bootstrap-smoke.sh
+# runs bootstrap.py (pinned, checksummed downloads, the signed Ubuntu cloud
+# image, a first image from the minimal profile), then install-fcd.sh, boots
+# one VM of the small class and asks its guest agent whether it is ready. No
+# GitHub App, webhook or runner registration is involved: the VM is checked
+# through the guest agent alone. A GitHub-hosted ubuntu-24.04 runner has
+# /dev/kvm and only a private address, as a machine behind NAT has.
+#
+# It takes a long time, so it runs when the image, fcd or install code
+# changes, once a week, and by hand. Each row of the run's summary is one
+# check; the evidence files are the run's artifact. This file is synced from
+# CodePress's monorepo; change it there.
+
+on:
+  pull_request:
+    paths:
+      - "linux/bootstrap*"
+      - "linux/build_image.py"
+      - "linux/firecracker*"
+      - "linux/guest-setup.sh"
+      - "linux/profiles/**"
+      - "linux/fcd/**"
+      - ".github/workflows/kvm-smoke.yml"
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: kvm-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Bootstrap a minimal image and boot one VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The 2-vCPU hosted runner starts with about 15 GB free, below the
+      # ~25 GB the bootstrap is for. Its preinstalled toolchains, which this
+      # job never uses, take the rest.
+      - name: Make room on the disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift
+          sudo docker system prune -af -q >/dev/null || true
+          df -h /
+
+      - name: Install the build's commands
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-utils xfsprogs initramfs-tools-core gpgv iptables conntrack ubuntu-cloudimage-keyring
+          ls -l /dev/kvm /usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+
+      # The minimal profile only: the second build (build_image.py on the
+      # first build's assets) is left out to keep the run short.
+      - name: Run the bootstrap smoke test
+        run: |
+          sudo mkdir -p /mnt/ci-bootstrap
+          sudo bash linux/bootstrap-smoke.sh --work /mnt/ci-bootstrap/work --out /mnt/ci-bootstrap/evidence --no-second-build
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## KVM smoke'
+            echo
+            echo '```'
+            sudo cat /mnt/ci-bootstrap/evidence/rows.txt || echo 'no rows written'
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          sudo chmod -R a+rX /mnt/ci-bootstrap/evidence || true
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kvm-smoke
+          path: /mnt/ci-bootstrap/evidence
+          retention-days: 30

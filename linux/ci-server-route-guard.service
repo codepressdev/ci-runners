@@ -1,0 +1,22 @@
+[Unit]
+Description={{title}} CI route guard: unset the server routes when the server is unhealthy or slow
+# Deliberately independent of ci-server-scheduler and {{fcd_unit}}: it exists to
+# notice them failing, so it must not stop with them.
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# In the control slice, outside any memory ceiling put on the agents' slice.
+Slice={{control_slice}}
+Type=simple
+ExecStart=/usr/bin/python3 @ROOT@/guard/bin/route_guard.py run --root @ROOT@
+TimeoutStopSec=10
+Restart=always
+RestartSec=2
+UMask=0077
+# Operational knobs: GUARD_* variables (see route_guard.py's Config), one per line.
+EnvironmentFile=-@ROOT@/guard/guard.env
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=One-shot native Firecracker image provisioning
+After=local-fs.target
+ConditionPathExists=/usr/local/lib/ci-firecracker-build/firecracker_image_builder.py
+# Boot starts it once through multi-user.target. No `systemctl start/stop/restart` (needrestart's included) may run
+# it a second time or kill it mid-build; firecracker_image_builder.py also refuses a second run by name.
+RefuseManualStart=yes
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/ci-firecracker-build/firecracker_image_builder.py
+RemainAfterExit=yes
+TimeoutStartSec=21600
+TimeoutStopSec=30
+KillMode=control-group
+Restart=no
+UMask=0077
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

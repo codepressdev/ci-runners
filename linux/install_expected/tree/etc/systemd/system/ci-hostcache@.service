@@ -1,0 +1,49 @@
+[Unit]
+Description=Acme CI host-local service: %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=acme
+Group=acme
+Environment=HOSTCACHE_ADDR=172.31.250.1
+Environment=HOME=/home/acme
+# Guests reach the services at this loopback alias (fcd's firewall opens exactly the service ports to it).
+# Runs as root (the +), before the service binds the address.
+ExecStartPre=+/usr/sbin/ip addr replace ${HOSTCACHE_ADDR}/32 dev lo
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/acme-hostcache/%i.py
+Restart=always
+RestartSec=1
+# A stop (or restart) drains: SIGTERM goes to the service alone, which refuses new connections and lets the requests in
+# flight finish for up to HOSTCACHE_DRAIN_SECONDS (default 120), so the git commands serving them are not killed with it.
+# The SIGKILL to whatever is left comes only after TimeoutStopSec, which must stay above the drain. Force a stop now:
+# systemctl kill -s KILL ci-hostcache@<name>
+KillMode=mixed
+TimeoutStopSec=150
+# Operational knobs (cache size, ttl, refresh intervals, listen address): HOSTCACHE_* variables, one per line.
+EnvironmentFile=-/etc/default/acme-hostcache
+LimitNOFILE=65536
+# A guest must not take the host's memory or process table through a host cache: each service, with the git
+# commands it runs, stays within these. They sit well above a busy day (32 concurrent pack builds, each git
+# pack-objects with its threads); raise them in a drop-in (systemctl edit ci-hostcache@<name>), never remove them.
+MemoryMax=16G
+TasksMax=8192
+# A burst of fetches must not take CPU or disk from the VMs.
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ci-hostcache
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

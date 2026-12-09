@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "minimal",
+  "description": "The smallest public profile: Ubuntu 24.04, the GitHub Actions runner, Node LTS and git. No pnpm and no Docker daemon, so a job that needs either installs it itself.",
+  "inputs": [],
+  "toolchains": {
+    "apt": [],
+    "node": {
+      "version": "26.12.1",
+      "sha256": "6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd"
+    },
+    "pnpm": false,
+    "docker": false
+  },
+  "prepull_images": [],
+  "action_archives": [],
+  "readiness": {
+    "docker": false,
+    "pnpm": false,
+    "clients": false,
+    "kernel_release": "6\\.8\\.0-[0-9]+-generic"
+  },
+  "rootfs_size_gib": 8,
+  "drift": {
+    "toolchain": ["profile.json", "bake.sh"]
+  }
+}

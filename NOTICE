@@ -1,0 +1,37 @@
+ci-runners
+Copyright 2026 Quant Five LLC
+
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
+
+Third-party software it downloads
+---------------------------------
+
+This repository redistributes none of the software below. Each one is
+downloaded on your machine, when you run the command that needs it, from the
+pinned URL and checksum in this repository. Each is under its own license,
+which you accept by downloading it:
+
+- Firecracker (linux/bootstrap.pins.json): Apache License 2.0.
+- The GitHub Actions runner (linux/bootstrap.pins.json): MIT License.
+- The Ubuntu 24.04 cloud image, its kernel and initrd (linux/bootstrap.pins.json,
+  checked against Ubuntu's signed checksum lists): Canonical's image terms and
+  the licenses of the packages in it, including the Linux kernel under GPL-2.0.
+- The toolchains a guest image profile installs (linux/profiles/, for example
+  Node.js under the MIT License): their own licenses.
+- Tart and Softnet (mac/ci-macbook-vm/pins.json): the Fair Source License,
+  FSL-1.1-ALv2, which converts to the Apache License 2.0 two years after each
+  release. Until then you may use them only for a Permitted Purpose as that
+  license defines it; check that your use is one before you install them.
+- The macOS guest (the base image in mac/ci-macbook-vm/pins.json): Apple's
+  macOS software license agreement. It allows macOS virtual machines only on
+  Apple-branded hardware, and at most two of them per host.
+- The Linux guest of the Apple-silicon pool and the tools its provisioning
+  installs: their own licenses.
+
+Trademarks
+----------
+
+CodePress is a trademark of Quant Five LLC. The Apache License 2.0 grants no
+permission to use it (section 6), except to describe where this software
+comes from. GitHub, Ubuntu, Apple, macOS and the other names above are
+trademarks of their owners.

@@ -1,0 +1,1410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/ci-runners/schemas/status.v1.schema.json",
+  "title": "status.json v1",
+  "description": "The scheduler's /status.json (scheduler.py Scheduler.status), served on its listener to local callers. Maps keyed by class name take any configured class.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "now": {
+      "type": "number",
+      "description": "the scheduler's clock when the view was made (unix seconds)"
+    },
+    "uptime_s": {
+      "type": "number"
+    },
+    "jobs": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "$ref": "#/$defs/class_counts"
+        },
+        "in_progress": {
+          "$ref": "#/$defs/class_counts"
+        }
+      },
+      "required": ["queued", "in_progress"]
+    },
+    "vms": {
+      "type": "object",
+      "description": "<class>.<state> -> VMs",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "idle_runners": {
+      "$ref": "#/$defs/class_counts"
+    },
+    "latency_s": {
+      "type": "object",
+      "description": "span name -> its spread over the recent finished jobs",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p50": {
+            "type": ["number", "null"]
+          },
+          "p95": {
+            "type": ["number", "null"]
+          },
+          "max": {
+            "type": ["number", "null"]
+          }
+        },
+        "required": ["count", "p50", "p95", "max"]
+      }
+    },
+    "queue": {
+      "$ref": "#/$defs/queue"
+    },
+    "router": {
+      "$ref": "#/$defs/router"
+    },
+    "latency_windows": {
+      "$ref": "#/$defs/latency_windows"
+    },
+    "latency_windows_by_class": {
+      "$ref": "#/$defs/latency_windows_by_class"
+    },
+    "runner_health_windows": {
+      "$ref": "#/$defs/runner_health_windows"
+    },
+    "maintenance_hold": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/maintenance_hold"
+        }
+      ]
+    },
+    "admission": {
+      "$ref": "#/$defs/admission"
+    },
+    "reconcile": {
+      "type": "object",
+      "properties": {
+        "last_at": {
+          "type": ["number", "null"]
+        },
+        "interval_s": {
+          "type": "number"
+        }
+      },
+      "required": ["last_at", "interval_s"]
+    },
+    "fcd": {
+      "type": "object",
+      "description": "fcd's last metrics reading ({} before the first)",
+      "properties": {
+        "slice": {
+          "type": ["object", "null"]
+        },
+        "slots": {
+          "type": ["object", "null"]
+        },
+        "clone_ms": {},
+        "counters": {},
+        "scratch": {
+          "type": "object"
+        }
+      }
+    },
+    "classes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/class_spec"
+      }
+    },
+    "class_registry": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": ["config", "last_good"]
+        },
+        "refused": {
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["source", "refused"]
+    },
+    "size_fallbacks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": "string"
+          },
+          "serving": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": ["configured", "serving", "reason"]
+      }
+    },
+    "providers": {
+      "type": "object",
+      "description": "provider name -> its view",
+      "additionalProperties": {
+        "$ref": "#/$defs/provider"
+      }
+    },
+    "remote": {
+      "$ref": "#/$defs/remote"
+    },
+    "repositories": {
+      "type": "object",
+      "description": "owner/name -> its own view; only with two or more repositories",
+      "additionalProperties": {
+        "$ref": "#/$defs/repository"
+      }
+    },
+    "counters": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resource_group"
+      }
+    },
+    "recent": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/timeline_row"
+      },
+      "description": "the last finished jobs' rows"
+    }
+  },
+  "required": [
+    "v",
+    "now",
+    "jobs",
+    "vms",
+    "idle_runners",
+    "queue",
+    "router",
+    "admission",
+    "fcd",
+    "classes",
+    "providers",
+    "recent"
+  ],
+  "$defs": {
+    "timeline_row": {
+      "type": "object",
+      "description": "One finished job the scheduler served: a line of <root>/sched/timelines.jsonl.",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "job_id": {
+          "type": "integer",
+          "description": "GitHub's job id"
+        },
+        "run_id": {
+          "type": ["integer", "null"]
+        },
+        "run_attempt": {
+          "type": ["integer", "null"]
+        },
+        "repository": {
+          "type": "string",
+          "description": "owner/name; only on a job of a repository other than the first configured one (a row without it is the first's)"
+        },
+        "workflow": {
+          "type": ["string", "null"]
+        },
+        "job_name": {
+          "type": ["string", "null"]
+        },
+        "class": {
+          "type": "string",
+          "description": "the runner class (config-driven name)"
+        },
+        "shape": {
+          "type": ["object", "null"],
+          "description": "the VM size fcd reported, e.g. vcpus and memory_gib"
+        },
+        "conclusion": {
+          "type": ["string", "null"]
+        },
+        "vm": {
+          "type": ["string", "null"]
+        },
+        "runner": {
+          "type": ["string", "null"]
+        },
+        "origin": {
+          "enum": ["warm", "created"],
+          "description": "warm: the runner was waiting before the job was queued"
+        },
+        "t": {
+          "$ref": "#/$defs/timeline_marks"
+        },
+        "span_s": {
+          "type": "object",
+          "description": "span name -> seconds, for each span whose two marks are known",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "fcd_phases_ms": {
+          "type": "object",
+          "description": "fcd's create and assign phases",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "vm_end": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": ["string", "null"]
+            },
+            "runner": {
+              "type": ["object", "null"]
+            }
+          },
+          "required": ["reason", "runner"]
+        },
+        "resources": {
+          "$ref": "#/$defs/timeline_resources"
+        }
+      },
+      "required": [
+        "v",
+        "job_id",
+        "run_id",
+        "run_attempt",
+        "workflow",
+        "job_name",
+        "class",
+        "conclusion",
+        "vm",
+        "runner",
+        "origin",
+        "t"
+      ]
+    },
+    "timeline_marks": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": ["number", "null"],
+          "description": "when the job became a runner's to take (unix seconds)"
+        },
+        "created": {
+          "type": "number",
+          "description": "GitHub's creation time; only for a job GitHub held back"
+        },
+        "seen": {
+          "type": "number"
+        },
+        "vm_ready": {
+          "type": ["number", "null"]
+        },
+        "runner_online": {
+          "type": ["number", "null"]
+        },
+        "first_step": {
+          "type": ["number", "null"]
+        },
+        "done": {
+          "type": ["number", "null"]
+        },
+        "held_s": {
+          "type": "number",
+          "description": "seconds GitHub held it queued beside an idle runner; only when nonzero"
+        }
+      },
+      "required": [
+        "queued",
+        "seen",
+        "vm_ready",
+        "runner_online",
+        "first_step",
+        "done"
+      ]
+    },
+    "timeline_resources": {
+      "type": "object",
+      "properties": {
+        "peak_rss_bytes": {
+          "type": ["integer", "null"]
+        },
+        "cpu_seconds": {
+          "type": "number"
+        },
+        "disk_written_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_anon_peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_cache_peak_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guest_available_min_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "scratch_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["peak_rss_bytes", "cpu_seconds", "disk_written_bytes"]
+    },
+    "class_counts": {
+      "type": "object",
+      "description": "class -> count",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "queue": {
+      "type": "object",
+      "description": "class -> its queue",
+      "additionalProperties": {
+        "$ref": "#/$defs/queue_row"
+      }
+    },
+    "queue_row": {
+      "type": "object",
+      "properties": {
+        "queued": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oldest_s": {
+          "type": ["number", "null"]
+        },
+        "idle_runners": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "oldest_unserved_s": {
+          "type": ["number", "null"]
+        },
+        "oldest_never_online_s": {
+          "type": ["number", "null"]
+        }
+      },
+      "required": [
+        "queued",
+        "oldest_s",
+        "idle_runners",
+        "unserved",
+        "oldest_unserved_s",
+        "oldest_never_online_s"
+      ]
+    },
+    "latency_windows": {
+      "type": "object",
+      "description": "horizon in seconds -> queued-to-first-step waits of the server's own classes",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p50": {
+            "type": ["number", "null"]
+          },
+          "p95": {
+            "type": ["number", "null"]
+          },
+          "max": {
+            "type": ["number", "null"]
+          },
+          "longest": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "required": ["count", "p50", "p95", "max"]
+      }
+    },
+    "latency_windows_by_class": {
+      "type": "object",
+      "description": "horizon in seconds -> class -> waits",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "p50": {
+              "type": ["number", "null"]
+            },
+            "p90": {
+              "type": ["number", "null"]
+            },
+            "max": {
+              "type": ["number", "null"]
+            }
+          },
+          "required": ["count", "p50", "p90", "max"]
+        }
+      }
+    },
+    "runner_health_windows": {
+      "type": "object",
+      "description": "horizon in seconds -> class -> event -> count",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "maintenance_hold": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "max_s": {
+          "type": "number"
+        },
+        "expires_at": {
+          "type": "number"
+        }
+      },
+      "required": ["reason", "started_at", "max_s", "expires_at"]
+    },
+    "router": {
+      "type": "object",
+      "properties": {
+        "window_s": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "classes": {
+          "type": "object",
+          "description": "placement class -> the last hour's answers and waits",
+          "additionalProperties": {
+            "$ref": "#/$defs/router_class"
+          }
+        },
+        "hosted_today": {
+          "type": "object",
+          "properties": {
+            "utc_date": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            },
+            "jobs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cap": {
+              "type": ["integer", "null"]
+            }
+          },
+          "required": ["utc_date", "jobs", "cap"]
+        },
+        "hosted_observed_at": {
+          "type": ["number", "null"]
+        },
+        "server_timeline_records": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "window_s",
+        "classes",
+        "hosted_today",
+        "hosted_observed_at",
+        "server_timeline_records"
+      ]
+    },
+    "router_class": {
+      "type": "object",
+      "properties": {
+        "decisions": {
+          "type": "object",
+          "description": "route -> placement answers in the window",
+          "properties": {
+            "server": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hosted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remote": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["server", "hosted"],
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "waits": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "$ref": "#/$defs/router_waits"
+            },
+            "hosted": {
+              "$ref": "#/$defs/router_waits"
+            },
+            "remote": {
+              "$ref": "#/$defs/router_waits"
+            }
+          },
+          "required": ["server", "hosted"],
+          "additionalProperties": {
+            "$ref": "#/$defs/router_waits"
+          }
+        }
+      },
+      "required": ["decisions", "waits"]
+    },
+    "router_waits": {
+      "type": "object",
+      "properties": {
+        "predicted": {
+          "type": "object",
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "p50": {
+              "type": ["number", "null"]
+            },
+            "p90": {
+              "type": ["number", "null"]
+            }
+          },
+          "required": ["n", "p50", "p90"]
+        },
+        "actual": {
+          "type": "object",
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "p50": {
+              "type": ["number", "null"]
+            },
+            "p90": {
+              "type": ["number", "null"]
+            }
+          },
+          "required": ["n", "p50", "p90"]
+        }
+      },
+      "required": ["predicted", "actual"]
+    },
+    "class_spec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "provider": {
+          "type": "string"
+        },
+        "placement_class": {
+          "type": ["string", "null"]
+        },
+        "size": {
+          "type": "string"
+        },
+        "vcpus": {
+          "type": ["integer", "null"]
+        },
+        "charge_gib": {
+          "type": "number"
+        },
+        "peak_default_gib": {
+          "type": "number"
+        },
+        "scratch_default_gib": {
+          "type": "number"
+        },
+        "warm": {
+          "type": ["integer", "null"]
+        },
+        "spill": {
+          "type": "string"
+        },
+        "tools_label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "labels",
+        "provider",
+        "placement_class",
+        "size",
+        "vcpus",
+        "charge_gib",
+        "peak_default_gib",
+        "scratch_default_gib",
+        "warm"
+      ]
+    },
+    "provider": {
+      "type": "object",
+      "description": "a capacity provider's own view: `local` (the fcd pool) or a plugin's machine",
+      "properties": {
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "last_error": {
+          "type": ["string", "null"]
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "admission": {
+      "type": "object",
+      "description": "What admission control decided and why. Only `host` is required: the other keys are always written today, and a reader that needs one checks for it.",
+      "properties": {
+        "last_refusal": {
+          "type": ["array", "null"],
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "[reason, when] of the latest refusal, or null"
+        },
+        "last_capacity_refusal": {
+          "type": ["array", "null"],
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "[reason, when] of the latest refusal, or null"
+        },
+        "refusals": {
+          "type": "object",
+          "description": "refusal reason -> count since the scheduler started",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "host": {
+          "type": "object",
+          "description": "the host snapshot admission last planned from ({} before the first)"
+        },
+        "agent_ceiling": {
+          "type": "object",
+          "description": "only with scheduler.agent_ceiling_cgroup set",
+          "properties": {
+            "cgroup": {
+              "type": "string"
+            },
+            "unclaimed_gib": {
+              "type": ["number", "null"]
+            },
+            "state": {}
+          },
+          "required": ["cgroup"]
+        },
+        "growth": {
+          "$ref": "#/$defs/growth"
+        },
+        "shadow": {
+          "type": "object",
+          "description": "the shadow policy's last comparison ({} before the first)"
+        },
+        "dynamic": {
+          "type": "object",
+          "description": "the enforced dynamic admission's last round (see decision.dynamic)"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "blocked_until": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "class -> unix seconds until which the class is held (0: not held)"
+        },
+        "no_create_until": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "class -> unix seconds until which the class is held (0: not held)"
+        },
+        "failure_streak": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "since": {
+                "type": ["number", "null"]
+              }
+            },
+            "required": ["count", "since"]
+          }
+        },
+        "runner_failure_hold": {
+          "type": "object",
+          "description": "class -> held after runners that never came online",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        }
+      },
+      "required": ["host"]
+    },
+    "growth": {
+      "type": "object",
+      "properties": {
+        "estimate": {
+          "type": "string"
+        },
+        "peaks_gib": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "job_peaks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "job_history": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "vms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "owed_gib": {
+          "type": "number"
+        },
+        "ceiling_gib": {
+          "type": ["number", "null"]
+        },
+        "fast_reserve": {
+          "type": "object",
+          "properties": {
+            "vms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cap": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["vms", "cap"]
+        },
+        "scratch": {
+          "type": "object",
+          "properties": {
+            "classes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "expected_gib": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            "job_expected": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "samples": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "vms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "peaks_gib",
+        "job_peaks",
+        "job_history",
+        "vms",
+        "owed_gib",
+        "ceiling_gib",
+        "fast_reserve"
+      ]
+    },
+    "decision": {
+      "type": "object",
+      "description": "the last planning pass ({} before the first)",
+      "properties": {
+        "at": {
+          "type": "number"
+        },
+        "wanted": {
+          "type": "object",
+          "description": "class -> VMs wanted",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "creates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "refused": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "legacy": {
+          "type": "object",
+          "properties": {
+            "creates": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "refused": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": ["creates", "refused"]
+        },
+        "dynamic": {
+          "$ref": "#/$defs/dynamic_round"
+        },
+        "maintenance_hold": {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "started_at": {
+              "type": "number"
+            },
+            "max_s": {
+              "type": "number"
+            },
+            "expires_at": {
+              "type": "number"
+            },
+            "wanted": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "priority_room_hold": {
+          "type": "array"
+        }
+      }
+    },
+    "dynamic_round": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": ["enforced", "disabled"]
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "at": {
+          "type": "number"
+        },
+        "per_class": {
+          "type": "object",
+          "description": "class -> dynamic_admission.Policy.decide()'s answer",
+          "additionalProperties": {
+            "$ref": "#/$defs/class_decision"
+          }
+        },
+        "selected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "growth_estimate": {
+          "type": "string"
+        },
+        "cpu_reserve_cores": {
+          "type": "number"
+        }
+      },
+      "required": ["mode", "classes", "at", "per_class", "selected"]
+    },
+    "class_decision": {
+      "type": "object",
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "signal": {
+          "type": "string",
+          "description": "headroom when allowed, else the refusal's name"
+        },
+        "headroom": {
+          "$ref": "#/$defs/headroom"
+        },
+        "pending_basis": {
+          "type": "string"
+        },
+        "pending_shape_ceiling": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "forecast": {
+          "type": "object"
+        },
+        "device": {
+          "type": ["string", "null"]
+        },
+        "device_chain": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "capacity_bps": {
+          "type": ["number", "null"]
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blocked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": "string",
+          "description": "the exception's name, when deciding failed"
+        }
+      },
+      "required": ["allowed", "signal"]
+    },
+    "headroom": {
+      "type": "object",
+      "properties": {
+        "memory_gib": {
+          "type": ["number", "null"]
+        },
+        "cpu_cores": {
+          "type": ["number", "null"]
+        },
+        "disk_write_bps": {
+          "type": ["number", "null"]
+        },
+        "slice_high_gib": {
+          "type": ["number", "null"]
+        },
+        "slice_raw_high_gib": {
+          "type": ["number", "null"]
+        },
+        "slice_max_gib": {
+          "type": ["number", "null"]
+        },
+        "slice_raw_max_gib": {
+          "type": ["number", "null"]
+        },
+        "agent_ceiling_gib": {
+          "type": ["number", "null"]
+        },
+        "memory_start_gib": {
+          "type": ["number", "null"]
+        },
+        "pending": {
+          "$ref": "#/$defs/demand"
+        },
+        "candidate": {
+          "$ref": "#/$defs/demand"
+        }
+      },
+      "additionalProperties": {
+        "type": ["number", "null"]
+      }
+    },
+    "demand": {
+      "type": ["object", "null"],
+      "properties": {
+        "memory_gib": {
+          "type": ["number", "null"]
+        },
+        "cpu_cores": {
+          "type": ["number", "null"]
+        },
+        "disk_write_bps": {
+          "type": ["number", "null"]
+        },
+        "scratch_gib": {
+          "type": ["number", "null"]
+        }
+      },
+      "description": "resource demand; a figure is null while its forecast is unknown"
+    },
+    "remote": {
+      "type": "object",
+      "description": "only with a provider plugin: the plugin fleet's health() keys, then these",
+      "properties": {
+        "fork_pr_workflows": {
+          "type": ["boolean", "null"],
+          "description": "whether the first repository's fork PR workflows can run; null: not read yet"
+        },
+        "starts_allowed": {
+          "type": "boolean"
+        },
+        "classes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "live": {
+                "type": "boolean"
+              },
+              "headroom": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "untrusted_queued": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "untrusted_runs": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "unverified_queued": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "live",
+              "headroom",
+              "untrusted_queued",
+              "untrusted_runs",
+              "unverified_queued"
+            ]
+          }
+        }
+      },
+      "required": ["fork_pr_workflows", "starts_allowed", "classes"]
+    },
+    "repository": {
+      "type": "object",
+      "properties": {
+        "queue": {
+          "$ref": "#/$defs/queue"
+        },
+        "latency_windows": {
+          "$ref": "#/$defs/latency_windows"
+        },
+        "latency_windows_by_class": {
+          "$ref": "#/$defs/latency_windows_by_class"
+        },
+        "runner_health_windows": {
+          "$ref": "#/$defs/runner_health_windows"
+        },
+        "runner_failure_hold": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "never_online_until": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "mint_backoff_until": {
+          "type": "number"
+        },
+        "priority": {
+          "type": "number"
+        },
+        "primary_priority": {
+          "type": "number"
+        },
+        "max_vms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "min_vms": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "hosted": {
+          "type": "boolean"
+        },
+        "waiting": {
+          "type": "object",
+          "properties": {
+            "priority": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "max_vms": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "required": ["priority", "max_vms"]
+        }
+      },
+      "required": [
+        "queue",
+        "latency_windows",
+        "latency_windows_by_class",
+        "runner_health_windows",
+        "runner_failure_hold",
+        "never_online_until",
+        "mint_backoff_until",
+        "priority",
+        "primary_priority",
+        "max_vms",
+        "min_vms",
+        "hosted",
+        "waiting"
+      ]
+    },
+    "resource_group": {
+      "type": "object",
+      "properties": {
+        "workflow": {
+          "type": "string"
+        },
+        "job_name": {
+          "type": "string"
+        },
+        "jobs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "peak_rss_bytes": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        },
+        "cpu_seconds": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        },
+        "disk_written_bytes": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        },
+        "scratch_bytes": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        },
+        "guest_anon_peak_bytes": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        },
+        "guest_cache_peak_bytes": {
+          "type": ["object", "null"],
+          "properties": {
+            "max": {
+              "type": "number"
+            },
+            "p95": {
+              "type": "number"
+            },
+            "p50": {
+              "type": "number"
+            }
+          },
+          "required": ["max", "p95", "p50"]
+        }
+      },
+      "required": [
+        "workflow",
+        "job_name",
+        "jobs",
+        "peak_rss_bytes",
+        "cpu_seconds",
+        "disk_written_bytes"
+      ]
+    }
+  }
+}

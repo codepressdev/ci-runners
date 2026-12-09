@@ -1,0 +1,10 @@
+[Unit]
+Description={{title}} CI uplink watch, every 60 s
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

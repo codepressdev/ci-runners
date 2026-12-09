@@ -1,0 +1,11 @@
+{
+  "repositories": ["acme/widgets"],
+  "host": {
+    "image_copy": "sparse",
+    "class_shapes": { "small": [1, 2] },
+    "mem_reserve_gib": 2,
+    "builder_memory_gib": 4,
+    "require_global_host_cidr": false,
+    "large_host_checks": false
+  }
+}

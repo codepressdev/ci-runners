@@ -1,0 +1,2 @@
+# The expected install tree holds a CI user home with .config/systemd/user units: the root .gitignore ignores **/.config/*.
+!linux/install_expected/tree/home/*/.config/*

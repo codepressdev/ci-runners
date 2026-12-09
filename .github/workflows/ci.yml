@@ -1,0 +1,61 @@
+name: CI
+
+# The unit tests on a GitHub-hosted runner with Python 3.12 (Ubuntu 24.04's
+# python3) and Node 22, and the sign-off on every commit of a pull request.
+# This file is synced from CodePress's monorepo; change it there. The
+# monorepo runs the same tests on this tree before it syncs it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+
+      - name: Unit tests
+        run: |
+          python3 --version
+          npm test
+
+  dco:
+    name: Signed-off commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Each commit needs a Signed-off-by line naming its author (git commit -s).
+      - name: Check the sign-off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for sha in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            author=$(git log -1 --format='%an <%ae>' "$sha")
+            if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" | grep -Fqx -- "$author"; then
+              echo "::error::Commit $sha has no 'Signed-off-by: $author' line. Sign it with git commit -s (CONTRIBUTING.md)."
+              missing=1
+            fi
+          done
+          exit "$missing"

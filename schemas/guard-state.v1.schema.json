@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/ci-runners/schemas/guard-state.v1.schema.json",
+  "title": "route guard state.json v1",
+  "description": "<root>/guard/state.json, rewritten by route_guard.py (Guard.write_state) on every tick: the guard's live view.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "at": {
+      "type": "number"
+    },
+    "enabled": {
+      "type": "boolean"
+    },
+    "classes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "desired": {
+      "enum": ["on", "off", null],
+      "description": "null until the first decision"
+    },
+    "healthy": {
+      "type": "boolean"
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "full": {
+      "type": "object",
+      "description": "class -> why it is full (waiting for room)",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "last_full_at": {
+      "type": ["number", "null"]
+    },
+    "capacity": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "capacity_restore_s": {
+      "type": "number"
+    },
+    "queue_wait": {
+      "type": ["object", "null"],
+      "description": "the scheduler's latency_windows_by_class, when it published them"
+    },
+    "healthy_since": {
+      "type": ["number", "null"]
+    },
+    "restore_at": {
+      "type": ["number", "null"]
+    },
+    "permission": {
+      "enum": ["unknown", "ok", "forbidden", "error"]
+    },
+    "routes": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "type": ["string", "null"]
+      },
+      "description": "route variable -> its value as read back (null: unset); null before the first read"
+    },
+    "pending": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": ["string", "null"]
+    },
+    "maintenance_hold": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/hold"
+        }
+      ]
+    }
+  },
+  "required": [
+    "v",
+    "at",
+    "enabled",
+    "classes",
+    "desired",
+    "healthy",
+    "reasons",
+    "full",
+    "capacity",
+    "healthy_since",
+    "restore_at",
+    "permission",
+    "routes"
+  ],
+  "$defs": {
+    "hold": {
+      "type": "object",
+      "description": "the maintenance hold file's state (maintenance_hold.py)",
+      "properties": {
+        "status": {
+          "enum": ["active", "expired", "invalid"]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "max_s": {
+          "type": "number"
+        },
+        "expires_at": {
+          "type": "number"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "suppressed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "reasons the hold kept from turning the routes off"
+        }
+      },
+      "required": ["status"]
+    }
+  }
+}

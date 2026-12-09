@@ -1,0 +1,11 @@
+{
+  "name": "@codepress/ci-runners",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Work in progress, not used by our CI yet: the open-source CI runner runtime (single-use Firecracker VMs on a Linux host, a Tart VM pool on Apple silicon), copied from scripts/ci-linux-server and scripts/ci-macbook-vm.",
+  "scripts": {
+    "test": "npm run test:linux && npm run test:node",
+    "test:linux": "bash -c \"python3 -m unittest discover -s linux -p '*_test.py' && python3 -m unittest discover -s linux/fcd -p '*_test.py' && python3 -m unittest discover -s linux/hostcache -p '*_test.py'\"",
+    "test:node": "node --test 'mac/**/*.test.mjs'"
+  }
+}

@@ -1,0 +1,147 @@
+{
+  "last_capacity_refusal": null,
+  "last_refusal": null,
+  "router": {
+    "decisions": {}
+  },
+  "runner_health": {
+    "fast": {
+      "delay": 0.0,
+      "job_bound": [],
+      "runner_never_online": [],
+      "streak": 0,
+      "until": 0.0
+    },
+    "large": {
+      "delay": 0.0,
+      "job_bound": [],
+      "runner_never_online": [],
+      "streak": 0,
+      "until": 0.0
+    },
+    "medium": {
+      "delay": 0.0,
+      "job_bound": [],
+      "runner_never_online": [],
+      "streak": 0,
+      "until": 0.0
+    },
+    "small": {
+      "delay": 0.0,
+      "job_bound": [1792562415.0],
+      "runner_never_online": [],
+      "streak": 0,
+      "until": 0.0
+    }
+  },
+  "v": 1,
+  "vms": [
+    {
+      "admission_reservation": null,
+      "assigned_t": 1792562413.0,
+      "claimed_t": 1792562411.0,
+      "cpu_usec": 0,
+      "created_t": 1792562401.0,
+      "disk_written": 0,
+      "guest_anon_peak": null,
+      "guest_available_min": null,
+      "guest_cache_peak": null,
+      "guest_ip": "172.31.240.2",
+      "id": "00000000000000000000000000000001",
+      "job_id": 1,
+      "kind": "small",
+      "never_online_counted": false,
+      "online_t": 1792562415.0,
+      "peak_rss": 0,
+      "peak_scratch": null,
+      "phases_ms": {
+        "assign": 2000.0,
+        "clone": 1.0,
+        "ready": 5000.0
+      },
+      "pid": null,
+      "provider": "local",
+      "ready_t": 1792562406.0,
+      "repository": "acme/codepress",
+      "runner_id": 101,
+      "runner_name": "fc-ci-00000000000000000000000000000001",
+      "shape": {
+        "memory_gib": 8,
+        "vcpus": 2
+      },
+      "state": "assigned",
+      "tools_ready": false
+    },
+    {
+      "admission_reservation": null,
+      "assigned_t": 1792562415.0,
+      "claimed_t": 1792562411.0,
+      "cpu_usec": 0,
+      "created_t": 1792562401.0,
+      "disk_written": 0,
+      "guest_anon_peak": null,
+      "guest_available_min": null,
+      "guest_cache_peak": null,
+      "guest_ip": "172.31.240.3",
+      "id": "00000000000000000000000000000002",
+      "job_id": null,
+      "kind": "small",
+      "never_online_counted": false,
+      "online_t": null,
+      "peak_rss": 0,
+      "peak_scratch": null,
+      "phases_ms": {
+        "assign": 2000.0,
+        "clone": 1.0,
+        "ready": 5000.0
+      },
+      "pid": null,
+      "provider": "local",
+      "ready_t": 1792562411.0,
+      "repository": "acme/codepress",
+      "runner_id": 102,
+      "runner_name": "fc-ci-00000000000000000000000000000002",
+      "shape": {
+        "memory_gib": 8,
+        "vcpus": 2
+      },
+      "state": "assigned",
+      "tools_ready": false
+    },
+    {
+      "admission_reservation": null,
+      "assigned_t": null,
+      "claimed_t": null,
+      "cpu_usec": 0,
+      "created_t": 1792562415.0,
+      "disk_written": 0,
+      "guest_anon_peak": null,
+      "guest_available_min": null,
+      "guest_cache_peak": null,
+      "guest_ip": "172.31.240.4",
+      "id": "00000000000000000000000000000003",
+      "job_id": null,
+      "kind": "medium",
+      "never_online_counted": false,
+      "online_t": null,
+      "peak_rss": 0,
+      "peak_scratch": null,
+      "phases_ms": {
+        "clone": 1.0,
+        "ready": 5000.0
+      },
+      "pid": null,
+      "provider": "local",
+      "ready_t": 1792562420.0,
+      "repository": null,
+      "runner_id": null,
+      "runner_name": "fc-ci-00000000000000000000000000000003",
+      "shape": {
+        "memory_gib": 16,
+        "vcpus": 4
+      },
+      "state": "ready",
+      "tools_ready": false
+    }
+  ]
+}

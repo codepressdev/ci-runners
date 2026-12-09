@@ -1,0 +1,365 @@
+{
+ "_note": "Status shape of the scheduler's /status.json; values set to a queued_unserved:medium:172s flip of the guard. latency_windows_by_class is the guard's queue_wait journal line; last_refusal is the scheduler's last settle refusal before the flip; runner_health_windows, latency_windows and last_capacity_refusal are the shape with representative values.",
+ "admission": {
+  "blocked_until": {
+   "fast": 0.0,
+   "large": 0.0,
+   "linux-arm64": 0.0,
+   "macos-arm64": 0.0,
+   "medium": 0.0,
+   "small": 0.0
+  },
+  "last_capacity_refusal": [
+   "available_memory",
+   1795498491.6
+  ],
+  "last_refusal": [
+   "settle",
+   1795501977.0
+  ],
+  "no_create_until": {
+   "fast": 0.0,
+   "large": 0.0,
+   "linux-arm64": 0.0,
+   "macos-arm64": 0.0,
+   "medium": 0.0,
+   "small": 0.0
+  },
+  "refusals": {
+   "available_memory": 2054,
+   "cpu_idle": 1111,
+   "settle": 5723,
+   "slice_growth": 298,
+   "slice_high": 26,
+   "unknown_metrics": 38
+  },
+  "runner_failure_hold": {
+   "fast": false,
+   "large": false,
+   "linux-arm64": false,
+   "macos-arm64": false,
+   "medium": false,
+   "small": false
+  }
+ },
+ "latency_windows": {
+  "600": {
+   "count": 503,
+   "longest": [
+    11.0,
+    13.0,
+    13.0,
+    14.0,
+    14.0
+   ],
+   "max": 14.0,
+   "p50": 0.0,
+   "p95": 6.0
+  },
+  "86400": {
+   "count": 14916,
+   "longest": [
+    1135,
+    1140,
+    1217,
+    1224,
+    1393
+   ],
+   "max": 1393,
+   "p50": 1.0,
+   "p95": 21
+  },
+  "900": {
+   "count": 759,
+   "longest": [
+    22.0,
+    22.0,
+    24.0,
+    25.0,
+    27.0
+   ],
+   "max": 27.0,
+   "p50": 0.0,
+   "p95": 11.0
+  }
+ },
+ "latency_windows_by_class": {
+  "600": {
+   "fast": {
+    "count": 54,
+    "max": 9.0,
+    "p50": 1.0,
+    "p90": 6.0
+   },
+   "large": {
+    "count": 42,
+    "max": 11.0,
+    "p50": 0.0,
+    "p90": 0.0
+   },
+   "linux-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "macos-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "medium": {
+    "count": 183,
+    "max": 14.0,
+    "p50": 0.0,
+    "p90": 2.0
+   },
+   "small": {
+    "count": 224,
+    "max": 13.0,
+    "p50": 0.0,
+    "p90": 2.0
+   }
+  },
+  "86400": {
+   "fast": {
+    "count": 3075,
+    "max": 121,
+    "p50": 3,
+    "p90": 8
+   },
+   "large": {
+    "count": 876,
+    "max": 295,
+    "p50": 0.0,
+    "p90": 16
+   },
+   "linux-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "macos-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "medium": {
+    "count": 4908,
+    "max": 1393,
+    "p50": 0.0,
+    "p90": 22
+   },
+   "small": {
+    "count": 6057,
+    "max": 162,
+    "p50": 0.0,
+    "p90": 8.0
+   }
+  },
+  "900": {
+   "fast": {
+    "count": 67,
+    "max": 9.0,
+    "p50": 0.0,
+    "p90": 3.0
+   },
+   "large": {
+    "count": 66,
+    "max": 11.0,
+    "p50": 0.0,
+    "p90": 0.0
+   },
+   "linux-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "macos-arm64": {
+    "count": 0,
+    "max": null,
+    "p50": null,
+    "p90": null
+   },
+   "medium": {
+    "count": 275,
+    "max": 14.0,
+    "p50": 0.0,
+    "p90": 0.0
+   },
+   "small": {
+    "count": 339,
+    "max": 13.0,
+    "p50": 0.0,
+    "p90": 2.0
+   }
+  }
+ },
+ "now": 1795502091.6,
+ "queue": {
+  "fast": {
+   "idle_runners": 2,
+   "oldest_never_online_s": null,
+   "oldest_s": null,
+   "oldest_unserved_s": null,
+   "queued": 0,
+   "unserved": 0
+  },
+  "large": {
+   "idle_runners": 0,
+   "oldest_never_online_s": null,
+   "oldest_s": null,
+   "oldest_unserved_s": null,
+   "queued": 0,
+   "unserved": 0
+  },
+  "linux-arm64": {
+   "idle_runners": 0,
+   "oldest_never_online_s": null,
+   "oldest_s": null,
+   "oldest_unserved_s": null,
+   "queued": 0,
+   "unserved": 0
+  },
+  "macos-arm64": {
+   "idle_runners": 0,
+   "oldest_never_online_s": null,
+   "oldest_s": null,
+   "oldest_unserved_s": null,
+   "queued": 0,
+   "unserved": 0
+  },
+  "medium": {
+   "idle_runners": 0,
+   "oldest_never_online_s": null,
+   "oldest_s": 177.0,
+   "oldest_unserved_s": 172.0,
+   "queued": 1,
+   "unserved": 1
+  },
+  "small": {
+   "idle_runners": 0,
+   "oldest_never_online_s": null,
+   "oldest_s": null,
+   "oldest_unserved_s": null,
+   "queued": 0,
+   "unserved": 0
+  }
+ },
+ "reconcile": {
+  "interval_s": 300.0,
+  "last_at": 1795502051.6
+ },
+ "runner_health_windows": {
+  "300": {
+   "fast": {
+    "job_bound": 8,
+    "runner_never_online": 0
+   },
+   "large": {
+    "job_bound": 2,
+    "runner_never_online": 0
+   },
+   "linux-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "macos-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "medium": {
+    "job_bound": 21,
+    "runner_never_online": 0
+   },
+   "small": {
+    "job_bound": 32,
+    "runner_never_online": 0
+   }
+  },
+  "600": {
+   "fast": {
+    "job_bound": 29,
+    "runner_never_online": 0
+   },
+   "large": {
+    "job_bound": 3,
+    "runner_never_online": 0
+   },
+   "linux-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "macos-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "medium": {
+    "job_bound": 37,
+    "runner_never_online": 0
+   },
+   "small": {
+    "job_bound": 49,
+    "runner_never_online": 0
+   }
+  },
+  "86400": {
+   "fast": {
+    "job_bound": 2494,
+    "runner_never_online": 7
+   },
+   "large": {
+    "job_bound": 254,
+    "runner_never_online": 0
+   },
+   "linux-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "macos-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "medium": {
+    "job_bound": 2280,
+    "runner_never_online": 4
+   },
+   "small": {
+    "job_bound": 2937,
+    "runner_never_online": 4
+   }
+  },
+  "900": {
+   "fast": {
+    "job_bound": 49,
+    "runner_never_online": 0
+   },
+   "large": {
+    "job_bound": 4,
+    "runner_never_online": 0
+   },
+   "linux-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "macos-arm64": {
+    "job_bound": 0,
+    "runner_never_online": 0
+   },
+   "medium": {
+    "job_bound": 45,
+    "runner_never_online": 0
+   },
+   "small": {
+    "job_bound": 59,
+    "runner_never_online": 0
+   }
+  }
+ },
+ "uptime_s": 9000.0,
+ "v": 1
+}

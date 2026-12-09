@@ -1,0 +1,673 @@
+{
+ "2026-12-02T21:01:42Z": {
+  "admission": {
+   "blocked_until": {
+    "fast": 0.0,
+    "large": 0.0,
+    "linux-arm64": 0.0,
+    "macos-arm64": 0.0,
+    "medium": 0.0,
+    "medium-lite": 0.0,
+    "small": 1796245332.0
+   },
+   "failure_streak": {
+    "fast": {
+     "count": 0,
+     "since": null
+    },
+    "large": {
+     "count": 0,
+     "since": null
+    },
+    "linux-arm64": {
+     "count": 0,
+     "since": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "since": null
+    },
+    "medium": {
+     "count": 0,
+     "since": null
+    },
+    "medium-lite": {
+     "count": 0,
+     "since": null
+    },
+    "small": {
+     "count": 1,
+     "since": 1796245301.7
+    }
+   },
+   "last_capacity_refusal": [
+    "available_memory",
+    1796245301.5
+   ],
+   "last_refusal": [
+    "available_memory",
+    1796245301.5
+   ],
+   "no_create_until": {
+    "fast": 0.0,
+    "large": 0.0,
+    "linux-arm64": 0.0,
+    "macos-arm64": 0.0,
+    "medium": 0.0,
+    "medium-lite": 0.0,
+    "small": 0.0
+   },
+   "refusals": {
+    "available_memory": 2054,
+    "settle": 812
+   },
+   "runner_failure_hold": {
+    "fast": false,
+    "large": false,
+    "linux-arm64": false,
+    "macos-arm64": false,
+    "medium": false,
+    "medium-lite": false,
+    "small": false
+   }
+  },
+  "latency_windows": {
+   "600": {
+    "count": 685,
+    "longest": [
+     23.0,
+     111.0,
+     151.0,
+     196.7,
+     214.0
+    ],
+    "max": 214.0,
+    "p50": 0.0,
+    "p95": 150.0
+   }
+  },
+  "latency_windows_by_class": {
+   "600": {
+    "fast": {
+     "count": 36,
+     "max": 23.0,
+     "p50": 0.0,
+     "p90": 9.0
+    },
+    "large": {
+     "count": 53,
+     "max": 151.0,
+     "p50": 0.0,
+     "p90": 37.0
+    },
+    "linux-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "medium": {
+     "count": 200,
+     "max": 196.7,
+     "p50": 0.0,
+     "p90": 73.0
+    },
+    "medium-lite": {
+     "count": 18,
+     "max": 111.0,
+     "p50": 0.0,
+     "p90": 110.0
+    },
+    "small": {
+     "count": 378,
+     "max": 214.0,
+     "p50": 0.0,
+     "p90": 94.0
+    }
+   },
+   "900": {
+    "fast": {
+     "count": 77,
+     "max": 36.0,
+     "p50": 0.0,
+     "p90": 9.0
+    },
+    "large": {
+     "count": 93,
+     "max": 151.0,
+     "p50": 0.0,
+     "p90": 0.0
+    },
+    "linux-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "medium": {
+     "count": 344,
+     "max": 196.7,
+     "p50": 0.0,
+     "p90": 37.0
+    },
+    "medium-lite": {
+     "count": 42,
+     "max": 116.0,
+     "p50": 0.0,
+     "p90": 48.0
+    },
+    "small": {
+     "count": 678,
+     "max": 214.0,
+     "p50": 0.0,
+     "p90": 77.0
+    }
+   }
+  },
+  "now": 1796245302.0,
+  "queue": {
+   "fast": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "large": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "linux-arm64": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "macos-arm64": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "medium": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": 40.0,
+    "oldest_unserved_s": 40.0,
+    "queued": 6,
+    "unserved": 6
+   },
+   "medium-lite": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "small": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": 113.0,
+    "oldest_unserved_s": 113.0,
+    "queued": 56,
+    "unserved": 56
+   }
+  },
+  "reconcile": {
+   "interval_s": 300.0,
+   "last_at": 1796245202.0
+  },
+  "runner_health_windows": {
+   "300": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   },
+   "600": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   },
+   "900": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   }
+  },
+  "uptime_s": 7120.6,
+  "v": 1
+ },
+ "2026-12-02T21:24:47Z": {
+  "admission": {
+   "blocked_until": {
+    "fast": 0.0,
+    "large": 0.0,
+    "linux-arm64": 0.0,
+    "macos-arm64": 0.0,
+    "medium": 0.0,
+    "medium-lite": 0.0,
+    "small": 1796246717.0
+   },
+   "failure_streak": {
+    "fast": {
+     "count": 0,
+     "since": null
+    },
+    "large": {
+     "count": 0,
+     "since": null
+    },
+    "linux-arm64": {
+     "count": 0,
+     "since": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "since": null
+    },
+    "medium": {
+     "count": 0,
+     "since": null
+    },
+    "medium-lite": {
+     "count": 0,
+     "since": null
+    },
+    "small": {
+     "count": 2,
+     "since": 1796246680.0
+    }
+   },
+   "last_capacity_refusal": [
+    "available_memory",
+    1796246686.5
+   ],
+   "last_refusal": [
+    "available_memory",
+    1796246686.5
+   ],
+   "no_create_until": {
+    "fast": 0.0,
+    "large": 0.0,
+    "linux-arm64": 0.0,
+    "macos-arm64": 0.0,
+    "medium": 0.0,
+    "medium-lite": 0.0,
+    "small": 0.0
+   },
+   "refusals": {
+    "available_memory": 2054,
+    "settle": 812
+   },
+   "runner_failure_hold": {
+    "fast": false,
+    "large": false,
+    "linux-arm64": false,
+    "macos-arm64": false,
+    "medium": false,
+    "medium-lite": false,
+    "small": false
+   }
+  },
+  "latency_windows": {
+   "600": {
+    "count": 445,
+    "longest": [
+     74.0,
+     163.0,
+     240.0,
+     274.0,
+     334.7
+    ],
+    "max": 334.7,
+    "p50": 0.0,
+    "p95": 150.0
+   }
+  },
+  "latency_windows_by_class": {
+   "600": {
+    "fast": {
+     "count": 43,
+     "max": 74.0,
+     "p50": 2.0,
+     "p90": 36.0
+    },
+    "large": {
+     "count": 26,
+     "max": 240.0,
+     "p50": 0.0,
+     "p90": 10.0
+    },
+    "linux-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "medium": {
+     "count": 131,
+     "max": 274.0,
+     "p50": 0.0,
+     "p90": 107.0
+    },
+    "medium-lite": {
+     "count": 10,
+     "max": 163.0,
+     "p50": 0.0,
+     "p90": 91.0
+    },
+    "small": {
+     "count": 235,
+     "max": 334.7,
+     "p50": 0.0,
+     "p90": 165.0
+    }
+   },
+   "900": {
+    "fast": {
+     "count": 56,
+     "max": 74.0,
+     "p50": 0.0,
+     "p90": 30.0
+    },
+    "large": {
+     "count": 45,
+     "max": 240.0,
+     "p50": 0.0,
+     "p90": 0.0
+    },
+    "linux-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "macos-arm64": {
+     "count": 0,
+     "max": null,
+     "p50": null,
+     "p90": null
+    },
+    "medium": {
+     "count": 207,
+     "max": 274.0,
+     "p50": 0.0,
+     "p90": 38.0
+    },
+    "medium-lite": {
+     "count": 10,
+     "max": 163.0,
+     "p50": 0.0,
+     "p90": 91.0
+    },
+    "small": {
+     "count": 355,
+     "max": 334.7,
+     "p50": 0.0,
+     "p90": 130.0
+    }
+   }
+  },
+  "now": 1796246687.0,
+  "queue": {
+   "fast": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "large": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "linux-arm64": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "macos-arm64": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "medium": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": 60.0,
+    "oldest_unserved_s": 60.0,
+    "queued": 6,
+    "unserved": 6
+   },
+   "medium-lite": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": null,
+    "oldest_unserved_s": null,
+    "queued": 0,
+    "unserved": 0
+   },
+   "small": {
+    "idle_runners": 0,
+    "oldest_never_online_s": null,
+    "oldest_s": 223.0,
+    "oldest_unserved_s": 223.0,
+    "queued": 56,
+    "unserved": 56
+   }
+  },
+  "reconcile": {
+   "interval_s": 300.0,
+   "last_at": 1796246587.0
+  },
+  "runner_health_windows": {
+   "300": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   },
+   "600": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   },
+   "900": {
+    "fast": {
+     "job_bound": 8,
+     "runner_never_online": 0
+    },
+    "large": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "linux-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "macos-arm64": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "medium": {
+     "job_bound": 12,
+     "runner_never_online": 0
+    },
+    "medium-lite": {
+     "job_bound": 0,
+     "runner_never_online": 0
+    },
+    "small": {
+     "job_bound": 40,
+     "runner_never_online": 0
+    }
+   }
+  },
+  "uptime_s": 7120.6,
+  "v": 1
+ },
+ "_note": "Status shape of the scheduler's /status.json, with admission.failure_streak; values set to two queued_unserved:small flips of the route guard. First: one small mint failed (TLS handshake timeout) with about 56 small jobs waiting on available_memory. 23 minutes later: the second small mint failure (HTTP 502) since the class last handed a runner over, the first 7 s before it. latency_windows_by_class is the guard's nearest queue_wait journal line. blocked_until.small is 30 s ahead, backoff_max_s, as the route guard reads it."
+}

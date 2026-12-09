@@ -1,0 +1,19 @@
+[Unit]
+Description=Acme CI uplink watch: repair a failed systemd-networkd uplink, warn before its lease runs out
+# A system unit, not a acme user unit: `networkctl reconfigure` needs root. It must run while the network is
+# down, so it waits for nothing network-related.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/acme-uplink-watch/uplink_watch.py run
+# Keep running under the memory pressure that failed the link on 2026-11-30.
+MemoryMin=32M
+OOMScoreAdjust=-900
+Nice=-5
+TimeoutStartSec=60
+# /var/lib/acme-uplink-watch/state.json, readable by the acme user's reporter and route guard.
+StateDirectory=acme-uplink-watch
+StateDirectoryMode=0755
+UMask=0022
+# Operational knobs: UPLINK_WATCH_* variables (see uplink_watch.py's Config), one per line.
+EnvironmentFile=-/etc/default/acme-uplink-watch

@@ -1,0 +1,17 @@
+[Unit]
+Description=One-job Firecracker guest control
+After=local-fs.target
+Before=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/ci-server/firecracker_guest_agent.py
+Restart=no
+TasksMax=infinity
+TimeoutStopSec=10
+UMask=0077
+StandardOutput=journal+console
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

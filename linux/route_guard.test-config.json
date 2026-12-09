@@ -1,0 +1,19 @@
+{
+  "repositories": ["o/r"],
+  "public_url": "https://ci-hooks.example",
+  "github_app": {},
+  "route_guard": {
+    "route_variables": {
+      "RUNNER_LINUX_X64_SMALL": "small",
+      "RUNNER_LINUX_ARM_SMALL": "small",
+      "RUNNER_LINUX_X64_MEDIUM": "medium",
+      "RUNNER_LINUX_ARM_MEDIUM": "medium",
+      "RUNNER_BACKEND_SLOW_ARM": "medium",
+      "RUNNER_LINUX_X64_LARGE": "large",
+      "RUNNER_LINUX_ARM_LARGE": "large",
+      "RUNNER_LINUX_X64_FAST": "fast",
+      "RUNNER_RELEASE_CLI_LINUX_ARM64": "medium"
+    },
+    "offhost_extra_routes": {"RUNNER_LINUX_X64_MEDIUM_LITE": "medium-lite"}
+  }
+}

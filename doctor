@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Checks a Linux CI host and its config, and says how to fix what is wrong (linux/doctor.py lists every check).
+#   sudo ./doctor --config /home/<user>/ci-server/config.json [--fix] [--json]
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+command -v python3 >/dev/null || { echo 'doctor: python3 is required (apt-get install python3)' >&2; exit 2; }
+exec python3 -B "$here/linux/doctor.py" "$@"

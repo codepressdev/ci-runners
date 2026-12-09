@@ -1,0 +1,185 @@
+{
+  "v": 1,
+  "vms": [
+    {
+      "kind": "small",
+      "created_t": 1793853752.7222567,
+      "id": "00000000000000000000000000000a03",
+      "runner_name": "fc-ci-00000000000000000000000000000a03",
+      "state": "assigned",
+      "ready_t": 1793853752.7287788,
+      "claimed_t": 1793853752.729137,
+      "assigned_t": 1793853753.7347836,
+      "runner_id": 71422,
+      "job_id": null,
+      "phases_ms": {
+        "load": 23.4,
+        "ready": 385.3,
+        "total": 413.4,
+        "warm_age": 227183.0,
+        "assign": 43.3
+      },
+      "pid": 1972691,
+      "peak_rss": 619323392,
+      "cpu_usec": 15184184,
+      "disk_written": 2453504,
+      "peak_scratch": null,
+      "guest_anon_peak": 503283712,
+      "guest_cache_peak": 609337344,
+      "guest_available_min": 7800782848,
+      "shape": {
+        "vcpus": 2,
+        "memory_gib": 8
+      },
+      "admission_reservation": {
+        "shape": {
+          "vcpus": 2,
+          "memory_gib": 8
+        },
+        "work": {
+          "class": "small"
+        },
+        "demand": {
+          "memory_gib": 7.673816680908203,
+          "cpu_cores": 1.5356767324986773,
+          "disk_write_bps": 11512821.247374848,
+          "scratch_gib": 0.0
+        }
+      },
+      "online_t": 1793853775.793105,
+      "never_online_counted": false
+    },
+    {
+      "kind": "fast",
+      "created_t": 1793854400.556567,
+      "id": "00000000000000000000000000000a01",
+      "runner_name": "fc-ci-00000000000000000000000000000a01",
+      "state": "assigned",
+      "ready_t": 1793854400.5610375,
+      "claimed_t": 1793854400.5613816,
+      "assigned_t": 1793854401.359579,
+      "runner_id": 71442,
+      "job_id": 502,
+      "phases_ms": {
+        "load": 18.0,
+        "ready": 326.6,
+        "total": 345.0,
+        "warm_age": 130553.0,
+        "assign": 44.7
+      },
+      "pid": 2018563,
+      "peak_rss": 609759232,
+      "cpu_usec": 4216648,
+      "disk_written": 1273856,
+      "peak_scratch": null,
+      "guest_anon_peak": 517124096,
+      "guest_cache_peak": 606203904,
+      "guest_available_min": 7788400640,
+      "shape": {
+        "vcpus": 2,
+        "memory_gib": 8
+      },
+      "admission_reservation": {
+        "shape": {
+          "vcpus": 2,
+          "memory_gib": 8
+        },
+        "work": {
+          "job_id": 502
+        },
+        "demand": {
+          "memory_gib": 1.1042625427246093,
+          "cpu_cores": 1.04978,
+          "disk_write_bps": 1086630.7657142857,
+          "scratch_gib": 0.0
+        }
+      },
+      "online_t": 1793854458.7450597,
+      "never_online_counted": false
+    },
+    {
+      "kind": "small",
+      "created_t": 1793853813.2126372,
+      "id": "00000000000000000000000000000a02",
+      "runner_name": "fc-ci-00000000000000000000000000000a02",
+      "state": "assigned",
+      "ready_t": 1793853813.2166586,
+      "claimed_t": 1793853813.2176213,
+      "assigned_t": 1793853814.137264,
+      "runner_id": 71424,
+      "job_id": 501,
+      "phases_ms": {
+        "load": 9.1,
+        "ready": 335.5,
+        "total": 345.0,
+        "warm_age": 249602.4,
+        "assign": 35.2
+      },
+      "pid": 1979620,
+      "peak_rss": 855261184,
+      "cpu_usec": 21024853,
+      "disk_written": 21889024,
+      "peak_scratch": null,
+      "guest_anon_peak": 543784960,
+      "guest_cache_peak": 645480448,
+      "guest_available_min": 7742308352,
+      "shape": {
+        "vcpus": 2,
+        "memory_gib": 8
+      },
+      "admission_reservation": {
+        "shape": {
+          "vcpus": 2,
+          "memory_gib": 8
+        },
+        "work": {
+          "job_id": 501
+        },
+        "demand": {
+          "memory_gib": 7.317208099365234,
+          "cpu_cores": 0.9255690469416785,
+          "disk_write_bps": 20299205.420335196,
+          "scratch_gib": 0.0
+        }
+      },
+      "online_t": 1793853842.3313856,
+      "never_online_counted": false
+    }
+  ],
+  "last_refusal": ["disk_write", 1793853613.040378],
+  "last_capacity_refusal": ["disk_write", 1793853613.040378],
+  "runner_health": {
+    "small": {
+      "streak": 0,
+      "until": 0.0,
+      "delay": 0.0,
+      "runner_never_online": [
+        1793821957.5908685, 1793831569.3821323, 1793836615.6900613
+      ],
+      "job_bound": [1793854032.785512, 1793854330.2781482, 1793854453.260948]
+    },
+    "medium": {
+      "streak": 0,
+      "until": 0.0,
+      "delay": 0.0,
+      "runner_never_online": [1793834826.0132565, 1793845782.5367827],
+      "job_bound": [1793853621.4881327, 1793853623.1219091, 1793853623.4546611]
+    },
+    "large": {
+      "streak": 0,
+      "until": 0.0,
+      "delay": 0.0,
+      "runner_never_online": [1793820376.1499755, 1793833206.770269],
+      "job_bound": [1793852555.0859804, 1793852662.986042, 1793853485.6695597]
+    },
+    "fast": {
+      "streak": 0,
+      "until": 0.0,
+      "delay": 0.0,
+      "runner_never_online": [
+        1793831721.9958315, 1793838670.865481, 1793847339.861081
+      ],
+      "job_bound": [1793854402.078432, 1793854421.0273619, 1793854458.7449899]
+    }
+  }
+}

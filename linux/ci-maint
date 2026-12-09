@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# ci-maint hold --reason <why> [--max 30m] | release | status: the maintenance hold (maintenance_hold.py).
+# Installed next to maintenance_hold.py in <root>/guard/bin by install-route-guard.sh.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+exec python3 -I "$here/maintenance_hold.py" "$@"

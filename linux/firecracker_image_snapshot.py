@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Per-class Firecracker snapshots of a native image, taken after boot with Docker and the agent ready.
+
+Each class directory holds `vmstate`, `memory` and `disk.ext4` (the disk as of the snapshot, which the
+memory depends on) plus a manifest binding their hashes, the class and the Firecracker version. Restore
+logic is not here: this proves the artifacts exist, are hashed, and load.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import time
+
+import firecracker_image_vm as vm_tools
+import snapshot_residency
+
+REQUIRED_FIRECRACKER = re.compile(r"v1\.17\.\d+\Z")
+SETTLE_SECONDS = 3
+# Share of the runner install's pages that must be in the snapshot's memory; the libraries are recorded.
+RUNNER_RESIDENT_PERCENT = 90.0
+
+
+def require(ok, code):
+    if not ok:
+        raise RuntimeError(code)
+
+
+def sha(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def save(path, value):
+    with Path(path).open("x") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def file_record(path):
+    info = Path(path).stat()
+    return {"file": Path(path).name, "sha256": sha(path), "logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * 512}
+
+
+def firecracker_version(binary, run=vm_tools.command):
+    banner = run([binary, "--version"]).stdout.decode().splitlines()[0].split()
+    require(len(banner) == 2 and banner[0] == "Firecracker" and REQUIRED_FIRECRACKER.fullmatch(banner[1]), "firecracker_1_17_required")
+    return banner[1]
+
+
+def copy_disk(source, destination, run=vm_tools.command):
+    run(["cp", "--reflink=auto", "--sparse=always", str(source), str(destination)], timeout=900)
+
+
+def executable_copy(source, digest, directory):
+    """A hash-verified, executable (0555) copy of the Firecracker binary, reused on later runs.
+
+    Downloads are usually mode 0444 and cannot be executed in place, even by root. Running the copy
+    also means the bytes that run are exactly the bytes that were hashed.
+    """
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    target = directory / "firecracker"
+    if target.exists():
+        require(sha(target) == digest and stat.S_IMODE(target.stat().st_mode) == 0o555, "staged_firecracker_drifted")
+        return target
+    pending = directory / ("firecracker.%d.pending" % os.getpid())
+    shutil.copyfile(source, pending)
+    os.chmod(pending, 0o555)
+    require(sha(pending) == digest, "staged_firecracker_hash_mismatch")
+    os.rename(pending, target)
+    return target
+
+
+def boot_inputs(image_dir, overrides=None):
+    """Kernel, initrd and an executable Firecracker for the image, each checked against the image manifest."""
+    manifest = json.loads((Path(image_dir) / "manifest.json").read_text())
+    overrides = overrides or {}
+    paths = {}
+    for name in ("kernel", "initrd", "firecracker"):
+        path = Path(overrides.get(name) or manifest[name]["file"])
+        require(path.is_absolute() and path.is_file() and not path.is_symlink(), name + "_input_missing")
+        require(sha(path) == manifest[name]["sha256"], name + "_input_hash_mismatch")
+        paths[name] = executable_copy(path, manifest[name]["sha256"], Path(image_dir) / "tools") if name == "firecracker" else path
+    return manifest, paths
+
+
+def load_check(spec, out, template, make_vm, clock=time.monotonic, wait=time.sleep, run=vm_tools.command, deadline=60):
+    """Load the finished snapshot into a fresh Firecracker and see the agent answer.
+
+    Uses a throwaway disk copy, since a restored VM writes to its drive. Memory is mapped private, so the
+    snapshot's memory file is never modified.
+    """
+    scratch = Path(out) / "load-check"
+    scratch.mkdir(mode=0o700)
+    try:
+        copy_disk(Path(out) / "disk.ext4", scratch / "disk.ext4", run)
+        restore = {**spec, "disk": str(scratch / "disk.ext4")}
+        with make_vm(restore, run_root=vm_tools.RUN_ROOT / "restore", keep_logs=(Path(out) / "logs", "load")) as vm:
+            vm.start_for_restore(template["tap"])
+            vm.api("PUT", "/snapshot/load", {"snapshot_path": str(Path(out) / "vmstate"),
+                                             "mem_backend": {"backend_path": str(Path(out) / "memory"), "backend_type": "File"},
+                                             "resume_vm": True}, timeout=300)
+            loaded = clock() - vm.started
+            end = clock() + deadline
+            while True:
+                try:
+                    ready = vm.request("ready", timeout=10)
+                    break
+                except (OSError, ValueError):
+                    require(clock() < end, "restored_agent_not_ready")
+                    wait(0.01)
+            answered = clock() - vm.started
+        return {"loaded": True, "load_seconds": loaded, "agent_answers_seconds": answered,
+                "docker_ready": ready["docker_ready"], "balloon": ready["balloon"]}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def verified_class(out_root, name, image_dir, firecracker_sha):
+    """A finished class's manifest, if its files still hash to it and it was built from this image and Firecracker."""
+    out = Path(out_root) / name
+    value = json.loads((out / "manifest.json").read_text())
+    require(value.get("kind") == "firecracker-snapshot" and value.get("class") == name, "class_manifest_unexpected")
+    require(value["image"]["manifest_sha256"] == sha(Path(image_dir) / "manifest.json") and value["firecracker"]["sha256"] == firecracker_sha,
+            "class_snapshot_for_another_image")
+    for record in value["files"].values():
+        require(sha(out / record["file"]) == record["sha256"], "class_snapshot_files_drifted")
+    return value
+
+
+def snapshot_class(name, image_dir, out_root, make_vm, overrides=None, verify_load=True, clock=time.monotonic,
+                   wait=time.sleep, run=vm_tools.command, settle=SETTLE_SECONDS, sync=os.sync, stamp=None,
+                   residency=snapshot_residency.measure, scratch_gib=None, shape=None):
+    """Build one class in a hidden partial directory and rename it into place only when it loaded.
+
+    `scratch_gib`: bake an empty second drive of this many GiB into the template, for fcd's RAM scratch
+    (FCD_SCRATCH). A drive cannot be added to a restored VM, so a class built without one restores without
+    scratch whatever fcd is told. The manifest says so (`scratch`), which is how fcd knows to supply the file.
+    `shape`: (vCPUs, GiB) the template boots with instead of the class's default (fcd FCD_CLASS_SHAPES); vmstate fixes
+    it, and the manifest's vcpu_count and mem_size_mib say it, which fcd holds to the shape it is configured for."""
+    image_dir, final = Path(image_dir), Path(out_root) / name
+    out = Path(out_root) / ("." + name + ".partial")
+    manifest, tools = boot_inputs(image_dir, overrides)
+    version = firecracker_version(tools["firecracker"], run)
+    require(not final.exists(), "class_directory_exists")
+    if out.exists():
+        # A failed earlier attempt: keep it for diagnosis, out of the way, under a name no earlier attempt used.
+        aside = Path(out_root) / (name + ".failed-" + (stamp or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())))
+        suffix = 0
+        while aside.exists():
+            suffix += 1
+            aside = aside.with_name(aside.name.split("+")[0] + "+" + str(suffix))
+        os.rename(out, aside)
+    out.mkdir(mode=0o700, parents=True)
+    copy_disk(image_dir / "rootfs.ext4", out / "disk.ext4", run)
+    scratch_bytes = int(scratch_gib * (1 << 30)) // 4096 * 4096 if scratch_gib else 0
+    spec = vm_tools.vm_spec(name, out / "disk.ext4", tools["kernel"], tools["initrd"], tools["firecracker"],
+                            scratch_bytes=scratch_bytes, shape=shape)
+    with make_vm(spec, keep_logs=(out / "logs", "boot")) as vm:
+        config = vm.start()
+        agent_seconds = vm.wait_agent()
+        docker_seconds, ready = vm.wait_docker()
+        ready = vm.wait_runner_warm(ready)
+        require(ready.get("ready") and ready.get("balloon") and ready.get("ipv6_loopback") and not ready.get("runner_processes"),
+                "guest_not_ready_for_snapshot")
+        # The snapshot's memory is what every restored VM of the class starts with: the runner's files must be in it
+        # or each runner start reads them from the VM's disk.
+        runner_warm = ready.get("runner_warm") or {}
+        require(runner_warm.get("state") == "done" and runner_warm.get("files", 0) > 0, "runner_files_not_in_page_cache")
+        wait(settle)
+        vm.api("PATCH", "/vm", {"state": "Paused"})
+        started = clock()
+        vm.api("PUT", "/snapshot/create", {"snapshot_type": "Full", "snapshot_path": str(out / "vmstate"),
+                                           "mem_file_path": str(out / "memory")}, timeout=900)
+        create_seconds = clock() - started
+    sync()
+    # Not the agent's word for it: look for the runner's pages in the memory file that was just written.
+    try:
+        resident = residency(out)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("runner_residency_unmeasurable") from None
+    require(snapshot_residency.percent(resident["runner"]) >= RUNNER_RESIDENT_PERCENT, "runner_files_not_resident_in_snapshot")
+    tap = config["network-interfaces"][0]["host_dev_name"]
+    template = {"id": spec["id"], "tap": tap, "mac": config["network-interfaces"][0]["guest_mac"],
+                "guest_cid": config["vsock"]["guest_cid"], "boot_args": config["boot-source"]["boot_args"],
+                "vsock_port": vm_tools.VSOCK_PORT}
+    value = {
+        "schema": 1, "kind": "firecracker-snapshot", "class": name, "vcpu_count": spec["vcpu"], "mem_size_mib": spec["memory_gib"] * 1024,
+        "firecracker": {"version": version, "file": str(tools["firecracker"]), "sha256": manifest["firecracker"]["sha256"]},
+        "image": {"manifest_sha256": sha(image_dir / "manifest.json"), "rootfs_sha256": manifest["rootfs"]["sha256"],
+                  "kernel_sha256": manifest["kernel"]["sha256"], "initrd_sha256": manifest["initrd"]["sha256"]},
+        "template": template,
+        # Firecracker 1.17 cannot override these on load: restore in a per-VM directory holding its own disk.ext4.
+        "paths_baked_into_vmstate": {"drive_path_on_host": config["drives"][0]["path_on_host"], "vsock_uds_path": config["vsock"]["uds_path"],
+                                     **({"scratch_drive_path_on_host": config["drives"][1]["path_on_host"]} if scratch_bytes else {})},
+        "balloon": config["balloon"], "machine_config": config["machine-config"],
+        "files": {"vmstate": file_record(out / "vmstate"), "memory": file_record(out / "memory"), "disk": file_record(out / "disk.ext4")},
+        **({"scratch": {"kind": "blk", "bytes": scratch_bytes}} if scratch_bytes else {}),
+        "runner_warm": runner_warm,
+        "runner_residency": {group: {**value, "percent": round(snapshot_residency.percent(value), 1)} for group, value in resident.items()},
+        "timings_seconds": {"agent_ready": agent_seconds, "docker_ready": docker_seconds, "snapshot_create": create_seconds},
+    }
+    if verify_load:
+        value["load_check"] = load_check(spec, out, template, make_vm, clock, wait, run)
+    save(out / "manifest.json", value)
+    os.rename(out, final)
+    return value
+
+
+def snapshot_shape(value):
+    """(vCPUs, GiB) a class manifest declares."""
+    return value["vcpu_count"], value["mem_size_mib"] // 1024
+
+
+def snapshot_all(image_dir, classes, make_vm, overrides=None, verify_load=True, scratch_gib=None, shapes=None, **seams):
+    """Build the requested classes that are missing, reuse finished ones, and aggregate every class on disk.
+
+    A rerun after a failure therefore redoes only the failed class. A finished class that no longer matches
+    its files or this image is refused, never overwritten. `scratch_gib`: class -> GiB of the RAM scratch
+    drive baked into that class (a class not named has none). `shapes`: class -> (vCPUs, GiB) for the classes whose
+    shape is not the default; a finished class of another shape is refused (rebuild-plan.sh discards and rebuilds it).
+    """
+    image_dir = Path(image_dir)
+    out_root = image_dir / "snapshots"
+    out_root.mkdir(mode=0o700, exist_ok=True)
+    for name in classes:
+        require(name in vm_tools.CLASSES, "unknown_class")
+    manifest, _ = boot_inputs(image_dir, overrides)
+    for name in vm_tools.CLASSES:  # before building anything: a finished class of another shape is never mixed with new ones
+        if (out_root / name).exists():
+            finished = json.loads((out_root / name / "manifest.json").read_text())
+            require(snapshot_shape(finished) == tuple((shapes or {}).get(name) or vm_tools.CLASSES[name]),
+                    "class_snapshot_shape_differs")
+    values, built, reused = {}, [], []
+    for name in vm_tools.CLASSES:
+        if (out_root / name).exists():
+            values[name] = verified_class(out_root, name, image_dir, manifest["firecracker"]["sha256"])
+            reused.append(name)
+        elif name in classes:
+            values[name] = snapshot_class(name, image_dir, out_root, make_vm, overrides, verify_load,
+                                          scratch_gib=(scratch_gib or {}).get(name), shape=(shapes or {}).get(name), **seams)
+            built.append(name)
+    entries = {name: {"manifest": name + "/manifest.json", "manifest_sha256": sha(out_root / name / "manifest.json"),
+                      "vmstate_sha256": value["files"]["vmstate"]["sha256"], "memory_sha256": value["files"]["memory"]["sha256"],
+                      "disk_sha256": value["files"]["disk"]["sha256"]} for name, value in values.items()}
+    aggregate = {"schema": 1, "kind": "firecracker-snapshots", "image_manifest_sha256": sha(image_dir / "manifest.json"),
+                 "firecracker": next(iter(values.values()))["firecracker"], "classes": entries}
+    pending = out_root / "manifest.json.pending"
+    pending.unlink(missing_ok=True)
+    save(pending, aggregate)
+    os.replace(pending, out_root / "manifest.json")
+    return {"snapshots": str(out_root), "manifest_sha256": sha(out_root / "manifest.json"), "classes": list(entries),
+            "built": built, "reused": reused}

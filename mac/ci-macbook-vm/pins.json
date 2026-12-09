@@ -1,0 +1,79 @@
+{
+  "schema": 2,
+  "tart": {
+    "version": "2.41.1",
+    "url": "https://github.com/openai/tart/releases/download/2.41.1/tart.tar.gz",
+    "sha256": "e680a734febccfce7d4e910c1f7f13fc3b00f19a181c945e2d746de3214c32c2",
+    "sha256Source": "https://github.com/openai/tart/releases/download/2.41.1/tart_2.41.1_checksums.txt",
+    "license": "FSL-1.1-ALv2; internal use is a Permitted Purpose"
+  },
+  "softnet": {
+    "version": "0.25.0",
+    "url": "https://github.com/cirruslabs/softnet/releases/download/0.25.0/softnet.tar.gz",
+    "sha256": "5a2e8ef779f0a2169b88d273ee806c0d64321ec7714c0dc99bf217523ae9b008",
+    "sha256Source": "https://github.com/cirruslabs/softnet/releases/download/0.25.0/softnet_0.25.0_checksums.txt",
+    "license": "FSL-1.1-ALv2; internal use is a Permitted Purpose"
+  },
+  "profiles": {
+    "macos": {
+      "base": {
+        "ref": "ghcr.io/cirruslabs/macos-golden-gate-base@sha256:14f4fc32a778763ccae1a4d543ea0f177720c570dd7f859eda10b9e0020c7d05",
+        "macos": "27",
+        "uploaded": "2026-10-31T04:58:44Z"
+      },
+      "guest": {
+        "node": {
+          "version": "26.12.1",
+          "url": "https://nodejs.org/dist/v26.12.1/node-v26.12.1-darwin-arm64.tar.gz",
+          "sha256": "1901d539912c02afa10d1cc126943a8855a7eedebe830119463470db5e6c59e8"
+        },
+        "pnpm": {
+          "version": "12.3.4",
+          "url": "https://github.com/pnpm/pnpm/releases/download/v12.3.4/pnpm-darwin-arm64.tar.gz",
+          "sha256": "9560243d4e92780c4466bac2ee6aac4166c8bb601ad3c63f070cdd701b28f360"
+        },
+        "rustup": {
+          "version": "1.29.2",
+          "url": "https://static.rust-lang.org/rustup/archive/1.29.2/aarch64-apple-darwin/rustup-init",
+          "sha256": "f7c7e11eb2e07f006e532a8aaac77b32f4527d305ac386c0c633ca6133d35ca9",
+          "toolchain": "1.99.1"
+        },
+        "runner": {
+          "version": "2.338.2",
+          "url": "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-osx-arm64-2.338.2.tar.gz",
+          "sha256": "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388"
+        }
+      }
+    },
+    "linux": {
+      "base": {
+        "ref": "ghcr.io/cirruslabs/ubuntu@sha256:fb693c6ba8df94b4d89fa1d66b5eeb53a2bbcd66f8437d0b635099cd8906282d",
+        "os": "Ubuntu 24.04.5 LTS arm64",
+        "uploaded": "2026-10-31T11:04:18Z"
+      },
+      "guest": {
+        "node": {
+          "version": "26.12.1",
+          "url": "https://nodejs.org/dist/v26.12.1/node-v26.12.1-linux-arm64.tar.gz",
+          "sha256": "a6c01af459dd8972ab3fb08ee5da81244d26ba8c4944a62d5bbba8c597ae154f"
+        },
+        "pnpm": {
+          "version": "12.3.4",
+          "url": "https://github.com/pnpm/pnpm/releases/download/v12.3.4/pnpm-linux-arm64.tar.gz",
+          "sha256": "95e71a2a30bbc0b77511f95cf096779068dcad6ffcbbfdf0cd4dde9de2b2b97c"
+        },
+        "rustup": {
+          "version": "1.29.2",
+          "url": "https://static.rust-lang.org/rustup/archive/1.29.2/aarch64-unknown-linux-gnu/rustup-init",
+          "sha256": "a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697",
+          "toolchain": "1.99.1"
+        },
+        "runner": {
+          "version": "2.338.2",
+          "url": "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-arm64-2.338.2.tar.gz",
+          "sha256": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"
+        }
+      }
+    }
+  }
+}

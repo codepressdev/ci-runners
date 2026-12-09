@@ -1,0 +1,19 @@
+[Unit]
+Description={{title}} CI uplink watch: repair a failed systemd-networkd uplink, warn before its lease runs out
+# A system unit, not a {{user}} user unit: `networkctl reconfigure` needs root. It must run while the network is
+# down, so it waits for nothing network-related.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I @LIBDIR@/uplink_watch.py run
+# Keep running under the memory pressure that failed the link on 2026-11-30.
+MemoryMin=32M
+OOMScoreAdjust=-900
+Nice=-5
+TimeoutStartSec=60
+# /var/lib/{{uplink_state}}/state.json, readable by the {{user}} user's reporter and route guard.
+StateDirectory={{uplink_state}}
+StateDirectoryMode=0755
+UMask=0022
+# Operational knobs: UPLINK_WATCH_* variables (see uplink_watch.py's Config), one per line.
+EnvironmentFile=-{{uplink_env_file}}

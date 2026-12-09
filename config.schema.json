@@ -1,0 +1,1595 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "config.schema.json",
+  "title": "CI runners deployment config",
+  "description": "One config.json describes a deployment: the repositories it serves, its GitHub App, the scheduler, the route guard and the host.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repositories", "github_app", "route_guard"],
+  "properties": {
+    "$schema": {
+      "description": "Schema this file follows, for editors.",
+      "type": "string"
+    },
+    "repositories": {
+      "description": "Repositories served, the primary first: owner/name, or an object with its settings.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/repository"
+      }
+    },
+    "repo": {
+      "description": "Legacy single repository; when set it must equal the first of repositories.",
+      "type": "string",
+      "pattern": "^[\\w.-]+/[\\w.-]+$",
+      "deprecated": true
+    },
+    "github_app": {
+      "description": "The GitHub App the scheduler, route guard and git mirror use.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["app_id", "private_key_path"],
+      "properties": {
+        "app_id": {
+          "description": "The App's numeric id.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          ]
+        },
+        "private_key_path": {
+          "description": "Absolute path of the App's private key file (PEM).",
+          "type": "string",
+          "pattern": "^/"
+        },
+        "installation_id": {
+          "description": "The App installation's id. Default: looked up from the primary repository.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          ]
+        }
+      }
+    },
+    "public_url": {
+      "description": "Public URL where /health, /status and /place are served. Unset: not served or probed.",
+      "type": "string",
+      "pattern": "^https?://[^\\s/?#]+(/[^\\s?#]*)?$"
+    },
+    "webhook": {
+      "description": "GitHub workflow_job webhook deliveries. Unset: polling mode.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secret_path"],
+      "properties": {
+        "secret_path": {
+          "description": "File holding the webhook secret.",
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "description": "Port of the scheduler's listener.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8787
+        }
+      }
+    },
+    "router_oidc": {
+      "description": "Token checks for /place requests.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "audience": {
+          "description": "Audience every /place token must be minted for. Unset: every /place request is refused.",
+          "type": "string",
+          "pattern": "^[\\x21-\\x7e]{1,256}$"
+        }
+      }
+    },
+    "router": {
+      "description": "Placement of runs between this server and hosted runners (/place).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Whether /place answers placement requests.",
+          "type": "boolean",
+          "default": true
+        },
+        "max_wait_s": {
+          "description": "Longest expected wait in seconds before a run is sent to a hosted runner.",
+          "type": "number",
+          "minimum": 0,
+          "default": 480
+        },
+        "hosted_daily_job_cap": {
+          "description": "Most jobs sent to hosted runners per UTC day, or null for no cap.",
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null
+        },
+        "promise_ttl_s": {
+          "description": "Seconds a placed job that has not arrived still counts as demand.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 300
+        },
+        "wait_percentile": {
+          "description": "Which of a run's jobs the expected wait describes, from 0 to 1.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "decision_retention_s": {
+          "description": "Seconds a placement decision is kept for reruns.",
+          "type": "number",
+          "minimum": 0,
+          "default": 172800
+        }
+      }
+    },
+    "route_guard": {
+      "description": "The route guard, which sets and unsets the repository's route variables.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["route_variables"],
+      "properties": {
+        "enabled": {
+          "description": "Whether the guard changes route variables. Default false.",
+          "type": "boolean",
+          "default": false
+        },
+        "classes": {
+          "description": "Classes, or single route variables, the guard turns on while the server is healthy.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^([a-z0-9][a-z0-9-]*|[A-Z][A-Z0-9_]*)$"
+          }
+        },
+        "known_classes": {
+          "description": "Server classes the guard can route and reads queues for.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "default": ["small", "medium", "large", "fast"]
+        },
+        "route_variables": {
+          "description": "Repository variables the guard owns, each mapped to the class it routes.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[A-Z][A-Z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "offhost_extra_routes": {
+          "description": "More route variables the off-host guard unsets but never sets.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Z][A-Z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "capacity_spill": {
+          "description": "Retired and ignored.",
+          "type": "boolean",
+          "deprecated": true
+        },
+        "status_url": {
+          "description": "URL of the scheduler's status.json. Default: the local listener.",
+          "type": "string",
+          "pattern": "^https?://"
+        },
+        "socket": {
+          "description": "Path of fcd's control socket.",
+          "type": "string",
+          "pattern": "^/",
+          "default": "/run/fcd.sock"
+        },
+        "token_path": {
+          "description": "File holding a GitHub token to use instead of the App's.",
+          "type": "string",
+          "pattern": "^/"
+        },
+        "public_url": {
+          "description": "Public URL whose /health the guard probes. Default: public_url.",
+          "type": "string",
+          "pattern": "^https?://[^\\s/?#]+(/[^\\s?#]*)?$"
+        },
+        "tick_s": {
+          "description": "Seconds between guard ticks.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 15.0
+        },
+        "unhealthy_s": {
+          "description": "Seconds of ill health before routes are unset.",
+          "type": "number",
+          "minimum": 0,
+          "default": 60.0
+        },
+        "restore_after_s": {
+          "description": "Seconds of good health before routes are set again.",
+          "type": "number",
+          "minimum": 0,
+          "default": 600.0
+        },
+        "latency_window_s": {
+          "description": "Seconds of job start latency judged.",
+          "enum": [600, 900, 86400],
+          "default": 600
+        },
+        "latency_p95_max_s": {
+          "description": "Highest p95 job start latency in seconds that counts as healthy.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30.0
+        },
+        "latency_min_samples": {
+          "description": "Job starts needed before latency is judged.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 10
+        },
+        "latency_min_slow": {
+          "description": "Slow starts needed before the p95 counts.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 3
+        },
+        "never_online_window_s": {
+          "description": "Seconds of never-online runners judged.",
+          "enum": [300, 600, 900, 86400],
+          "default": 300
+        },
+        "never_online_min_samples": {
+          "description": "Never-online runners in that window that count as ill health.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 6
+        },
+        "queued_unserved_s": {
+          "description": "Seconds a queued job may go unserved.",
+          "type": "number",
+          "minimum": 0,
+          "default": 90.0
+        },
+        "reconcile_stale_s": {
+          "description": "Seconds after which the scheduler's last reconcile is stale.",
+          "type": "number",
+          "minimum": 0,
+          "default": 900.0
+        },
+        "probe_timeout_s": {
+          "description": "Seconds a health probe may take.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 5.0
+        },
+        "capacity_restore_s": {
+          "description": "Seconds a capacity refusal keeps a backlog counted as capacity.",
+          "type": "number",
+          "minimum": 0,
+          "default": 120.0
+        },
+        "failure_hold_streak": {
+          "description": "Failures in a row before a create back-off holds a class off.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        },
+        "failure_hold_s": {
+          "description": "Seconds of failures before a create back-off holds a class off.",
+          "type": "number",
+          "minimum": 0,
+          "default": 120.0
+        },
+        "queue_wait_log_s": {
+          "description": "Seconds between queue wait log lines.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        }
+      }
+    },
+    "git_mirror": {
+      "description": "The host's git mirror.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repositories": {
+          "description": "Repositories mirrored, owner/name to upstream URL. Default: each of repositories from GitHub.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[\\w.-]+/[\\w.-]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "providers": {
+      "description": "Capacity provider plugins loaded from outside the package.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plugins": {
+          "description": "Plugins, in order.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["module", "provider"],
+            "properties": {
+              "module": {
+                "description": "Python module name of the plugin.",
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+              },
+              "path": {
+                "description": "Absolute directory the module is imported from.",
+                "type": ["string", "null"],
+                "pattern": "^/"
+              },
+              "provider": {
+                "description": "Provider name its classes use; not local.",
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$",
+                "not": {
+                  "const": "local"
+                }
+              },
+              "settings": {
+                "description": "The plugin's own settings, passed through unchecked.",
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "scorecard": {
+      "description": "A hosted-runner comparison file the status page reads.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Path of the file, absolute or under the root.",
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "name_prefix": {
+      "description": "Prefix of every name the runtime gives the host: user, units, paths, labels.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 24,
+      "default": "ci-runners"
+    },
+    "names": {
+      "description": "Overrides of single names the prefix gives.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "description": "Title used in unit descriptions.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$"
+        },
+        "user": {
+          "description": "User the CI services run as.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "group": {
+          "description": "Group the CI services run as.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "label_prefix": {
+          "description": "Prefix of runner labels: <label_prefix>-<class>.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "slice": {
+          "description": "Systemd slice the VMs run in.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,93}\\.slice$"
+        },
+        "control_slice": {
+          "description": "Systemd slice of the control services.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,93}\\.slice$"
+        },
+        "root": {
+          "description": "Directory of the runtime's state and config.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "fcd_unit": {
+          "description": "Systemd unit of fcd, the VM daemon.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,91}\\.service$"
+        },
+        "fcd_libexec": {
+          "description": "Directory fcd is installed in.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "fcd_env_file": {
+          "description": "Settings file of fcd.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "fcd_tag": {
+          "description": "Tag of fcd's network devices and firewall rules.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "fcd_tune_unit": {
+          "description": "Systemd unit that tunes fcd's loop devices.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,91}\\.service$"
+        },
+        "fcd_tune_state": {
+          "description": "State directory of that tuning unit.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "fcd_sysctl_file": {
+          "description": "Sysctl file fcd installs for disk writeback.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "firecracker_libexec": {
+          "description": "Directory the root VM helper is installed in.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "firecracker_unit_prefix": {
+          "description": "Prefix of the root VM helper's VM units.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "firecracker_tag": {
+          "description": "Tag of the root VM helper's network devices.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "firecracker_state": {
+          "description": "State directory of the root VM helper.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "image_tag": {
+          "description": "Tag of the image builder VM's network device.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "image_run_root": {
+          "description": "Runtime directory of the image builder.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "hostcache_libexec": {
+          "description": "Directory the host caches are installed in.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "hostcache_env_file": {
+          "description": "Settings file of the host caches.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "uplink_libdir": {
+          "description": "Directory the uplink watch is installed in.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "uplink_state": {
+          "description": "State directory name of the uplink watch, under /var/lib.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        },
+        "uplink_env_file": {
+          "description": "Settings file of the uplink watch.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
+        "user_agent": {
+          "description": "HTTP User-Agent of the route guard.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$"
+        }
+      }
+    },
+    "admission": {
+      "description": "Admission rules across repositories and classes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "priority_room": {
+          "description": "While a higher-priority repository's job waits for room, start no VM for a lower one.",
+          "type": "boolean",
+          "default": true
+        },
+        "dynamic": {
+          "description": "Dynamic admission, measured from the host.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "classes": {
+              "description": "Classes admitted by the dynamic rules. Default none.",
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "classes": {
+      "description": "Runner classes served. Default: small, medium, large and fast on this host.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "description": "Class name.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "labels": {
+            "description": "Exact label set a job asks for and a runner of this class has.",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          },
+          "provider": {
+            "description": "Capacity provider: local, or a plugin's provider.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "placement_class": {
+            "description": "The /place class that routes this class's jobs, or null.",
+            "type": ["string", "null"]
+          },
+          "size": {
+            "description": "VM size the provider creates for it.",
+            "type": "string",
+            "minLength": 1
+          },
+          "vcpus": {
+            "description": "vCPUs of the size, for reports.",
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "charge_gib": {
+            "description": "GiB a booting VM of this class is expected to add.",
+            "type": "number",
+            "minimum": 0
+          },
+          "peak_default_gib": {
+            "description": "GiB a VM of this class is expected to peak at without history.",
+            "type": "number",
+            "minimum": 0
+          },
+          "scratch_default_gib": {
+            "description": "GiB of RAM scratch expected without history.",
+            "type": "number",
+            "minimum": 0
+          },
+          "warm": {
+            "description": "Idle registered runners kept, or null.",
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "spill": {
+            "description": "A plugin provider's class its /place jobs may spill to, or null.",
+            "type": ["string", "null"]
+          },
+          "tools_label": {
+            "description": "Extra label asking for a runner with docker and jq (plugin classes), or null.",
+            "type": ["string", "null"]
+          }
+        }
+      }
+    },
+    "scheduler": {
+      "description": "Scheduler settings. Each one can also be set by a SCHED_<NAME> environment variable.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "description": "Address the scheduler's listener binds to.",
+          "type": "string",
+          "minLength": 1,
+          "default": "127.0.0.1"
+        },
+        "port": {
+          "description": "Port of the scheduler's listener; overrides webhook.port.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "socket": {
+          "description": "Path of fcd's control socket.",
+          "type": "string",
+          "pattern": "^/",
+          "default": "/run/fcd.sock"
+        },
+        "slice": {
+          "description": "Systemd slice the VMs run in. Default: the one the names give.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:-]+\\.slice$"
+        },
+        "reconcile_s": {
+          "description": "Seconds between full reconciles with GitHub.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "github_attempts": {
+          "description": "Tries of one GitHub GET before it fails.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 4
+        },
+        "github_retry_s": {
+          "description": "Seconds before the first retry of a GitHub GET; doubles each time.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.5
+        },
+        "runs_per_page": {
+          "description": "Workflow runs read per page of GitHub's runs list.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 30
+        },
+        "tick_s": {
+          "description": "Seconds between scheduler ticks.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0
+        },
+        "sample_s": {
+          "description": "Seconds between host samples.",
+          "type": "number",
+          "minimum": 0,
+          "default": 3.0
+        },
+        "orphan_s": {
+          "description": "Seconds before a VM with no job is treated as orphaned.",
+          "type": "number",
+          "minimum": 0,
+          "default": 180.0
+        },
+        "completed_ttl_s": {
+          "description": "Seconds a finished job is remembered.",
+          "type": "number",
+          "minimum": 0,
+          "default": 3600.0
+        },
+        "create_timeout_s": {
+          "description": "Seconds a VM create may take.",
+          "type": "number",
+          "minimum": 0,
+          "default": 120.0
+        },
+        "assign_timeout_s": {
+          "description": "Seconds a runner assign may take.",
+          "type": "number",
+          "minimum": 0,
+          "default": 240.0
+        },
+        "runner_online_s": {
+          "description": "Seconds after assign before a runner must be listed online.",
+          "type": "number",
+          "minimum": 0,
+          "default": 60.0
+        },
+        "runner_check_s": {
+          "description": "Seconds between online checks of a runner not yet verified.",
+          "type": "number",
+          "minimum": 0,
+          "default": 10.0
+        },
+        "runner_never_online_s": {
+          "description": "Seconds after assign before an unverified runner is replaced.",
+          "type": "number",
+          "minimum": 0,
+          "default": 180.0
+        },
+        "never_online_threshold": {
+          "description": "Never-online runners in a row before creates back off.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 5
+        },
+        "never_online_backoff_s": {
+          "description": "First back-off in seconds after never-online runners.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "never_online_backoff_max_s": {
+          "description": "Longest back-off in seconds after never-online runners.",
+          "type": "number",
+          "minimum": 0,
+          "default": 3600.0
+        },
+        "poll_s": {
+          "description": "Seconds between reads of the queued and running workflow runs.",
+          "type": "number",
+          "minimum": 0,
+          "default": 3.0
+        },
+        "poll_busy_s": {
+          "description": "Seconds between those reads while a job waits for a runner.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.5
+        },
+        "poll_hot_s": {
+          "description": "Seconds a new run of a server workflow keeps the fast poll on.",
+          "type": "number",
+          "minimum": 0,
+          "default": 20.0
+        },
+        "poll_rescan_s": {
+          "description": "Seconds between rereads of a changing run's jobs.",
+          "type": "number",
+          "minimum": 0,
+          "default": 2.0
+        },
+        "poll_young_s": {
+          "description": "Seconds a run of an unknown workflow is watched as it changes.",
+          "type": "number",
+          "minimum": 0,
+          "default": 120.0
+        },
+        "poll_scan_cap": {
+          "description": "Most runs whose jobs are read in one poll.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 30
+        },
+        "poll_rate_floor": {
+          "description": "GitHub requests left in the hour below which the fast poll stops.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 2000
+        },
+        "poll_workflows": {
+          "description": "Optional. Workflow files under .github/workflows watched closely from the start; others are learned when seen. Polling mode reads every workflow anyway.",
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]+\\.ya?ml$"
+          }
+        },
+        "queued_poll_s": {
+          "description": "Polling mode: seconds between reads of every repository's queued jobs.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 15.0
+        },
+        "webhook_stale_s": {
+          "description": "Seconds after which a queued webhook counts as late and is checked first.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30.0
+        },
+        "held_proof_s": {
+          "description": "Seconds a job queued beside an idle runner waits before it counts as held by GitHub.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30.0
+        },
+        "destroy_retry_s": {
+          "description": "Seconds between tries to destroy a VM.",
+          "type": "number",
+          "minimum": 0,
+          "default": 2.0
+        },
+        "callers_heartbeat_s": {
+          "description": "Seconds between rewrites of callers.json, the host caches' job lookup.",
+          "type": "number",
+          "minimum": 0,
+          "default": 15.0
+        },
+        "backoff_min_s": {
+          "description": "Shortest back-off in seconds after a failed create or assign.",
+          "type": "number",
+          "minimum": 0,
+          "default": 1.0
+        },
+        "backoff_max_s": {
+          "description": "Longest back-off in seconds after a failed create or assign.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30.0
+        },
+        "mint_concurrency": {
+          "description": "Runner registrations minted at once.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 48
+        },
+        "window": {
+          "description": "Recent jobs kept per class for its statistics.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000
+        },
+        "mem_reserve_gib": {
+          "description": "GiB of host memory admission keeps free. Default: host.mem_reserve_gib.",
+          "type": "number",
+          "minimum": 0
+        },
+        "agent_ceiling_cgroup": {
+          "description": "Cgroup under /sys/fs/cgroup whose memory.max caps other agents on the host, or null for none.",
+          "type": ["string", "null"],
+          "default": null
+        },
+        "mem_psi_max": {
+          "description": "Memory pressure (PSI) above which no VM is started.",
+          "type": "number",
+          "minimum": 0,
+          "default": 20.0
+        },
+        "cpu_psi_max": {
+          "description": "CPU pressure (PSI) above which no VM is started.",
+          "type": "number",
+          "minimum": 0,
+          "default": 50.0
+        },
+        "max_creating": {
+          "description": "Most VMs being created at once.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 64
+        },
+        "charge_gib": {
+          "description": "GiB each class's booting VM is expected to add. Default: from the classes.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "peak_quantile": {
+          "description": "Quantile of past peak memory a VM is expected to reach.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 90
+        },
+        "peak_min_jobs": {
+          "description": "Past runs a job needs before its own peak is used.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 20
+        },
+        "peak_job_runs": {
+          "description": "Past runs of a job its peak is taken from.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 50
+        },
+        "peak_refresh_s": {
+          "description": "Seconds between refreshes of the expected peaks.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "peak_default_gib": {
+          "description": "GiB each class is expected to peak at without history. Default: from the classes.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "growth_margin_gib": {
+          "description": "GiB kept under the slice's memory.high after all expected growth.",
+          "type": "number",
+          "minimum": 0,
+          "default": 12.0
+        },
+        "growth_estimate": {
+          "description": "What a VM's expected peak is measured in.",
+          "enum": ["rss", "guest_in_use"],
+          "default": "rss"
+        },
+        "guest_stale_s": {
+          "description": "Seconds without guest statistics before a VM's guest figure is not trusted.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 60.0
+        },
+        "priority_room_max_wait_s": {
+          "description": "Seconds after which a higher-priority job stops holding lower ones back.",
+          "type": "number",
+          "minimum": 0,
+          "default": 900.0
+        },
+        "dynamic_admission": {
+          "description": "Dynamic admission settings, measured from the host.",
+          "$ref": "#/$defs/dynamic_admission"
+        },
+        "fast_reserve_vms": {
+          "description": "Fast VMs that start without waiting for memory growth room.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 4
+        },
+        "scratch_default_gib": {
+          "description": "GiB of RAM scratch each class is expected to use without history. Default: from the classes.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "warm": {
+          "description": "Idle registered runners kept per class. Default: from the classes.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "host_jwks_cache_s": {
+          "description": "Seconds a plugin's token key set is cached.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "host_poll_hold_s": {
+          "description": "Seconds a plugin machine's long-poll is held.",
+          "type": "number",
+          "minimum": 0,
+          "default": 25.0
+        },
+        "host_lost_after_s": {
+          "description": "Seconds without a poll before a plugin machine is lost.",
+          "type": "number",
+          "minimum": 0,
+          "default": 60.0
+        },
+        "host_start_deadline_s": {
+          "description": "Seconds a plugin machine has to report a queued start running.",
+          "type": "number",
+          "minimum": 0,
+          "default": 180.0
+        },
+        "host_auth_slots": {
+          "description": "Plugin token checks run at once.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 8
+        },
+        "host_rate_per_s": {
+          "description": "Requests per second each plugin machine may send.",
+          "type": "number",
+          "minimum": 0,
+          "default": 5.0
+        },
+        "host_rate_burst": {
+          "description": "Burst of requests each plugin machine may send.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 20
+        },
+        "host_request_timeout_s": {
+          "description": "Seconds a stalled client socket on the listener is kept.",
+          "type": "number",
+          "minimum": 0,
+          "default": 60.0
+        },
+        "host_fork_check_s": {
+          "description": "Seconds between reads of the repository's fork pull request setting.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "host_parked_max": {
+          "description": "Long-polls parked at once across all plugin machines.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 64
+        }
+      }
+    },
+    "host": {
+      "description": "The host's sizes. Unset: a large server.",
+      "$ref": "#/$defs/host"
+    },
+    "hostcache": {
+      "description": "Settings of the host caches (git mirror, Actions cache, package proxy, Turborepo cache).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository_ids": {
+          "description": "GitHub numeric ids of the repositories the Actions cache serves. Default: each repositories entry's repository_id.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "cache_max_gib": {
+          "description": "GiB of disk for the Actions cache.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 100
+        },
+        "proxy_max_gib": {
+          "description": "GiB of disk for the package proxy.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 60
+        },
+        "turbo_max_gib": {
+          "description": "GiB of disk for the Turborepo cache.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 50
+        }
+      }
+    },
+    "uplink_watch": {
+      "description": "The uplink watch, which repairs the host's network uplink.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "iface": {
+          "description": "Network interface of the uplink. Default: the default route's.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,15}$"
+        }
+      }
+    },
+    "install": {
+      "description": "What the installer grants the CI user.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sudo_commands": {
+          "description": "Commands, each an absolute path with optional arguments, the CI user may run as root without a password. Default none.",
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^/[^\\s]+( [^\\s]+)*$"
+          }
+        },
+        "polkit_units": {
+          "description": "Systemd units the CI user may start, stop and restart.",
+          "type": "array",
+          "uniqueItems": true,
+          "default": [
+            "ci-hostcache@gitmirror.service",
+            "ci-hostcache@actions_cache.service",
+            "ci-hostcache@cacheproxy.service",
+            "ci-hostcache@turbo.service"
+          ],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9:_.@-]+\\.(service|timer|socket|target|path)$"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "repository": {
+      "description": "owner/name, or an object with the repository's settings.",
+      "type": ["string", "object"],
+      "pattern": "^[\\w.-]+/[\\w.-]+$",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "dependentRequired": {
+        "repository_owner_id": ["repository_id"]
+      },
+      "properties": {
+        "repository": {
+          "description": "owner/name.",
+          "type": "string",
+          "pattern": "^[\\w.-]+/[\\w.-]+$"
+        },
+        "priority": {
+          "description": "Higher is served first. Default: the primary above the rest, others 0.",
+          "type": "integer",
+          "minimum": -1000,
+          "maximum": 1000
+        },
+        "max_vms": {
+          "description": "Most claimed or running VMs per class for this repository.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "min_vms": {
+          "description": "VMs per class whose jobs go ahead of other repositories'.",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "hosted": {
+          "description": "Whether /place may send its jobs to hosted runners.",
+          "type": "boolean",
+          "default": true
+        },
+        "repository_id": {
+          "description": "GitHub's numeric id of the repository; /place tokens must carry it.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "repository_owner_id": {
+          "description": "GitHub's numeric id of the owner; needs repository_id.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "host": {
+      "description": "The host's sizes. Unset: a large server.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rootfs_size_gib": {
+          "description": "Whole GiB of each guest's root disk. Default: the image profile's, else 80.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 80
+        },
+        "image_copy": {
+          "description": "How the golden image is copied: full writes every byte, sparse only the data.",
+          "enum": ["sparse", "full"],
+          "default": "full"
+        },
+        "class_shapes": {
+          "description": "Shape each class boots with: [vCPUs, GiB].",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "small": {
+              "description": "[vCPUs, GiB] of small.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
+            },
+            "medium": {
+              "description": "[vCPUs, GiB] of medium.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
+            },
+            "large": {
+              "description": "[vCPUs, GiB] of large.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
+            },
+            "medium-lite": {
+              "description": "[vCPUs, GiB] of medium-lite.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
+            },
+            "fast": {
+              "description": "[vCPUs, GiB] of fast.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
+            }
+          }
+        },
+        "mem_reserve_gib": {
+          "description": "GiB of host memory admission keeps free.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4096,
+          "default": 48
+        },
+        "require_global_host_cidr": {
+          "description": "Require a public IPv4 address on the host; false behind NAT.",
+          "type": "boolean",
+          "default": true
+        },
+        "large_host_checks": {
+          "description": "Refuse a host smaller than a large server; false warns instead.",
+          "type": "boolean",
+          "default": true
+        },
+        "builder_memory_gib": {
+          "description": "Whole GiB of memory of each VM the root helper boots.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 8
+        }
+      }
+    },
+    "dynamic_admission": {
+      "description": "Dynamic admission settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reserve_gib": {
+          "description": "GiB of host memory kept free. Default: host.mem_reserve_gib.",
+          "type": "number",
+          "minimum": 0
+        },
+        "memory_psi_max": {
+          "description": "Memory pressure (PSI) above which starts stop.",
+          "type": "number",
+          "minimum": 0,
+          "default": 20.0
+        },
+        "memory_psi_recover": {
+          "description": "Memory pressure (PSI) below which starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 15.0
+        },
+        "memory_recover_gib": {
+          "description": "GiB of memory room needed before starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 4.0
+        },
+        "slice_recover_gib": {
+          "description": "GiB of slice room needed before starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 4.0
+        },
+        "slice_high_basis": {
+          "description": "What the slice's memory.high room is measured against.",
+          "enum": ["raw", "working_set"],
+          "default": "raw"
+        },
+        "cpu_psi_max": {
+          "description": "CPU pressure (PSI) above which starts stop.",
+          "type": "number",
+          "minimum": 0,
+          "default": 50.0
+        },
+        "cpu_psi_recover": {
+          "description": "CPU pressure (PSI) below which starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 40.0
+        },
+        "cpu_recover_cores": {
+          "description": "Idle cores needed before starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.5
+        },
+        "cpu_reserve_cores": {
+          "description": "Host threads kept idle.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "io_full_max": {
+          "description": "IO pressure (PSI full) above which starts stop.",
+          "type": "number",
+          "minimum": 0,
+          "default": 10.0
+        },
+        "io_full_recover": {
+          "description": "IO pressure (PSI full) below which starts resume.",
+          "type": "number",
+          "minimum": 0,
+          "default": 5.0
+        },
+        "disk_margin": {
+          "description": "Share of the disk's rated write speed above which starts stop.",
+          "type": "number",
+          "default": 0.8,
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "disk_recover_margin": {
+          "description": "Share of the disk's rated write speed below which starts resume.",
+          "type": "number",
+          "default": 0.7,
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "sample_s": {
+          "description": "Seconds between host samples.",
+          "type": "number",
+          "minimum": 0,
+          "default": 15.0
+        },
+        "retention_s": {
+          "description": "Seconds of host samples kept.",
+          "type": "number",
+          "minimum": 0,
+          "default": 1209600.0
+        },
+        "stale_s": {
+          "description": "Seconds after which a host sample is too old to admit on.",
+          "type": "number",
+          "minimum": 0,
+          "default": 45.0
+        },
+        "ramp_s": {
+          "description": "Seconds a new VM is given to ramp up.",
+          "type": "number",
+          "minimum": 0,
+          "default": 30.0
+        },
+        "settle_s": {
+          "description": "Seconds to wait after a round of starts.",
+          "type": "number",
+          "minimum": 0,
+          "default": 15.0
+        },
+        "max_creates_per_round": {
+          "description": "Most VMs started in one round.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 4
+        },
+        "memory_start_limit_gib": {
+          "description": "GiB of memory new VMs may claim per window; 0 for no limit.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
+        "memory_start_window_s": {
+          "description": "Seconds of that window.",
+          "type": "number",
+          "default": 60.0,
+          "exclusiveMinimum": 0
+        },
+        "disk_window_s": {
+          "description": "Seconds of disk samples a rating is measured over.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "disk_window_samples": {
+          "description": "Most disk samples in that window.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 64
+        },
+        "disk_min_samples": {
+          "description": "Disk samples needed before a measured rating is used.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        },
+        "disk_capacity_quantile": {
+          "description": "Quantile of measured disk speed taken as its capacity.",
+          "type": "number",
+          "minimum": 0,
+          "default": 95.0,
+          "maximum": 100
+        },
+        "disk_capacity_rating_bps_by_device": {
+          "description": "Fixed disk write ratings in bytes per second, by device identity.",
+          "type": "object",
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          },
+          "default": {}
+        },
+        "disk_downshift_factor": {
+          "description": "Factor a disk's rating drops by after it is overrun.",
+          "type": "number",
+          "default": 0.8,
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "disk_recovery_alpha": {
+          "description": "How fast a lowered disk rating recovers, from 0 to 1.",
+          "type": "number",
+          "default": 0.2,
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "window": {
+          "description": "Recent jobs kept per class for statistics.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000
+        },
+        "history_jobs": {
+          "description": "Past jobs read for growth estimates.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 2000
+        },
+        "job_runs": {
+          "description": "Past runs of a job its estimates are taken from.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 50
+        },
+        "min_samples": {
+          "description": "Past runs needed before a job's own figures are used.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 20
+        },
+        "growth_horizon_s": {
+          "description": "Seconds ahead the fleet's memory growth is charged.",
+          "type": "number",
+          "minimum": 0,
+          "default": 600.0
+        },
+        "growth_fraction": {
+          "description": "Share of a median run by which a VM is assumed to reach its peak.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.25
+        },
+        "release_quantile": {
+          "description": "Quantile of remaining run after which a VM's memory counts as released.",
+          "type": "number",
+          "minimum": 0,
+          "default": 90.0,
+          "maximum": 100
+        },
+        "growth_step_s": {
+          "description": "Seconds per step of the growth time grid.",
+          "type": "number",
+          "default": 15.0,
+          "exclusiveMinimum": 0
+        },
+        "growth_floor": {
+          "description": "Least share of the expected growth that is always charged.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.8,
+          "maximum": 1
+        }
+      }
+    }
+  }
+}

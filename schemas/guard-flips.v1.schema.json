@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/ci-runners/schemas/guard-flips.v1.schema.json",
+  "title": "route guard flips.jsonl v1",
+  "description": "Each line of <root>/guard/flips.jsonl, appended by route_guard.py: a route flip (record_flip: direction on or off, once it landed or first failed) or a maintenance hold event (record_hold).",
+  "type": "object",
+  "properties": {
+    "t": {
+      "type": "number",
+      "description": "when the flip was decided, or the hold event seen (unix seconds)"
+    },
+    "direction": {
+      "enum": [
+        "on",
+        "off",
+        "maintenance_hold",
+        "maintenance_hold_expired",
+        "maintenance_hold_released"
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "changed": {
+      "type": "object",
+      "description": "route variable -> [before, after] (null: unset)",
+      "additionalProperties": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": ["string", "null"]
+          },
+          {
+            "type": ["string", "null"]
+          }
+        ],
+        "minItems": 2,
+        "maxItems": 2
+      }
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": ["string", "null"],
+      "description": "why the write failed; only on a record with ok false"
+    },
+    "expires_at": {
+      "type": "number",
+      "description": "the hold's end; only on a maintenance hold record"
+    }
+  },
+  "required": ["t", "direction", "reasons", "changed", "ok"],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "direction": {
+            "enum": [
+              "maintenance_hold",
+              "maintenance_hold_expired",
+              "maintenance_hold_released"
+            ]
+          }
+        },
+        "required": ["direction"]
+      },
+      "then": {
+        "required": ["expires_at"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": false
+          }
+        },
+        "required": ["ok"]
+      },
+      "then": {
+        "required": ["error"]
+      }
+    }
+  ]
+}

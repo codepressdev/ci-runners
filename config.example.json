@@ -1,0 +1,56 @@
+{
+  "$schema": "./config.schema.json",
+  "repositories": [
+    {
+      "repository": "acme/widgets",
+      "repository_id": 1001
+    }
+  ],
+  "name_prefix": "acme",
+  "names": {
+    "title": "Acme"
+  },
+  "github_app": {
+    "app_id": 1001,
+    "private_key_path": "/etc/acme-ci/app.pem"
+  },
+  "scheduler": {
+    "poll_workflows": ["ci.yml"],
+    "queued_poll_s": 15
+  },
+  "route_guard": {
+    "enabled": false,
+    "classes": ["small"],
+    "route_variables": {
+      "RUNNER_LINUX_SMALL": "small"
+    }
+  },
+  "host": {
+    "image_copy": "sparse",
+    "class_shapes": {
+      "small": [1, 2]
+    },
+    "mem_reserve_gib": 2,
+    "builder_memory_gib": 4,
+    "require_global_host_cidr": false,
+    "large_host_checks": false
+  },
+  "hostcache": {
+    "repository_ids": [1001],
+    "cache_max_gib": 100,
+    "proxy_max_gib": 60,
+    "turbo_max_gib": 50
+  },
+  "uplink_watch": {
+    "iface": "eth0"
+  },
+  "install": {
+    "sudo_commands": [],
+    "polkit_units": [
+      "ci-hostcache@gitmirror.service",
+      "ci-hostcache@actions_cache.service",
+      "ci-hostcache@cacheproxy.service",
+      "ci-hostcache@turbo.service"
+    ]
+  }
+}

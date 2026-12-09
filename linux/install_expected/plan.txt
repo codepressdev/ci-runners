@@ -1,0 +1,34 @@
+install: acme: config /home/acme/ci-server/config.json; dry run
+run   groupadd --system acme
+run   useradd --system --gid acme --create-home --home-dir /home/acme --shell /usr/sbin/nologin acme
+run   install -d -o acme -g acme -m 0750 /home/acme
+run   usermod --append --groups kvm acme
+run   loginctl enable-linger acme
+write /etc/systemd/system/acmeci.slice 0644 root:root (install.sh)
+write /etc/sysctl.d/90-acme-ip-forward.conf 0644 root:root (install.sh)
+run   systemctl daemon-reload
+run   systemctl start acmeci.slice
+run   sysctl --load /etc/sysctl.d/90-acme-ip-forward.conf
+write /etc/polkit-1/rules.d/50-acme-ci-runners.rules 0644 root:root (install.sh)
+run   install -d -o acme -g acme -m 0700 /home/acme/ci-server
+write /home/acme/ci-server/config.json 0600 acme:acme (install.sh)
+write /etc/default/acme-hostcache 0644 root:root (install.sh)
+write /etc/default/acme-uplink-watch 0644 root:root (install.sh)
+run   python3 -B <package>/linux/bootstrap.py --config /home/acme/ci-server/config.json --work /var/tmp/acme-bootstrap
+write /etc/systemd/system/acme-fcd.service 0644 root:root (install-fcd.sh)
+write /etc/systemd/system/acme-fcd.service.d/host-settings.conf 0644 root:root (install-fcd.sh)
+write /etc/systemd/system/var-lib-fcd.mount 0644 root:root (install-fcd.sh)
+write /usr/local/libexec/acme-fcd/names.json 0644 root:root (install-fcd.sh)
+run   CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json bash <package>/linux/fcd/install-fcd.sh
+write /home/acme/.config/systemd/user/ci-server-scheduler.service 0644 acme:acme (install-scheduler.sh)
+run   as acme: CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json CI_SERVER_ROOT=/home/acme/ci-server bash <package>/linux/install-scheduler.sh --enable --start
+write /etc/systemd/system/ci-hostcache@.service 0644 root:root (install-hostcache.sh)
+write /usr/local/libexec/acme-hostcache/names.json 0644 root:root (install-hostcache.sh)
+run   CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json bash <package>/linux/hostcache/install-hostcache.sh
+write /home/acme/.config/systemd/user/ci-server-route-guard.service 0644 acme:acme (install-route-guard.sh)
+run   as acme: CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json CI_SERVER_ROOT=/home/acme/ci-server bash <package>/linux/install-route-guard.sh --enable --start
+write /etc/systemd/system/ci-server-uplink-watch.service 0644 root:root (install-uplink-watch.sh)
+write /etc/systemd/system/ci-server-uplink-watch.timer 0644 root:root (install-uplink-watch.sh)
+write /usr/local/lib/acme-uplink-watch/names.json 0644 root:root (install-uplink-watch.sh)
+run   bash <package>/linux/install-uplink-watch.sh install --config /home/acme/ci-server/config.json --enable --start
+install: done (dry run: nothing changed)
