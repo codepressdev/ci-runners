@@ -45,7 +45,7 @@ sudo python3 -B linux/bootstrap.py --config /home/acme/ci-server/config.json --w
 sudo CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json FCD_REPLACE_IMAGE=1 bash linux/fcd/install-fcd.sh
 ```
 
-`bootstrap.py` downloads and checks every input, builds the image (prepare, install, build) and stages it in `/var/lib/acme-firecracker-pool/assets`. `--dry-run` prints the plan. It refuses a work directory that already holds a build, so use a new one each time and delete old ones when you are done. Run it while the host is quiet: the builder VM needs `host.builder_memory_gib` plus 2 GiB. `install-fcd.sh` copies the image onto fcd's volume (`FCD_REPLACE_IMAGE=1` copies it even when one is there) and restarts fcd only when it holds no VMs.
+`bootstrap.py` downloads and checks every input, builds the image (prepare, install, build) and stages it in `/var/lib/acme-firecracker-pool/assets`. `--dry-run` prints the plan. It refuses a work directory that already holds a build, so use a new one each time and delete old ones when you are done. Run it while the host is quiet: the builder VM needs `host.builder_memory_gib` plus 2 GiB. `install-fcd.sh` copies the image onto fcd's volume (`FCD_REPLACE_IMAGE=1` copies it even when one is there) with its kernel, initrd and `manifest.json`, which it installs only together with the rootfs, and restarts fcd only when it holds no VMs.
 
 `bootstrap.py --pins <file>` takes another copy of `bootstrap.pins.json`, for example to move to a newer dated Ubuntu cloud image before the package does. Keep that copy outside the package, so `git pull` stays clean.
 

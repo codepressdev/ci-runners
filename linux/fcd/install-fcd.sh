@@ -6,7 +6,8 @@
 # (name_prefix, names; ci_names.py), which is required. The resolved names are written beside the
 # installed daemon as names.json, with ci_names.py; the daemon reads them from there.
 # Re-running is safe: an existing volume is kept, an image with few extents is
-# kept (FCD_REPLACE_IMAGE=1 re-copies it anyway), and a running daemon is
+# kept (FCD_REPLACE_IMAGE=1 re-copies it anyway) together with its kernel, initrd and manifest.json, which are
+# installed only with the rootfs they belong to (a refreshed images/current is never overwritten by FCD_ASSETS), and a running daemon is
 # restarted only when it holds no VMs (warm-pool VMs are its own and do not count): stopped,
 # checked to hold nothing, started. It is stopped before anything it reads is replaced.
 #
@@ -239,14 +240,21 @@ if [[ ! -f $dest/rootfs.ext4 || $rewrite == 1 || ${FCD_REPLACE_IMAGE:-} == 1 ]];
   # Written out before anything relies on it: with writeback retention (tune_io.py) the host may
   # otherwise hold the whole image dirty for minutes, and the golden image is not ephemeral.
   sync -f -- "$dest/rootfs.ext4"
+  # The kernel, initrd and manifest.json are the same build as this rootfs (the manifest records the kernel's
+  # and initrd's sha256, and the serving snapshots bind to its hash), so they are installed with it and only
+  # with it. A kept rootfs keeps them: the image refresh swaps images/$image as a whole without touching
+  # $assets, and the bundle's older files would otherwise describe and boot a newer rootfs.
+  install -o root -g root -m 0444 "$assets/vmlinux" "$dest/vmlinux"
+  for f in initrd manifest.json; do
+    if [[ -f $assets/$f ]]; then install -o root -g root -m 0444 "$assets/$f" "$dest/$f"; fi
+  done
 fi
 extents=$(data_extents "$dest/rootfs.ext4")
 echo "install-fcd: rootfs has $extents data extents"
 ((extents <= max_extents)) || [[ $image_copy == sparse ]] || echo "install-fcd: warning: $extents extents will make VM clones slow; defragment the volume or rewrite the file" >&2
-install -o root -g root -m 0444 "$assets/vmlinux" "$dest/vmlinux"
-for f in initrd manifest.json; do
-  [[ -f $assets/$f ]] && install -o root -g root -m 0444 "$assets/$f" "$dest/$f"
-done
+# A kept image keeps its kernel, initrd and manifest too: they are one build with the rootfs (above).
+# Only a missing kernel is put back, or fcd could boot nothing.
+[[ -f $dest/vmlinux ]] || install -o root -g root -m 0444 "$assets/vmlinux" "$dest/vmlinux"
 install -o root -g root -m 0444 "$assets/host-policy.json" "$root/host-policy.json"
 
 # --- snapshots (optional): contiguous copies on the volume, so a per-VM reflink is cheap

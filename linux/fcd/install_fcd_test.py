@@ -408,5 +408,55 @@ exec /usr/bin/install "${args[@]}"
         self.assertIn("install-fcd: fast snapshot installed", result.stdout)
 
 
+    def portable_image_copy(self):
+        """The rootfs copy's GNU-only cp, stat and numfmt calls, as plain copies: the copy path runs on any host."""
+        self.shim("cp", '''
+args=()
+for a in "$@"; do case $a in --sparse=*|--reflink=*|--) ;; *) args+=("$a") ;; esac; done
+exec /bin/cp "${args[@]}"
+''')
+        self.shim("stat", '''
+if [[ $1 == -c && $2 == %s ]]; then wc -c <"$3" | tr -d " "; else exec /usr/bin/stat "$@"; fi
+''')
+        self.shim("numfmt", 'echo "${@: -1}"')
+
+    def image(self):
+        return {name: (self.root / "images/current" / name).read_bytes()
+                for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json")}
+
+    def test_a_reinstall_keeps_the_kernel_initrd_and_manifest_of_a_refreshed_image(self):
+        # The image refresh swaps images/current as a whole and leaves the pool assets at an older build.
+        for name, content in {"rootfs.ext4": "refreshed rootfs", "vmlinux": "refreshed kernel",
+                              "initrd": "refreshed initrd", "manifest.json": '{"build":"refreshed"}'}.items():
+            (self.root / "images/current").mkdir(parents=True, exist_ok=True)
+            (self.root / "images/current" / name).write_text(content)
+        for name, content in {"initrd": "older initrd", "manifest.json": '{"build":"older"}'}.items():
+            (self.host / "assets" / name).write_text(content)
+        before = self.image()
+        result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.image(), before)
+
+    def test_a_kept_image_without_a_kernel_gets_the_kernel_back_and_nothing_else(self):
+        (self.root / "images/current").mkdir(parents=True)
+        (self.root / "images/current/rootfs.ext4").write_text("refreshed rootfs")
+        (self.host / "assets/manifest.json").write_text('{"build":"older"}')
+        result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "images/current/vmlinux").read_text(), "kernel")
+        self.assertFalse((self.root / "images/current/manifest.json").exists())
+
+    def test_a_first_install_and_a_replaced_image_take_the_whole_image_from_the_assets(self):
+        self.portable_image_copy()
+        for build in ("first", "second"):
+            with self.subTest(build=build):
+                for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json"):
+                    (self.host / "assets" / name).write_text(f"{build} {name}")
+                replace = {"FCD_REPLACE_IMAGE": "1"} if build == "second" else {}
+                result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0", **replace)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.image(), {name: f"{build} {name}".encode()
+                                                for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json")})
+
 if __name__ == "__main__":
     unittest.main()
