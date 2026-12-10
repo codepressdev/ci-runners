@@ -83,6 +83,14 @@ which the server is expected to look sick: while it is valid the guard makes no 
 observes, and decides "on" if the routes are off, so runs queue on the server and wait for it. It logs
 `maintenance_hold` (journald, `state.json`, `flips.jsonl`). A hold lasts at most an hour; once it expires the guard
 logs `maintenance_hold_expired` and decides as before, on the same tick. A missing or invalid file is no hold.
+A released hold (the file removed) leaves the jobs it queued: the scheduler started no VM for them, so they are
+older than `queued_unserved_s` on the first tick and their waits fill the slow_start window. For
+`queued_unserved_s + capacity_restore_s` after the release, a job queued before it is that backlog (`paced`,
+`hold_backlog`), and the slow_start p95 is capacity for `latency_window_s + p95`; any other reason, a job
+queued after the release included, acts as before. On 2026-12-10 an fcd install's hold was released at
+01:05:37Z and the guard turned every route off 16 s later on `queued_unserved:small:450s` and
+`queued_unserved:medium:499s`, while the server drained that queue within two minutes. An expired hold gets
+no such grace: its window overran.
 
 Does nothing unless `route_guard.enabled` is true in `<root>/config.json`.
 
@@ -524,7 +532,16 @@ def unserved_explained(cfg, status, kind, age, view):
     return None
 
 
-def judge(cfg, status, capacity=None, full=(), last_full_at=None):
+def hold_backlog(cfg, now, released_at, age):
+    """Whether a job unserved for `age` was queued under a maintenance hold released at `released_at`, and the
+    scheduler has had no longer than `queued_unserved_s + capacity_restore_s` since to start a VM for it."""
+    if released_at is None:
+        return False
+    since = now - released_at
+    return 0.0 <= since <= cfg.queued_unserved_s + cfg.capacity_restore_s and age > since
+
+
+def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=None):
     """(service, immediate): reasons the scheduler is unhealthy, which are waited
     out for `unhealthy_s`, and reasons that already took long enough to observe.
 
@@ -539,6 +556,8 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None):
     a boot that outlasts that is a health reason again. The p95 is capacity when admission
     refused one or a full class was observed within latency_window_s + p95, or a class is
     already in `full`: the window selects starts, whose waits began earlier.
+    `released_at`, when a maintenance hold was released: the jobs it queued are its backlog
+    (see the module docstring), not a sick host, for a bounded grace.
     Older status retains the latency-window-only rule. Without `capacity`,
     or without the admission fields, every reason is a health reason."""
     service, immediate = [], []
@@ -578,6 +597,8 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None):
                     blocked[kind] = reason
                 elif (why := unserved_explained(cfg, status, kind, age, view)) is not None:
                     paced[kind] = f"{reason}:{why}"
+                elif hold_backlog(cfg, now, released_at, age):
+                    paced[kind] = f"{reason}:hold_backlog"
                 else:
                     immediate.append(reason)
         p95 = window["p95"]
@@ -596,7 +617,8 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None):
             recent_full = (modern and last_full_at is not None
                            and 0 <= now - last_full_at <= span)
             room = refused_for_room(view, span) and (not modern or view[0] in RESOURCE_CAPACITY_REFUSALS)
-            if full or room or recent_full:
+            after_hold = released_at is not None and 0 <= now - released_at <= cfg.latency_window_s + p95
+            if full or room or recent_full or after_hold:
                 slow = reason
             else:
                 immediate.append(reason)
@@ -669,6 +691,7 @@ class Guard:
         self.hold_seen = ("none", None, None)  # the last (status, hold, detail) read from the hold file
         self.hold_view = None  # the hold for state.json
         self.hold_suppressing = None  # the hold that last kept an "off" decision from being made
+        self.released_at = None  # when a hold was last released (its file removed), for its backlog's grace
 
     def probe_public(self):
         """(stale, reason) of the public /health. One attempt: the tick repeats it, and the 60 s of doubt are the
@@ -772,7 +795,8 @@ class Guard:
                 service.append(reason)
             else:
                 explained = {}
-                service, immediate = judge(self.cfg, status, explained, self.full, self.last_full_at)
+                service, immediate = judge(self.cfg, status, explained, self.full, self.last_full_at,
+                                         self.released_at)
                 if explained:
                     self.capacity = read_capacity(status, explained, self.cfg.known_classes)
                 waits = status.get("latency_windows_by_class")
@@ -801,6 +825,10 @@ class Guard:
                 log("maintenance_hold_invalid", detail=detail, path=str(maintenance_hold.path(self.cfg.root)))
             if seen_status == "active" and status in ("none", "invalid"):
                 self.record_hold(now, "maintenance_hold_released", seen_hold)
+                # Only a removed file is a release; an invalid one is no hold, and no grace.
+                self.released_at = now if status == "none" else None
+            elif status == "active":
+                self.released_at = None
             self.hold_seen = (status, hold, detail)
         self.hold_view = None if status == "none" else {
             "status": status, **(hold.view() if hold else {}), **({"detail": detail} if detail else {}),

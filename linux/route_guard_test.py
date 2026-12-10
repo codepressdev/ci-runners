@@ -577,6 +577,60 @@ class MaintenanceHoldTests(GuardCase):
         self.assertEqual([f["direction"] for f in self.flips()][-2:], ["maintenance_hold_released", "off"])
         self.assertIsNone(self.state()["maintenance_hold"])
 
+    def release_with_backlog(self, age=450.0):
+        """A hold of `age` seconds under which a small job queued and waited; then it is released."""
+        self.arm()
+        self.hold()
+        self.unserved = {"small": age}
+        self.p95 = 300.0
+        self.run_for(age)
+        maintenance_hold.path(self.tmp).unlink()
+
+    def test_the_backlog_a_released_hold_leaves_keeps_the_routes_while_the_server_drains_it(self):
+        self.release_with_backlog()
+        self.tick()  # 2026-12-10 01:05:53Z: 16 s after the release, queued_unserved:small:450s turned routes off
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertIn("queued_unserved:small:450s:hold_backlog", self.state()["capacity"])
+        self.unserved = {}  # the scheduler starts VMs for the backlog
+        self.run_for(600)  # its long waits stay in the slow_start window
+        self.p95 = None
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual([f["direction"] for f in self.flips()][-1], "maintenance_hold_released")
+
+    def test_a_backlog_still_unserved_after_the_grace_turns_the_routes_off(self):
+        self.release_with_backlog()
+        self.tick()  # the guard sees the release on its next tick and counts the grace from there
+        released = self.guard.released_at
+        self.assertEqual(released, self.clock())
+        self.unserved = {"small": self.unserved["small"] + 15}
+        grace = self.guard.cfg.queued_unserved_s + self.guard.cfg.capacity_restore_s
+        while self.clock() + 15 - released <= grace:
+            self.tick()
+            self.unserved = {"small": self.unserved["small"] + 15}
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertTrue(any(r.startswith("queued_unserved:small:") for r in self.flips()[-1]["reasons"]))
+
+    def test_a_job_queued_after_the_release_is_judged_as_without_a_hold(self):
+        self.release_with_backlog()
+        self.p95 = None
+        self.unserved = {}
+        self.run_for(120)
+        self.unserved = {"small": 100.0}  # queued after the release, unserved past 90 s
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["queued_unserved:small:100s"])
+
+    def test_an_expired_hold_leaves_its_backlog_no_grace(self):
+        self.arm()
+        self.hold(max_s=600.0)
+        self.unserved = {"small": 600.0}
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual([f["direction"] for f in self.flips()][-2:], ["maintenance_hold_expired", "off"])
+
 
 class NeverOnlineTests(GuardCase):
     def test_repeated_never_online_runners_flip_off_at_once_and_restore_after_a_healthy_window(self):
