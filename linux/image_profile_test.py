@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -300,6 +301,108 @@ class BuildPlanTests(Scratch):
                 self.assertRaisesRegex(RuntimeError, "download_hash_mismatch " + build_image.IMAGE_NAME):
             build_image.build(build_args(self.root / "work", helper=str(helper), dry_run=False, keyring=str(keyring)),
                               fetch=fetch, run=run, run_all=lambda *a, **k: self.fail("built from an unchecked download"))
+
+
+class BuildOptionTests(Scratch):
+    """--scratch-gib (the RAM scratch drive baked into the class snapshots) and --rust-target-base with its sha256 (a pinned
+    archive in the image, for a profile that declares one). Without them the command line, the plan and the build are as before."""
+
+    SCRATCH = "small=6,medium=12,large=24"
+
+    def no_fetch(self, url, destination):
+        self.fail("downloaded " + url)
+
+    def rust_profile(self):
+        directory = write_profile(self.root / "rust", inputs=["install-base.py"], rust_target_base={"installer": "install-base.py"})
+        (directory / "install-base.py").write_text("SIMULATED installer")
+        return directory
+
+    def archive(self, data=b"SIMULATED base"):
+        path = self.root / "base.tar.gz"
+        path.write_bytes(data)
+        return str(path), hashlib.sha256(data).hexdigest()
+
+    def test_the_current_command_line_parses_as_before_with_no_scratch_drive_or_base(self):
+        args = build_image.parser().parse_args([
+            "--profile", str(MINIMAL), "--release-date", "20261201", "--runner-version", "2.330.0", "--runner-sha256", "a" * 64,
+            "--firecracker", "/usr/local/bin/firecracker", "--firecracker-sha256", "f" * 64, "--keyring", "/k.gpg",
+            "--work", str(self.root / "work"), "--dry-run"])
+        self.assertEqual((args.scratch_gib, args.rust_target_base, args.rust_target_base_sha256), ("", None, None))
+        plan = build_image.build(args, fetch=self.no_fetch)
+        self.assertEqual(plan, build_image.build(build_args(self.root / "work", classes="small,medium,large", boots=20, build_seconds=5400,
+                                                            keyring="/k.gpg", helper=image.HELPER), fetch=self.no_fetch))
+        self.assertNotIn("scratch_gib", plan)
+        self.assertNotIn("rust_target_base", plan)
+        self.assertEqual(sorted(plan["operator_files"]), ["firecracker", "keyring"])
+
+    def test_scratch_gib_is_in_the_plan_and_a_value_the_snapshot_stage_refuses_stops_before_any_download(self):
+        plan = build_image.build(build_args(self.root / "work", scratch_gib=self.SCRATCH), fetch=self.no_fetch)
+        self.assertEqual(plan["scratch_gib"], {"small": 6.0, "medium": 12.0, "large": 24.0})
+        for bad, reason in (("tiny=6", "bad_scratch_gib_class"), ("small=0", "bad_scratch_gib_size"), ("small=x", "bad_scratch_gib_size"),
+                            ("small=6,small=8", "bad_scratch_gib_class")):
+            for dry_run in (True, False):
+                with self.subTest(bad=bad, dry_run=dry_run), self.assertRaisesRegex(RuntimeError, reason):
+                    build_image.build(build_args(self.root / "work", scratch_gib=bad, dry_run=dry_run), fetch=self.no_fetch)
+        self.assertFalse((self.root / "work").exists())
+
+    def test_a_rust_target_base_needs_both_values_a_profile_that_declares_it_and_a_file_that_hashes_to_its_pin(self):
+        path, digest = self.archive()
+        rust = self.rust_profile()
+        cases = ((dict(rust_target_base=path), rust, "rust_target_base_pair_required"),
+                 (dict(rust_target_base_sha256=digest), rust, "rust_target_base_pair_required"),
+                 (dict(rust_target_base=path, rust_target_base_sha256="XYZ"), rust, "rust_target_base_sha256_invalid"),
+                 (dict(rust_target_base="base.tar.gz", rust_target_base_sha256=digest), rust, "rust_target_base_absolute_required"),
+                 (dict(rust_target_base=path, rust_target_base_sha256=digest), MINIMAL, "profile_takes_no_rust_target_base"),
+                 (dict(rust_target_base=path, rust_target_base_sha256="0" * 64), rust, "rust_target_base_hash_mismatch"))
+        for values, profile, reason in cases:
+            for dry_run in (True, False):  # before the helper, root or any download
+                with self.subTest(reason=reason, values=values, dry_run=dry_run), self.assertRaisesRegex(RuntimeError, reason):
+                    build_image.build(build_args(self.root / "work", profile, dry_run=dry_run, **values), fetch=self.no_fetch)
+        self.assertFalse((self.root / "work").exists())
+        plan = build_image.build(build_args(self.root / "work", rust, rust_target_base=path, rust_target_base_sha256=digest), fetch=self.no_fetch)
+        self.assertEqual(plan["rust_target_base"], {"file": path, "sha256": digest})
+        self.assertEqual(plan["operator_files"]["rust_target_base"], path)
+
+    def fetched(self):
+        """What fetch_verified answers once every download checked out: {name: path} and the kernel's release."""
+        files = {}
+        for name, _ in build_image.downloads("20261201"):
+            path = self.root / "downloads" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"SIMULATED " + name.encode())
+            files[name] = path
+        return files, "6.8.0-147-generic"
+
+    def build(self, profile=MINIMAL, **values):
+        """A whole build with the stages recorded, not run: (run_all's keyword arguments, the config it was given)."""
+        helper = self.root / "libexec" / "firecracker_host.py"
+        helper.parent.mkdir(exist_ok=True)
+        for name in ("firecracker_host.py", "ci_names.py", "names.json"):
+            (helper.parent / name).write_text("SIMULATED")
+        work = self.root / "work"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()  # fetch_verified made it
+        stages = []
+        with patch.object(build_image.os, "geteuid", return_value=0):
+            build_image.build(build_args(work, profile, helper=str(helper), dry_run=False, classes="small,medium,large", **values),
+                              fetched=self.fetched(), run_all=lambda *a, **k: stages.append(k) or {"check": {"passed": True}})
+        return stages[0], json.loads((work / "config.json").read_text())
+
+    def test_the_snapshot_stage_gets_the_scratch_drive_and_the_config_the_base_and_neither_without_them(self):
+        stages, config = self.build()
+        self.assertNotIn("scratch_gib", stages)
+        self.assertNotIn("rust_target_base", config)
+        path, digest = self.archive()
+        stages, config = self.build(self.rust_profile(), scratch_gib=self.SCRATCH, rust_target_base=path, rust_target_base_sha256=digest)
+        self.assertEqual(stages["scratch_gib"], {"small": 6.0, "medium": 12.0, "large": 24.0})
+        self.assertEqual(config["rust_target_base"], {"file": path, "sha256": digest})
+        image.rust_target_base(config, profiles.load(self.root / "rust"))  # the row prepare checks and stages
+
+    def test_run_all_hands_the_scratch_drive_to_the_snapshot_stage(self):
+        seen = []
+        with patch.object(image, "snapshot", lambda *a, **k: seen.append((a, k)) or {}), contextlib.redirect_stderr(io.StringIO()):
+            image.run_all("/c.json", "/out", "/h.py", start="snapshot", stop="snapshot", scratch_gib={"small": 6.0})
+        self.assertEqual(seen[0][0][3], {"small": 6.0})
 
 
 class StagingTests(Scratch):

@@ -133,6 +133,11 @@ sudo python3 -B linux/build_image.py --profile linux/profiles/minimal --release-
 
 It downloads the cloud image, its kernel and initrd and their signed checksum lists, checks each against the keyring, writes the config and runs every stage (prepare, install, build, snapshot, check). `--dry-run` prints what it would read, download and write, and touches nothing. A profile that installs pnpm also takes `--pnpm-version` and `--pnpm-sha256`.
 
+Two options are for later builds:
+
+- `--scratch-gib small=6,medium=12,large=24` bakes an empty second drive of that many GiB into each named class's snapshot (a class not named has none) and records it in the class manifest as `scratch`. fcd's RAM scratch (`FCD_SCRATCH=1`) can only reach a restored VM through that drive, since a drive cannot be added to a restored VM. Until scratch is on in fcd, the drive is a sparse placeholder file no guest mounts. A bad value stops the build before any download.
+- `--rust-target-base <absolute path> --rust-target-base-sha256 <sha256>`, given together, bake a pinned Rust target-cache archive into the image for a profile that declares `rust_target_base` (its installer). A profile without it, or a file that does not hash to the pin, stops the build before any download. The archive's digest is recorded in the image manifest as `rust_target_base`.
+
 ## A first image on a small machine
 
 `linux/bootstrap.py` takes a clean KVM machine to a first guest image and fcd's assets, with no earlier build, on a host with 16 GiB of memory and about 25 GB of free disk, behind NAT, in a private VPC or on Tailscale (polling mode needs no public URL either):

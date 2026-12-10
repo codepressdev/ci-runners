@@ -17,6 +17,12 @@ keyring and each file against its signed row, writes <work>/config.json, and run
 after an earlier stage (bootstrap.py stops after build). A first build on a host with no builder assets yet takes
 --host-policy, the host-policy.json to install with them.
 
+--scratch-gib bakes an empty second drive of that many GiB into each named class's snapshot (`small=6,medium=12,large=24`;
+a class not named has none), for fcd's RAM scratch (FCD_SCRATCH): a drive cannot be added to a restored VM, so a class
+built without one restores without scratch. Each class manifest records it as `scratch`. --rust-target-base and
+--rust-target-base-sha256, given together, bake a pinned Rust target-cache archive into the image; only a profile that
+declares `rust_target_base` takes one, and a file that does not hash to the pin stops the build before any download.
+
 The build stage boots the builder VM through the root helper (firecracker_host.py, installed under the libexec
 directory with its ci_names.py and names.json): it is a separate root process, never loaded here, and this command
 refuses to start without it.
@@ -68,6 +74,26 @@ def check_args(args, profile):
     image.require(wants_pnpm or not (args.pnpm_version or args.pnpm_sha256), "profile_takes_no_pnpm_pin")
     image.require(args.work and Path(args.work).is_absolute(), "absolute_work_directory_required")
     image.require(args.stop in image.STAGES, "unknown_stop_stage")
+    base, digest = rust_target_base_pin(args)
+    image.require(bool(base) == bool(digest), "rust_target_base_pair_required")
+    image.require(not digest or re.fullmatch(r"[a-f0-9]{64}", digest), "rust_target_base_sha256_invalid")
+    image.require(not base or Path(base).is_absolute(), "rust_target_base_absolute_required")
+
+
+def rust_target_base_pin(args):
+    """(file, sha256) of --rust-target-base and --rust-target-base-sha256, each None when not given."""
+    return getattr(args, "rust_target_base", None) or None, getattr(args, "rust_target_base_sha256", None) or None
+
+
+def rust_target_base(args, profile):
+    """The config's `rust_target_base` row ({file, sha256}), checked the way prepare checks it (the profile declares one,
+    the file hashes to the pin), or None when none was given."""
+    base, digest = rust_target_base_pin(args)
+    if not base:
+        return None
+    row = {"file": str(Path(base)), "sha256": digest}
+    image.rust_target_base({"rust_target_base": row}, profile)
+    return row
 
 
 def host(args, profile):
@@ -85,17 +111,27 @@ def plan(args):
     profile = image.profiles.load(args.profile)
     staged = image.profile_plan(profile)
     check_args(args, profile)
+    scratch = image.scratch_sizes(getattr(args, "scratch_gib", None))
+    base = rust_target_base(args, profile)
     sizes = host(args, profile)
     work = Path(args.work)
-    return {"profile": profile["name"], "profile_directory": str(profile["directory"]),
-            "rootfs_size_gib": sizes["rootfs_size_gib"], "class_shapes": host_settings.fcd_class_shapes(sizes),
-            "stop": args.stop,
-            "reads": [str(HERE / name) for name in image.SOURCES] + [str(source) for _, source in staged],
-            "stages": [name for name, _ in staged],
-            "operator_files": {"keyring": str(args.keyring), "firecracker": str(args.firecracker)},
-            "downloads": [{"file": str(work / "downloads" / name), "url": url} for name, url in downloads(args.release_date)],
-            "writes": {"config": str(work / "config.json"), "build": str(work / "build")},
-            "helper": str(args.helper), "pnpm": bool(profile["toolchains"]["pnpm"])}
+    operator_files = {"keyring": str(args.keyring), "firecracker": str(args.firecracker)}
+    if base:
+        operator_files["rust_target_base"] = base["file"]
+    steps = {"profile": profile["name"], "profile_directory": str(profile["directory"]),
+             "rootfs_size_gib": sizes["rootfs_size_gib"], "class_shapes": host_settings.fcd_class_shapes(sizes),
+             "stop": args.stop,
+             "reads": [str(HERE / name) for name in image.SOURCES] + [str(source) for _, source in staged],
+             "stages": [name for name, _ in staged],
+             "operator_files": operator_files,
+             "downloads": [{"file": str(work / "downloads" / name), "url": url} for name, url in downloads(args.release_date)],
+             "writes": {"config": str(work / "config.json"), "build": str(work / "build")},
+             "helper": str(args.helper), "pnpm": bool(profile["toolchains"]["pnpm"])}
+    if scratch:
+        steps["scratch_gib"] = scratch
+    if base:
+        steps["rust_target_base"] = base
+    return steps
 
 
 def fetch(url, destination, opener=urllib.request.urlopen):
@@ -190,6 +226,8 @@ def build(args, fetch=fetch, run=image.command, run_all=image.run_all, fetched=N
               "build_seconds": args.build_seconds, "rootfs_size_gib": steps["rootfs_size_gib"]}
     if args.pnpm_version:
         config["pnpm"] = {"version": args.pnpm_version, "sha256": args.pnpm_sha256}
+    if "rust_target_base" in steps:
+        config["rust_target_base"] = steps["rust_target_base"]
     config_path = work / "config.json"
     config_path.unlink(missing_ok=True)
     image.save(config_path, config)
@@ -197,6 +235,7 @@ def build(args, fetch=fetch, run=image.command, run_all=image.run_all, fetched=N
                                          if part.split("=")[0] in image.SNAPSHOT_CLASSES))
     return run_all(str(config_path), str(work / "build"), args.helper, args.boots, classes=tuple(args.classes.split(",")),
                    profile=args.profile, stop=args.stop, **({"shapes": shapes} if shapes else {}),
+                   **({"scratch_gib": steps["scratch_gib"]} if "scratch_gib" in steps else {}),
                    **({"host_policy": args.host_policy} if args.host_policy else {}))
 
 
@@ -218,6 +257,11 @@ def parser():
     p.add_argument("--config", help="the deployment's config.json, for its `host` sizes (host_settings.py)")
     p.add_argument("--stop", default="check", help="end after this stage (%(default)s: all of them)")
     p.add_argument("--host-policy", help="a first build's host-policy.json, installed with the builder assets")
+    p.add_argument("--scratch-gib", default="", help="bake a RAM scratch drive of this many GiB into these classes' snapshots, "
+                   "e.g. small=6,medium=12,large=24 (fcd FCD_SCRATCH); a class not named has none")
+    p.add_argument("--rust-target-base", help="an absolute path to a Rust target-cache archive to bake in (a profile that "
+                   "declares rust_target_base only); needs --rust-target-base-sha256")
+    p.add_argument("--rust-target-base-sha256", help="the archive's sha256: a file that does not match stops the build")
     p.add_argument("--dry-run", action="store_true", help="print the plan and touch nothing")
     return p
 
