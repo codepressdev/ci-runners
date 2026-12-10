@@ -14,10 +14,12 @@ import html
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 
 import ci_classes
+import ci_names
 
 CLASSES = ci_classes.DEFAULT.names
 PHASES = ("creating", "ready", "minting", "assigning", "assigned", "destroying")
@@ -53,6 +55,25 @@ REFRESH_CLASSES = {
     "serving_mixed": "installed snapshots are of different builds; needs a person",
     "launch_refused": "the launcher refused the commit (fetch, export or ownership check); nothing ran",
 }
+# The host-local services (hostcache/install-hostcache.sh): ci-hostcache@<name>, root's system units. When one is down
+# guests quietly use GitHub instead, so the page says so (a git mirror once stayed failed for 36 hours unseen).
+HOSTCACHE_UNITS = ("gitmirror", "actions_cache", "cacheproxy", "turbo")
+# Where install-hostcache.sh puts its code: config.json's names (ci_names.py `hostcache_libexec`); the scheduler
+# passes its own, and this default is the default prefix's.
+HOSTCACHE_LIBEXEC = ci_names.DEFAULT.hostcache_libexec
+HOSTCACHE_TIMEOUT_S = 2.0
+# How each unit state reads: (level, words). `not_installed`: systemd has no ci-hostcache@ unit; `unknown`: systemctl
+# could not be asked, or answered a state not in HOSTCACHE_KNOWN. The other states listed there (activating,
+# deactivating, reloading) are shown as `warn`.
+HOSTCACHE_STATES = {
+    "active": ("ok", "active"),
+    "failed": ("bad", "failed: guests fetch from GitHub instead"),
+    "inactive": ("warn", "inactive: stopped, guests fetch from GitHub instead"),
+    "not_installed": ("muted", "not installed"),
+    "unknown": ("warn", "unknown: systemctl did not answer, or answered a state this page does not know"),
+}
+# The only states /status.json carries for a unit (schemas/status.v1.schema.json `hostcache`): anything else is `unknown`.
+HOSTCACHE_KNOWN = ("active", "failed", "inactive", "activating", "deactivating", "reloading", "not_installed", "unknown")
 SCORECARD_STALE_S = 3 * 3600  # scorecard.py runs hourly
 SCORECARD_MAX_BYTES = 8 << 20
 SCORECARD_STEP_MIN_S = 2  # steps whose medians are both under this are left off the page (they stay in the file)
@@ -138,6 +159,48 @@ def read_image_refresh(directory=None):
     except OSError:
         pass
     return {"status": status, "history": history[-REFRESH_SHOWN:]}
+
+
+def _unit_states(names, run):
+    """{name: state} of ci-hostcache@<name>: systemd's ActiveState, `not_installed` when systemd has no such unit, every
+    one `unknown` when systemctl cannot be asked; a state outside HOSTCACHE_KNOWN is `unknown` too. Read-only
+    (`systemctl show`), as the unprivileged scheduler."""
+    units = [f"ci-hostcache@{name}.service" for name in names]
+    try:
+        done = run(["systemctl", "show", "--property=Id,LoadState,ActiveState", "--", *units],
+                   capture_output=True, text=True, timeout=HOSTCACHE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return {name: "unknown" for name in names}
+    if done.returncode != 0:
+        return {name: "unknown" for name in names}
+    found = {}
+    for block in done.stdout.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if fields.get("Id") in units:
+            name = names[units.index(fields["Id"])]
+            if fields.get("LoadState") == "not-found":
+                found[name] = "not_installed"
+            elif fields.get("ActiveState"):
+                found[name] = fields["ActiveState"] if fields["ActiveState"] in HOSTCACHE_KNOWN else "unknown"
+    return {name: found.get(name, "unknown") for name in names}
+
+
+def _config_drift(libexec, own):
+    """`same` or `differs`: the git mirror's copy of ci_runtime_config.py against the scheduler's own. None when either
+    is not there (hostcache not installed, or a source checkout without it)."""
+    try:
+        return "same" if (Path(libexec) / "ci_runtime_config.py").read_bytes() == Path(own).read_bytes() else "differs"
+    except OSError:
+        return None
+
+
+def read_hostcache(libexec=None, own_config=None, run=subprocess.run, units=HOSTCACHE_UNITS):
+    """The host-local services as the page and the reporter show them: {"units": {name: state}, "config": same |
+    differs | None}. `libexec`: the deployment's `hostcache_libexec` (ci_names.py). Never raises: a host without
+    hostcache reads as every unit `not_installed` and config None."""
+    libexec = libexec or HOSTCACHE_LIBEXEC
+    own_config = own_config or Path(__file__).resolve().with_name("ci_runtime_config.py")
+    return {"units": _unit_states(tuple(units), run), "config": _config_drift(libexec, own_config)}
 
 
 def read_scorecard(path):
@@ -457,6 +520,40 @@ def host_section(status):
         f" · admission refusals since start: {refused}{fast}{ceiling}"
         f" · last reconcile {clock((status.get('reconcile') or {}).get('last_at'))}</p>"
     )
+
+
+def hostcache_section(hostcache):
+    """The host-local services' unit states and whether the git mirror's config module drifted from the scheduler's.
+    Nothing when the scheduler did not read them; one quiet line on a host without them."""
+    if not isinstance(hostcache, dict) or not isinstance(hostcache.get("units"), dict):
+        return ""
+    units = {name: state for name, state in hostcache["units"].items() if isinstance(name, str) and isinstance(state, str)}
+    config = hostcache.get("config")
+    if config is None and units and all(state == "not_installed" for state in units.values()):
+        return '<p class="muted"><strong>Host cache</strong>: not installed on this host; guests fetch from GitHub directly.</p>'
+
+    def level(state):
+        return HOSTCACHE_STATES.get(state, ("warn", state))[0]
+
+    failed = [name for name, state in units.items() if state == "failed"]
+    others = [name for name, state in units.items() if level(state) == "warn"]
+    if failed:
+        banner, text = "bad", ("failed: " + ", ".join(f"<code>ci-hostcache@{esc(n)}</code>" for n in failed)
+                               + f"; guests fetch from GitHub instead (journalctl -u ci-hostcache@{esc(failed[0])})")
+    elif others:
+        banner, text = "warn", "not running: " + ", ".join(f"<code>ci-hostcache@{esc(n)}</code>" for n in others)
+    else:
+        banner, text = "ok", "all services active"
+    if config == "differs":
+        text += (". The git mirror's ci_runtime_config.py differs from the scheduler's: re-run"
+                 " <code>hostcache/install-hostcache.sh</code> as root so they match")
+        banner = "warn" if banner == "ok" else banner
+    rows = []
+    for name, state in units.items():
+        css, words = HOSTCACHE_STATES.get(state, ("warn", state))
+        rows.append([f"<code>ci-hostcache@{esc(name)}</code>", f'<span class="{css}">{esc(words)}</span>'])
+    return (f'<div class="banner {banner}"><strong>Host cache</strong>: {text}.</div>'
+            + table(["unit", "state"], rows, left=2))
 
 
 def error_class(state):
@@ -830,6 +927,7 @@ def render(status, timelines, guard, public=False, now=None, scorecard=None, ref
         registry_notice(status, public),
         size_fallback_notice(status),
         guard_section(guard, now, public),
+        hostcache_section(status.get("hostcache")),
         router_section(status, now),
         queue_section(status),
         vms_section(status),

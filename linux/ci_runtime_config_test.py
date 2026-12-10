@@ -357,6 +357,64 @@ class GitMirror(Base):
             with self.subTest(section=section):
                 self.assert_refused("invalid_git_mirror", runtime.git_mirror, {**raw, "git_mirror": section})
 
+    def test_the_mirror_reads_names_only_and_survives_a_per_repository_key_it_does_not_know(self):
+        # A copy of this module from before `min_vms` once refused a newer config and the mirror stayed down. An older
+        # module is this one without the key in POLICY_KEYS; `future_key` is one no version knows.
+        mirrored = {REPOSITORY: runtime.github_url(REPOSITORY), SECOND: runtime.github_url(SECOND)}
+        for label, entry, policy_keys in (
+            ("min_vms, to a module from before it", {"repository": SECOND, "min_vms": {"medium": 2}},
+             tuple(key for key in runtime.POLICY_KEYS if key != "min_vms")),
+            ("future_key", {"repository": SECOND, "priority": -10, "future_key": {"x": 1}}, runtime.POLICY_KEYS),
+        ):
+            raw = {**DEPLOYMENT, "repositories": [REPOSITORY, entry]}
+            with self.subTest(label), mock.patch.object(runtime, "POLICY_KEYS", policy_keys):
+                self.assertEqual(runtime.git_mirror(raw, lenient=True), mirrored)
+                self.assertEqual(runtime.repositories(raw, lenient=True), (REPOSITORY, SECOND))
+                self.assertEqual(runtime.unknown_repository_keys(raw), ["min_vms" if "min_vms" in entry else "future_key"])
+                # The readers that apply policy stay strict: the same config is refused by name, as before.
+                self.assert_refused("invalid_repository", runtime.git_mirror, raw)
+                self.assert_refused("invalid_repository", runtime.repositories, raw)
+                self.assert_refused("invalid_repository", scheduler.load_config, self.write(raw), env={}, root=self.root)
+                self.assert_refused("invalid_repository", route_guard.load_config, self.write(raw), env={}, root=self.root)
+        self.assertEqual(runtime.unknown_repository_keys(DEPLOYMENT), [])
+        self.assertEqual(runtime.unknown_repository_keys({"repositories": [REPOSITORY, {"repository": SECOND, "min_vms": {}}]}), [])
+        # The package's GitHub ids are keys this version knows: not reported as ignored.
+        self.assertEqual(runtime.unknown_repository_keys(
+            {"repositories": [{"repository": REPOSITORY, "repository_id": 7, "repository_owner_id": 8}]}), [])
+
+    def test_the_scheduler_compares_the_mirror_copy_in_the_configured_hostcache_directory(self):
+        # /status reads the git mirror's ci_runtime_config.py from the deployment's `hostcache_libexec` (ci_names.py).
+        self.assertEqual(scheduler.load_config(self.write({**DEPLOYMENT, "name_prefix": "acme"}), env={}, root=self.root)
+                         .hostcache_libexec, "/usr/local/libexec/acme-hostcache")
+        moved = {**DEPLOYMENT, "names": {"hostcache_libexec": "/opt/acme/hostcache"}}
+        self.assertEqual(scheduler.load_config(self.write(moved), env={}, root=self.root).hostcache_libexec, "/opt/acme/hostcache")
+
+    def test_the_mirror_skips_malformed_policy_values_that_the_scheduler_still_refuses_with_its_codes(self):
+        # The mirror applies no policy, so it does not judge one: a bad priority must not take guests' checkouts down
+        # too. The scheduler, which applies it, refuses the config with its own code and does not start.
+        for code, bad in (
+            ("invalid_repository_priority", {"repository": SECOND, "priority": "low"}),
+            ("invalid_repository_max_vms", {"repository": SECOND, "max_vms": 3}),
+            ("invalid_repository_min_vms", {"repository": SECOND, "min_vms": {"small": -1}}),
+            ("invalid_repository_hosted", {"repository": SECOND, "hosted": "false"}),
+            ("invalid_repository_id", {"repository": SECOND, "repository_id": "seven"}),
+        ):
+            raw = {**DEPLOYMENT, "repositories": [REPOSITORY, bad]}
+            with self.subTest(entry=bad):
+                self.assertEqual(runtime.git_mirror(raw, lenient=True),
+                                 {REPOSITORY: runtime.github_url(REPOSITORY), SECOND: runtime.github_url(SECOND)})
+                self.assert_refused(code, runtime.repositories, raw)
+                self.assert_refused(code, scheduler.load_config, self.write(raw), env={}, root=self.root)
+        # A name is what the mirror needs: a bad or missing one, or one listed twice, is refused on both paths.
+        for raw in ({"repositories": [REPOSITORY, {"priority": 1}]}, {"repositories": [REPOSITORY, {"repository": "x y/z"}]},
+                    {"repositories": [REPOSITORY, "nope"]}, {"repositories": [REPOSITORY, {"repository": REPOSITORY}]},
+                    {"repositories": []}):
+            with self.subTest(raw=raw):
+                self.assert_refused("invalid_repository", runtime.git_mirror, raw, lenient=True)
+                self.assert_refused("invalid_repository", runtime.git_mirror, raw)
+        self.assert_refused("repository_conflict", runtime.git_mirror, {"repo": "a/b", "repositories": [{"repository": "c/d"}]}, lenient=True)
+        self.assert_refused("missing_repositories", runtime.git_mirror, {"repo": "a/b"}, lenient=True)
+
 
 
 class Extensions(Base):

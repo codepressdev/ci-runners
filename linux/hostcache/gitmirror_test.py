@@ -367,6 +367,28 @@ class MirrorCase(unittest.TestCase):
         with mock.patch.object(gitmirror, "MAX_BODY_BYTES", 1 << 20), mock.patch.object(gitmirror, "MAX_INFLATED_BYTES", 1 << 20):
             self.assertEqual((self.clone() / "file.txt").read_text(), "one")
 
+    def test_a_per_repository_key_the_mirror_does_not_know_is_logged_once_and_the_mirror_serves(self):
+        # A config.json newer than the mirror's copy of ci_runtime_config.py must not stop the mirror.
+        config = Path(self.tmp.name) / "config.json"
+        config.write_text(json.dumps({"repositories": [
+            "acme/widgets",
+            {"repository": "acme/widgets-template", "min_vms": {"medium": 2}, "future_key": 1, "priority": "low"},
+        ], "github_app": {}}))
+        logged = []
+        original = gitmirror.log
+        self.addCleanup(setattr, gitmirror, "log", original)
+        gitmirror.log = lambda event, **fields: logged.append((event, fields))
+        repos = gitmirror.configured_repos("", str(config))
+        self.assertEqual(repos, {
+            "acme/widgets": "https://github.com/acme/widgets.git",
+            "acme/widgets-template": "https://github.com/acme/widgets-template.git",
+        })
+        self.assertEqual([(event, fields["keys"]) for event, fields in logged], [("config_repository_keys_ignored", ["future_key"])])
+        # A config with only keys it knows logs nothing.
+        logged.clear()
+        config.write_text(json.dumps({"repositories": ["acme/widgets"], "github_app": {}}))
+        gitmirror.configured_repos("", str(config))
+        self.assertEqual(logged, [])
 
     # The mirrored repositories come from config.json, and a second one that starts the same is its own.
     def test_the_served_repositories_are_listed_for_guests(self):

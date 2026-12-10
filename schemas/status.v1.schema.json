@@ -190,6 +190,27 @@
         "$ref": "#/$defs/timeline_row"
       },
       "description": "the last finished jobs' rows"
+    },
+    "hostcache": {
+      "type": "object",
+      "description": "The host-local services (linux/hostcache, the ci-hostcache@<unit> system units) as status_page.read_hostcache reads them, at most once per page refresh: each unit's state, and whether the git mirror's copy of ci_runtime_config.py (in names.hostcache_libexec) matches the scheduler's. Every unit name and state comes from a fixed list. Optional: a scheduler from before it does not publish it.",
+      "required": ["units", "config"],
+      "properties": {
+        "units": {
+          "type": "object",
+          "description": "{unit: state}. not_installed: systemd has no such unit; unknown: systemctl did not answer, or answered a state not listed here.",
+          "propertyNames": {
+            "enum": ["gitmirror", "actions_cache", "cacheproxy", "turbo"]
+          },
+          "additionalProperties": {
+            "enum": ["active", "failed", "inactive", "activating", "deactivating", "reloading", "not_installed", "unknown"]
+          }
+        },
+        "config": {
+          "enum": ["same", "differs", null],
+          "description": "the git mirror's ci_runtime_config.py against the scheduler's: null when either is not there (no host cache installed)"
+        }
+      }
     }
   },
   "required": [

@@ -274,6 +274,9 @@ class Config:
     socket: str = "/run/fcd.sock"
     # The cgroup slice the VMs run in: config.json's names (ci_names.py), unless `scheduler.slice` overrides it.
     slice: str = ci_names.DEFAULT.slice
+    # Where the host caches' installer puts their code (config.json's names): /status compares the git mirror's copy of
+    # ci_runtime_config.py there with the scheduler's own.
+    hostcache_libexec: str = ci_names.DEFAULT.hostcache_libexec
     # Operational timers and thresholds; every one has a SCHED_<NAME> override.
     reconcile_s: float = 300.0
     # A GitHub response can be cut off mid-body (the connection closes early: a 350 KB runs list
@@ -490,6 +493,7 @@ def load_config(path, env=None, root=None, importer=None):
         root=Path(root or DEFAULT_ROOT),
         config_path=Path(path),
         slice=names.slice,
+        hostcache_libexec=names.hostcache_libexec,
     )
     plugin_entries = ci_runtime_config.plugins(raw)
     cfg.plugins = (providers.load(plugin_entries) if importer is None
@@ -524,7 +528,7 @@ def load_config(path, env=None, root=None, importer=None):
     section = raw.get("scheduler") or {}
     for field in dataclasses.fields(Config):
         value = getattr(cfg, field.name)
-        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url"):
+        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url", "hostcache_libexec"):
             continue
         value = section.get(field.name, value)
         override = env.get("SCHED_" + field.name.upper())
@@ -4889,13 +4893,17 @@ def serve_forever(cfg):
                 loop.call_soon_threadsafe(sched.on_webhook, event, payload)
                 return True
 
+        # The host-local services' units and the git mirror's config copy, read off the event loop and at most once per
+        # page refresh: /status.json carries them, so the page and any reader of /status.json show the same.
+        hostcache = status_page.Cached(lambda: status_page.read_hostcache(cfg.hostcache_libexec))
+
         def status():
             card = scorecard_card(cfg)
 
             async def view():
                 return sched.status(card.get("router_jobs") or (), card.get("generated_at"))
 
-            return asyncio.run_coroutine_threadsafe(view(), loop).result(5)
+            return listener_status(asyncio.run_coroutine_threadsafe(view(), loop).result(5), hostcache)
 
         def health():
             async def view():
@@ -5011,6 +5019,12 @@ def render_summary(groups):
             + (f" {pair('guest_anon_peak_bytes', mib):>18} {pair('guest_cache_peak_bytes', mib):>19}" if guest else "")
         )
     return "\n".join(lines)
+
+
+def listener_status(view, hostcache):
+    """/status.json: the scheduler's view plus `hostcache()`, the host-local services' unit states and git mirror config
+    drift (status_page.read_hostcache), so the page and every reader of /status.json read one copy."""
+    return {**view, "hostcache": hostcache()}
 
 
 def main(argv=None):

@@ -1098,14 +1098,23 @@ class NoRepositories(ValueError):
 
 def configured_repos(explicit, app_config):
     """{owner/name: upstream}: explicit JSON when given, else the config.json's git_mirror.repositories (or its
-    repositories, from GitHub). Raises NoRepositories when neither names one: there is no default repository."""
+    repositories, from GitHub). Raises NoRepositories when neither names one: there is no default repository.
+
+    The config is read for repository names only: a per-repository key this copy of ci_runtime_config.py does not
+    know, or a policy value the scheduler would refuse, is the scheduler's to refuse; the mirror serves and logs the
+    unknown keys once, at start."""
     if explicit:
         repos = json.loads(explicit)
         if not isinstance(repos, dict) or not repos:
             raise NoRepositories("--repos (HOSTCACHE_GIT_REPOS) must be a nonempty JSON object {owner/name: upstream url}")
         return repos
     if app_config:
-        return runtime_config.git_mirror(runtime_config.read(app_config))
+        raw = runtime_config.read(app_config)
+        ignored = runtime_config.unknown_repository_keys(raw)
+        if ignored:
+            log("config_repository_keys_ignored", keys=ignored, app_config=app_config,
+                detail="per-repository keys this mirror does not know; it reads only the repository names")
+        return runtime_config.git_mirror(raw, lenient=True)
     raise NoRepositories("no repositories to mirror: give --repos (HOSTCACHE_GIT_REPOS) or --app-config "
                          "(HOSTCACHE_GITHUB_APP_CONFIG) with a config.json that lists repositories")
 

@@ -26,6 +26,8 @@ The examples use the prefix `acme`, the package at `/opt/ci-runners` and the con
 
    It is idempotent: files are written only when they differ. It restarts the scheduler and the route guard and replaces the host caches one at a time. fcd restarts only when it holds no VMs. When it holds some, the installer says so and leaves the old daemon running; restart it once the host is idle (`sudo systemctl restart acme-fcd.service` destroys every VM).
 
+   The scheduler's own installer (`linux/install-scheduler.sh`) only warns, and replaces nothing, when the git mirror's copy of `ci_runtime_config.py` (under `/usr/local/libexec/acme-hostcache`) differs from the one it installed; `install.sh` then runs the host cache installer, which replaces that copy. Running `install-scheduler.sh` alone, finish with `sudo CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json bash linux/hostcache/install-hostcache.sh` when it warns.
+
 4. Release the hold and check the host:
 
    ```sh

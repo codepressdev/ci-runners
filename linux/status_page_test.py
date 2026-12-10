@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -277,6 +278,151 @@ class RenderTests(unittest.TestCase):
         page = status_page.render({}, [], {"state": None, "flips": []})
         self.assertIn("Queue by class", page)
         self.assertIn("Last 0 timelines", page)
+
+
+def systemctl(states, returncode=0):
+    """A stand-in for subprocess.run answering `systemctl show` with {unit name: (LoadState, ActiveState)}; it records
+    each command it was given."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        blocks = [f"Id=ci-hostcache@{name}.service\nLoadState={load}\nActiveState={active}"
+                  for name, (load, active) in states.items()]
+        return unittest.mock.Mock(returncode=returncode, stdout="\n\n".join(blocks) + "\n")
+
+    run.calls = calls
+    return run
+
+
+ALL_ACTIVE = {name: ("loaded", "active") for name in status_page.HOSTCACHE_UNITS}
+NONE_INSTALLED = {name: ("not-found", "inactive") for name in status_page.HOSTCACHE_UNITS}
+
+
+class HostcacheTests(unittest.TestCase):
+    """A failed ci-hostcache@ unit (a git mirror was once down 36 hours unseen) is on the page and in /status.json."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.libexec, self.own = Path(tmp.name) / "libexec", Path(tmp.name) / "ci_runtime_config.py"
+        self.own.write_text("current\n")
+
+    def read(self, states, **kwargs):
+        return status_page.read_hostcache(libexec=str(self.libexec), own_config=self.own, run=systemctl(states), **kwargs)
+
+    def section(self, hostcache, public=False):
+        page = status_page.render(status(hostcache=hostcache), [], guard(), public=public)
+        self.assertNotIn("<script", page)
+        return page.split("<strong>Host cache</strong>")[1].split("<strong>")[0].split("<h2>")[0] if hostcache else page
+
+    def install(self, text="current\n"):
+        self.libexec.mkdir(exist_ok=True)
+        (self.libexec / "ci_runtime_config.py").write_text(text)
+
+    def test_a_failed_git_mirror_is_a_red_banner_naming_the_unit(self):
+        self.install()
+        hostcache = self.read({**ALL_ACTIVE, "gitmirror": ("loaded", "failed")})
+        self.assertEqual(hostcache, {"units": {"gitmirror": "failed", "actions_cache": "active", "cacheproxy": "active",
+                                               "turbo": "active"}, "config": "same"})
+        for public in (False, True):
+            with self.subTest(public=public):
+                section = self.section(hostcache, public)
+                self.assertTrue(status_page.render(status(hostcache=hostcache), [], guard(), public=public)
+                                .count('<div class="banner bad"><strong>Host cache</strong>: failed: <code>ci-hostcache@gitmirror</code>'), 1)
+                self.assertIn('<span class="bad">failed: guests fetch from GitHub instead</span>', section)
+
+    def test_every_unit_active_and_the_copies_matching_alerts_nothing(self):
+        self.install()
+        hostcache = self.read(ALL_ACTIVE)
+        self.assertEqual(hostcache["config"], "same")
+        section = self.section(hostcache)
+        self.assertTrue(section.startswith(": all services active."), section)
+        self.assertEqual(section.count('<span class="ok">active</span>'), 4)
+        self.assertNotIn('class="bad"', section)
+        self.assertNotIn('class="warn"', section)
+        self.assertIn('<div class="banner ok"><strong>Host cache</strong>', status_page.render(status(hostcache=hostcache), [], guard()))
+
+    def test_a_host_without_hostcache_shows_one_quiet_line_and_no_error(self):
+        hostcache = self.read(NONE_INSTALLED)  # no libexec directory either
+        self.assertEqual(hostcache, {"units": {name: "not_installed" for name in status_page.HOSTCACHE_UNITS}, "config": None})
+        page = status_page.render(status(hostcache=hostcache), [], guard())
+        self.assertIn('<p class="muted"><strong>Host cache</strong>: not installed on this host;', page)
+        self.assertNotIn("banner bad\"><strong>Host cache", page)
+        self.assertNotIn("banner warn\"><strong>Host cache", page)
+        # A scheduler that publishes nothing (older, or another page's caller) adds nothing.
+        self.assertNotIn("Host cache", status_page.render(status(), [], guard()))
+
+    def test_each_unit_state_reads_distinctly(self):
+        self.install()
+        hostcache = self.read({"gitmirror": ("loaded", "failed"), "actions_cache": ("loaded", "active"),
+                               "cacheproxy": ("loaded", "inactive"), "turbo": ("not-found", "inactive")})
+        self.assertEqual(hostcache["units"], {"gitmirror": "failed", "actions_cache": "active", "cacheproxy": "inactive",
+                                              "turbo": "not_installed"})
+        section = self.section(hostcache)
+        cells = re.findall(r'<td class="left"><code>ci-hostcache@(\w+)</code></td><td class="left">(.*?)</td>', section)
+        self.assertEqual(cells, [
+            ("gitmirror", '<span class="bad">failed: guests fetch from GitHub instead</span>'),
+            ("actions_cache", '<span class="ok">active</span>'),
+            ("cacheproxy", '<span class="warn">inactive: stopped, guests fetch from GitHub instead</span>'),
+            ("turbo", '<span class="muted">not installed</span>'),
+        ])
+        # Only stopped units (no failure): a warning naming them.
+        quiet = {**hostcache, "units": {**hostcache["units"], "gitmirror": "active"}}
+        self.assertIn('<div class="banner warn"><strong>Host cache</strong>: not running: <code>ci-hostcache@cacheproxy</code>',
+                      status_page.render(status(hostcache=quiet), [], guard()))
+
+    def test_a_drifted_config_copy_is_a_warning_even_with_every_unit_active(self):
+        self.install("stale\n")
+        hostcache = self.read(ALL_ACTIVE)
+        self.assertEqual(hostcache["config"], "differs")
+        page = status_page.render(status(hostcache=hostcache), [], guard())
+        self.assertIn('<div class="banner warn"><strong>Host cache</strong>: all services active. The git mirror', page)
+        self.assertIn("<code>hostcache/install-hostcache.sh</code> as root", page)
+
+    def test_systemctl_that_cannot_answer_reads_unknown_and_the_states_are_escaped(self):
+        def broken(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+        for run in (broken, systemctl(ALL_ACTIVE, returncode=1)):
+            with self.subTest(run=run):
+                hostcache = status_page.read_hostcache(libexec=str(self.libexec), own_config=self.own, run=run)
+                self.assertEqual(hostcache, {"units": {name: "unknown" for name in status_page.HOSTCACHE_UNITS}, "config": None})
+                self.assertIn('<div class="banner warn"><strong>Host cache</strong>: not running:', status_page.render(status(hostcache=hostcache), [], guard()))
+        page = status_page.render(status(hostcache={"units": {HOSTILE: HOSTILE}, "config": None}), [], guard())
+        self.assertNotIn("<img", page)
+        self.assertIn(status_page.esc(HOSTILE), page)
+
+    def test_a_unit_or_state_off_the_list_is_never_passed_through(self):
+        # systemd answering a unit nobody asked for, or a state the page does not know: neither reaches /status.json.
+        run = systemctl({**ALL_ACTIVE, "gitmirror": ("loaded", "maintenance"), "turbo": ("loaded", "<b>x</b>"),
+                         "evil": ("loaded", "failed")})
+        hostcache = status_page.read_hostcache(libexec=str(self.libexec), own_config=self.own, run=run)
+        self.assertEqual(hostcache["units"], {"gitmirror": "unknown", "actions_cache": "active", "cacheproxy": "active",
+                                              "turbo": "unknown"})
+        page = status_page.render(status(hostcache=hostcache), [], guard())
+        self.assertNotIn("evil", page)
+        self.assertNotIn("<b>x</b>", page)
+        self.assertIn('<div class="banner warn"><strong>Host cache</strong>: not running: <code>ci-hostcache@gitmirror</code>, '
+                      '<code>ci-hostcache@turbo</code>', page)
+
+    def test_the_scheduler_publishes_it_in_status_json_beside_its_own_view(self):
+        import scheduler  # the listener's /status.json is scheduler.listener_status over status_page.Cached(read_hostcache)
+
+        run = systemctl({**ALL_ACTIVE, "gitmirror": ("loaded", "failed")})
+        hostcache = status_page.Cached(lambda: status_page.read_hostcache(libexec=str(self.libexec), own_config=self.own, run=run))
+        view = status()
+        served = scheduler.listener_status(view, hostcache)
+        self.assertEqual({k: v for k, v in served.items() if k != "hostcache"}, view)
+        self.assertEqual(served["hostcache"]["units"]["gitmirror"], "failed")
+        scheduler.listener_status(view, hostcache)
+        self.assertEqual(len(run.calls), 1)  # read at most once per page refresh
+
+    def test_the_read_asks_systemd_only_and_read_only(self):
+        run = systemctl(ALL_ACTIVE)
+        status_page.read_hostcache(libexec=str(self.libexec), own_config=self.own, run=run)
+        self.assertEqual(run.calls, [["systemctl", "show", "--property=Id,LoadState,ActiveState", "--",
+                                      *(f"ci-hostcache@{name}.service" for name in status_page.HOSTCACHE_UNITS)]])
 
 
 class CachedTests(unittest.TestCase):

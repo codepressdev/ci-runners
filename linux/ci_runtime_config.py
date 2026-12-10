@@ -51,7 +51,11 @@ There are no built-in deployment values: no repository, public URL, route variab
   refused for room, the scheduler starts no VM for a lower-priority repository, its `min_vms` floor excepted.
 
 Every error is a RuntimeConfigError whose `code` names it. The file is only ever read, never rewritten.
-Unknown keys are ignored, as the scheduler and the guard always ignored them.
+Unknown top-level keys are ignored, as the scheduler and the guard always ignored them. An unknown key inside a
+`repositories` entry is refused (`invalid_repository`) by the readers that apply policy, so a typo there never
+passes silently. A reader that needs only the names (the git mirror) reads `lenient=True`: it ignores the
+entries' other keys, known or not, so a config.json newer than its copy of this file cannot take it down;
+`unknown_repository_keys` names what it ignored, for its log.
 
 CLI: `python3 ci_runtime_config.py repository [--config PATH]` prints the primary repository of PATH (default
 $CI_SERVER_CONFIG, else DEFAULT_CONFIG); a missing file is refused (`missing_config`), never answered with a guess.
@@ -164,9 +168,29 @@ def _identity(index, value):
     return ids
 
 
-def repositories(raw):
+def _entry_name(index, value):
+    """owner/name of one `repositories` entry, for a reader that needs only the name: the entry's other keys, known or
+    not and well formed or not, are not judged (the scheduler, which applies them, refuses a bad one itself)."""
+    name = value.get("repository") if isinstance(value, dict) else value
+    if not _valid_repository(name):
+        where = f"repositories[{index}].repository" if isinstance(value, dict) else f"repositories[{index}]"
+        raise RuntimeConfigError("invalid_repository", f"{where} must be owner/name, not {name!r}")
+    return name
+
+
+def unknown_repository_keys(raw):
+    """The keys of `repositories` entries this version does not know, sorted: what a lenient read ignored."""
+    entries = (raw or {}).get("repositories")
+    if not isinstance(entries, list):
+        return []
+    known = set(POLICY_KEYS) | set(IDENTITY_KEYS)
+    return sorted({key for value in entries if isinstance(value, dict) for key in value} - known)
+
+
+def repositories(raw, lenient=False):
     """The configured repositories, the primary first. There is no default: a config without `repositories` is
-    refused (`missing_repositories`), whatever else it names."""
+    refused (`missing_repositories`), whatever else it names. `lenient`: only each entry's name is checked
+    (_entry_name), for a reader that applies no per-repository policy."""
     raw = raw or {}
     has_repo = "repo" in raw
     if "repositories" not in raw:
@@ -177,7 +201,8 @@ def repositories(raw):
     listed = raw["repositories"]
     if not isinstance(listed, list) or not listed:
         raise RuntimeConfigError("invalid_repository", "repositories must be a nonempty list of owner/name")
-    listed = [_entry(index, value)[0] for index, value in enumerate(listed)]
+    name_of = _entry_name if lenient else (lambda index, value: _entry(index, value)[0])
+    listed = [name_of(index, value) for index, value in enumerate(listed)]
     if len(set(listed)) != len(listed):
         raise RuntimeConfigError("invalid_repository", "repositories lists a repository twice")
     if has_repo and raw["repo"] != listed[0]:
@@ -354,9 +379,10 @@ def route_guard(raw):
     return known, variables
 
 
-def git_mirror(raw, listed=None):
-    """{owner/name: upstream URL} the host git mirror serves."""
-    listed = repositories(raw) if listed is None else listed
+def git_mirror(raw, listed=None, lenient=False):
+    """{owner/name: upstream URL} the host git mirror serves. `lenient`: read `repositories` for its names only
+    (repositories), as the mirror does, which applies no per-repository policy."""
+    listed = repositories(raw, lenient=lenient) if listed is None else listed
     section = (raw or {}).get("git_mirror")
     section = {} if section is None else section
     if not isinstance(section, dict):

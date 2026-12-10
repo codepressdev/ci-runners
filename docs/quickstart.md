@@ -204,6 +204,8 @@ ssh -L 8787:127.0.0.1:8787 admin@192.0.2.10
 
 Then open `http://127.0.0.1:8787/status` and push a commit. The job shows as queued, then running in a VM, then finished. `/status.json` is the same view as JSON (`schemas/status.v1.schema.json`).
 
+Below the route guard, a **Host cache** line shows the four `ci-hostcache@` units. A failed unit is a red banner naming it: guests then fetch from GitHub instead, so jobs still run, only slower. A stopped unit, or a git mirror whose copy of `ci_runtime_config.py` differs from the scheduler's, is a warning; re-run `install.sh` (or, as root, `linux/hostcache/install-hostcache.sh`) to bring the copies together. `/status.json` carries the same in its `hostcache` section.
+
 ## Next
 
 - [sizing.md](sizing.md): settings for bigger machines and how many VMs fit.

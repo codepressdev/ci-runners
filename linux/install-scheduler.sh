@@ -55,3 +55,11 @@ systemctl --user daemon-reload
 if (( enable )); then systemctl --user enable ci-server-scheduler.service; fi
 if (( start )); then systemctl --user restart ci-server-scheduler.service; fi
 echo "Installed ci-server-scheduler under $root/sched; started=$start enabled=$enable."
+# The git mirror loads its own copy of ci_runtime_config.py, which root's hostcache/install-hostcache.sh installs. This
+# installer runs as the CI user and cannot replace it (nor restart the mirror's system unit), so it says when the copies
+# differ: a stale copy once refused a newer config.json and kept the mirror down unseen. /status shows it too. The
+# directory is the config's `hostcache_libexec` (ci_names.py); install.sh runs install-hostcache.sh right after this.
+hostcache_libexec=${HOSTCACHE_LIBEXEC:-$(python3 -I "$here/ci_names.py" get hostcache_libexec --config "$config")}
+if [[ -f $hostcache_libexec/ci_runtime_config.py ]] && ! cmp -s "$here/ci_runtime_config.py" "$hostcache_libexec/ci_runtime_config.py"; then
+  echo "warning: the git mirror's $hostcache_libexec/ci_runtime_config.py differs from the one just installed; as root, run: bash $here/hostcache/install-hostcache.sh" >&2
+fi

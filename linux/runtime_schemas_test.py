@@ -21,6 +21,7 @@ import json_schema
 import maintenance_hold
 import route_guard_test
 import scheduler_test
+import status_page
 
 HERE = Path(__file__).resolve().parent
 SCHEMAS = HERE.parent / "schemas"
@@ -110,6 +111,24 @@ class SchedulerDocumentTests(scheduler_test.SchedulerCase, SchemaCase):
         self.assertIn("small", status["admission"]["decision"]["dynamic"]["per_class"])
         self.assertValid("status", status)
         self.assertValid(part("status", "admission"), status["admission"])
+
+    async def test_the_served_status_with_its_hostcache_section_validates(self):
+        # /status.json is scheduler.listener_status: the scheduler's view plus status_page.read_hostcache.
+        view = wire(self.sched.status())
+        failed = {"units": {"gitmirror": "failed", "actions_cache": "active", "cacheproxy": "active", "turbo": "active"},
+                  "config": "same"}
+        for hostcache in (failed, {"units": {name: "not_installed" for name in status_page.HOSTCACHE_UNITS}, "config": None},
+                          {**failed, "config": "differs"}):
+            with self.subTest(hostcache=hostcache):
+                served = wire(scheduler_test.scheduler.listener_status(view, lambda: hostcache))
+                self.assertEqual(served["hostcache"], hostcache)
+                self.assertValid("status", served)
+        # The section is allow-listed: a unit or a state off its lists is refused.
+        for units in ({**failed["units"], "evil": "active"}, {**failed["units"], "turbo": "maintenance"}):
+            with self.subTest(units=units):
+                found = json_schema.errors(schema("status"), {**view, "hostcache": {"units": units, "config": None}})
+                self.assertTrue(found and all(path.startswith("hostcache.units") for path, _message in found), found)
+        self.assertRefused("status", {**view, "hostcache": {**failed, "config": "maybe"}}, "hostcache.config")
 
     async def test_the_status_of_two_repositories_under_a_maintenance_hold_validates(self):
         self.sched = self.make(repositories=(scheduler_test.REPO, "acme/gadgets"))
