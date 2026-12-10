@@ -42,6 +42,7 @@ REFRESH_CLASSES = {
     "memory_busy": "memory stayed short until the window closed; built nothing",
     "fcd_busy": "fcd still held VMs; built nothing",
     "attempts_exhausted": "this commit failed repeatedly; waiting for a newer one",
+    "free_disk_headroom": "the image builder's drive is short of free space after reclaiming builder copies; built nothing",
     "preflight_failed": "preflight failed; nothing built",
     "build_failed": "image or snapshot build failed; serving snapshots unchanged",
     "verify_image_failed": "verify-image failed; nothing installed",
