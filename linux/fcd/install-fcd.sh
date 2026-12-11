@@ -61,6 +61,34 @@ if [[ $image_copy == sparse ]]; then copy_flags=(--reflink=auto --sparse=always)
 for class in ${FCD_SNAPSHOT_CLASSES:-small medium large}; do
   case $class in small | medium | large | fast) ;; *) die "FCD_SNAPSHOT_CLASSES: unknown class $class (small, medium, large, fast)" ;; esac
 done
+# Snapshot classes this install would replace: each must be a real folder of regular files, never a link. A hot swap
+# leaves $root/snapshots/<class> a link into snapshots.gen/<gen>: moving that link to the trash lets fcd's trash purge follow it
+# and delete the generation's files, and over a link to a folder that is gone the final rename fails after fcd stopped.
+# Every class is checked before fcd stops or anything changes, and again just before the stop; replacing a link is not supported
+# yet, so the install is refused. A class already on the same manifest is not replaced, but a link is never
+# called a separate copy. Prints the first refusal and returns 1; prints nothing when there is no snapshot to install.
+snapshot_refusal() {
+  [[ -n ${FCD_SNAPSHOTS_FROM:-} ]] || return 0
+  local class from to odd p
+  for p in "$root" "$root/snapshots" "$root/trash"; do
+    [[ ! -L $p ]] || { echo "$p is a link (to $(readlink -- "$p")); nothing on the snapshot path may be a link"; return 1; }
+  done
+  for class in ${FCD_SNAPSHOT_CLASSES:-small medium large}; do
+    from=$FCD_SNAPSHOTS_FROM/$class
+    to=$root/snapshots/$class
+    [[ -f $from/manifest.json ]] || continue
+    if [[ -L $to ]]; then
+      [[ -f $to/manifest.json ]] && cmp -s -- "$from/manifest.json" "$to/manifest.json" && continue   # not replaced
+      echo "$to is a link to $(readlink -- "$to") ($([[ -e $to ]] && echo 'which exists' || echo 'which is missing')): a hot swap's generation. A link is never moved to the trash; install this build by hot swap, or wait for the reviewed way to replace a link (not built yet)"
+      return 1
+    elif [[ -e $to ]]; then
+      [[ -d $to ]] || { echo "$to is not a folder"; return 1; }
+      odd=$(find "$to" -mindepth 1 ! -type f ! -type d -print -quit 2>&1) || { echo "$to cannot be checked: $odd"; return 1; }
+      [[ -z $odd ]] || { echo "$to holds $odd, which is a link or not a regular file"; return 1; }
+    fi
+  done
+}
+if ! refusal=$(snapshot_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
 for tool in mkfs.xfs xfs_info blkid truncate findmnt lsblk losetup systemd-escape systemd-run systemctl \
   ip iptables iptables-restore ip6tables python3 runuser; do
   command -v "$tool" >/dev/null || die "missing command: $tool"
@@ -190,6 +218,8 @@ real_vms() {
     python3 -I -c 'import json, sys; print(sum(1 for v in json.load(sys.stdin)["vms"] if not v.get("warm")))' 2>/dev/null ||
     echo unknown
 }
+# Again, now that the store is mounted (a store started above shows its snapshots only now) and right before fcd is stopped.
+if ! refusal=$(snapshot_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
 was_active=0 stopped=0 vms=0
 if systemctl is-active --quiet "$fcd_unit"; then
   was_active=1
@@ -266,7 +296,11 @@ if [[ -n ${FCD_SNAPSHOTS_FROM:-} ]]; then
     to=$root/snapshots/$class
     [[ -f $from/manifest.json ]] || { echo "install-fcd: no $class snapshot in $FCD_SNAPSHOTS_FROM; skipping it"; continue; }
     if [[ -f $to/manifest.json ]] && cmp -s -- "$from/manifest.json" "$to/manifest.json"; then
-      echo "install-fcd: $class snapshot already installed (same manifest)"
+      if [[ -L $to ]]; then
+        echo "install-fcd: $class snapshot already installed (same manifest), as a link to $(readlink -- "$to"): not replaced, and it is not a separate copy"
+      else
+        echo "install-fcd: $class snapshot already installed (same manifest)"
+      fi
       continue
     fi
     echo "install-fcd: copying the $class snapshot ($image_copy copy, can take minutes)"
@@ -280,7 +314,14 @@ if [[ -n ${FCD_SNAPSHOTS_FROM:-} ]]; then
       chmod 0444 "$partial/$f"
     done
     # An older copy is set aside for the daemon to delete once it is serving (a swap by rename).
-    [[ -d $to ]] && mv -- "$to" "$root/trash/snapshot-$class.$(date +%s)"
+    # Only a real folder: a link is never moved there (fcd's purge would follow it). The checks above refused one; this is the last guard.
+    if [[ -L $to ]]; then
+      die "$to became a link after it was checked; it was not moved. fcd is stopped and is left stopped: do not start it without a reviewed plan"
+    elif [[ -d $to ]]; then
+      mv -T -- "$to" "$root/trash/snapshot-$class.$(date +%s)"
+    elif [[ -e $to ]]; then
+      die "$to is not a folder; it was not moved. fcd is stopped and is left stopped: do not start it without a reviewed plan"
+    fi
     mv -- "$partial" "$to"
     sync -f -- "$to/manifest.json" # the snapshot files are not ephemeral either (see the golden image above)
     echo "install-fcd: $class snapshot installed; data extents: memory $(data_extents "$to/memory"), disk $(data_extents "$to/disk.ext4")"

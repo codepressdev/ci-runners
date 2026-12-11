@@ -6,12 +6,15 @@ to temporary files. The whole install flow runs with fake host commands on PATH.
 
 import json
 import os
+import importlib.util
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 
 
@@ -407,6 +410,159 @@ exec /usr/bin/install "${args[@]}"
         self.assertEqual((self.root / "snapshots/fast/manifest.json").read_text(), "fast manifest.json")
         self.assertIn("install-fcd: fast snapshot installed", result.stdout)
 
+
+    # ---- a live snapshot class that is a link (what a hot swap leaves) is never moved to the trash
+    def snapshot_source(self, classes=("small", "medium", "large"), label="new"):
+        source = self.host / "build/snapshots"
+        for klass in classes:
+            (source / klass).mkdir(parents=True, exist_ok=True)
+            for name in ("vmstate", "memory", "disk.ext4", "manifest.json"):
+                (source / klass / name).write_text("%s %s %s" % (label, klass, name))
+        return source
+
+    def live_class(self, klass, label="old"):
+        folder = self.root / "snapshots" / klass
+        folder.mkdir(parents=True)
+        for name in ("vmstate", "memory", "disk.ext4", "manifest.json"):
+            (folder / name).write_text("%s %s %s" % (label, klass, name))
+        return folder
+
+    def hot_swapped(self, klass, missing=False, label="old"):
+        """snapshots/<class> as a hot swap leaves it: a link into snapshots.gen/<gen>/<class>, whose folder may be gone."""
+        generation = self.root / "snapshots.gen/20261203-4" / klass
+        generation.parent.mkdir(parents=True, exist_ok=True)
+        if not missing:
+            generation.mkdir()
+            for name in ("vmstate", "memory", "disk.ext4", "manifest.json"):
+                (generation / name).write_text("%s %s %s" % (label, klass, name))
+        (self.root / "snapshots").mkdir(parents=True, exist_ok=True)
+        (self.root / "snapshots" / klass).symlink_to(generation)
+        return generation
+
+    def store_tree(self):
+        out = {}
+        for directory, dirs, files in os.walk(self.root):
+            for name in dirs + files:
+                full = os.path.join(directory, name)
+                out[os.path.relpath(full, self.root)] = (os.readlink(full) if os.path.islink(full)
+                                                         else None if os.path.isdir(full) else Path(full).read_bytes())
+        return out
+
+    def purge_the_trash(self):
+        """fcd's own purge (SystemHost._purge, unchanged here) on every trash entry, as its next start does."""
+        spec = importlib.util.spec_from_file_location("fcd_purge_for_install_test", HERE / "fcd.py")
+        fcd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fcd)
+        host = types.SimpleNamespace(purge_stop=threading.Event())
+        for entry in sorted((self.root / "trash").iterdir()) if (self.root / "trash").is_dir() else []:
+            try:
+                fcd.SystemHost._purge(host, entry)
+            except OSError:
+                pass
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
+    def test_a_live_link_is_refused_before_fcd_stops_or_anything_changes(self):
+        for missing in (False, True):
+            for mounted in ("", "/dev/sda1"):
+                with self.subTest(target_missing=missing, mounted=bool(mounted)):
+                    shutil.rmtree(self.root, ignore_errors=True)
+                    self.calls.write_text("")
+                    source = self.snapshot_source()
+                    self.live_class("small")
+                    generation = self.hot_swapped("medium", missing=missing)
+                    self.live_class("large")
+                    before = self.store_tree()
+                    result = self.run_install(FAKE_SOURCE=mounted, FCD_SNAPSHOTS_FROM=str(source))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("snapshots/medium is a link to %s (%s)" % (generation, "which is missing" if missing else "which exists"), result.stderr)
+                    self.assertIn("refused before fcd stopped or anything changed", result.stderr)
+                    self.assertEqual(self.calls.read_text(), "", "no systemctl, mount, format or sync ran")
+                    self.assertEqual(self.store_tree(), before, "nothing in the store changed, nothing went to the trash")
+                    self.assertFalse(self.volume.exists())
+                    if missing:
+                        # the missing target comes back later: nothing in the trash can reach it
+                        generation.mkdir(parents=True)
+                        (generation / "memory").write_text("came back")
+                    self.purge_the_trash()
+                    self.assertEqual(sorted(os.listdir(generation)), ["memory"] if missing else ["disk.ext4", "manifest.json", "memory", "vmstate"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
+    def test_links_inside_a_class_or_on_the_snapshot_path_are_refused(self):
+        def inner_link():
+            self.live_class("small").joinpath("extra").symlink_to("/etc/passwd")
+
+        def snapshots_link():
+            elsewhere = self.host / "elsewhere"
+            elsewhere.mkdir()
+            self.root.mkdir(parents=True)
+            (self.root / "snapshots").symlink_to(elsewhere)
+
+        for name, arrange, expect in (("a link inside a class", inner_link, "which is a link or not a regular file"),
+                                      ("the snapshots folder is a link", snapshots_link, "nothing on the snapshot path may be a link")):
+            with self.subTest(name):
+                shutil.rmtree(self.root, ignore_errors=True)
+                shutil.rmtree(self.host / "elsewhere", ignore_errors=True)
+                self.calls.write_text("")
+                source = self.snapshot_source()
+                arrange()
+                result = self.run_install(FAKE_SOURCE="", FCD_SNAPSHOTS_FROM=str(source))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expect, result.stderr)
+                self.assertEqual(self.calls.read_text(), "")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
+    def test_a_link_on_the_same_manifest_is_not_replaced_and_not_called_a_copy(self):
+        source = self.snapshot_source(classes=("small",))
+        generation = self.hot_swapped("small", label="new")
+        result = self.run_install(FAKE_SOURCE="", FCD_SNAPSHOTS_FROM=str(source), FCD_SNAPSHOT_CLASSES="small")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("small snapshot already installed (same manifest), as a link to %s: not replaced, and it is not a separate copy" % generation, result.stdout)
+        self.assertTrue((self.root / "snapshots/small").is_symlink())
+        self.assertEqual(os.listdir(self.root / "trash"), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
+    def test_a_real_folder_is_still_replaced_and_set_aside_as_a_folder(self):
+        source = self.snapshot_source(classes=("small",))
+        self.live_class("small")
+        result = self.run_install(FAKE_SOURCE="", FCD_SNAPSHOTS_FROM=str(source), FCD_SNAPSHOT_CLASSES="small")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "snapshots/small/manifest.json").read_text(), "new small manifest.json")
+        trashed = list((self.root / "trash").iterdir())
+        self.assertEqual(len(trashed), 1)
+        self.assertTrue(trashed[0].is_dir() and not trashed[0].is_symlink())
+        self.assertEqual((trashed[0] / "manifest.json").read_text(), "old small manifest.json")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
+    def test_a_class_that_becomes_a_link_after_the_checks_is_refused_and_never_trashed(self):
+        # Between the first check and the one before the stop (xfs_info runs between them), and after both (the copy's chmod).
+        for shim, expect in (("xfs_info", "refused before fcd stopped or anything changed"),
+                             ("chmod", "became a link after it was checked; it was not moved. fcd is stopped and is left stopped")):
+            with self.subTest(changed_during=shim):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.calls.write_text("")
+                source = self.snapshot_source(classes=("small",))
+                self.live_class("small")
+                generation = self.root / "snapshots.gen/g/small"
+                body = '''
+if [[ ! -e $FAKE_ONCE ]]; then : >"$FAKE_ONCE"; mkdir -p "%(parent)s"; mv -T "%(live)s" "%(gen)s"; ln -s "%(gen)s" "%(live)s"; fi
+''' % {"parent": generation.parent, "gen": generation, "live": self.root / "snapshots/small"}
+                once = self.host / ("once-" + shim)
+                original = (self.bin / shim).read_text() if (self.bin / shim).exists() else None
+                self.shim(shim, body + ('echo "reflink=$FAKE_REFLINK"' if shim == "xfs_info" else 'exec /bin/chmod "$@"'))
+                try:
+                    result = self.run_install(FAKE_SOURCE="", FCD_SNAPSHOTS_FROM=str(source), FCD_SNAPSHOT_CLASSES="small", FAKE_ONCE=str(once))
+                finally:
+                    if original is not None:
+                        (self.bin / shim).write_text(original)
+                    else:
+                        (self.bin / shim).unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expect, result.stderr)
+                self.assertTrue((self.root / "snapshots/small").is_symlink())
+                self.assertEqual(os.listdir(self.root / "trash") if (self.root / "trash").exists() else [], [])
+                self.assertNotRegex(self.calls.read_text(), r"systemctl start \S*fcd\.service", "fcd is not started")
+                self.purge_the_trash()
+                self.assertEqual(sorted(os.listdir(generation)), ["disk.ext4", "manifest.json", "memory", "vmstate"])
 
     def portable_image_copy(self):
         """The rootfs copy's GNU-only cp, stat and numfmt calls, as plain copies: the copy path runs on any host."""
