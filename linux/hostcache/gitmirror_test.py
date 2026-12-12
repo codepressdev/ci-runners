@@ -112,6 +112,106 @@ class MirrorCase(unittest.TestCase):
         git(client, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "origin", merge)
         self.assertEqual(git(client, "rev-parse", "FETCH_HEAD").stdout.strip(), merge)
 
+    def test_stale_miss_after_the_previous_owner_finished(self):
+        name = "owner/repo"
+        # Reuse a bare mirror made before these pull request commits existed.
+        git(self.tmp.name, "clone", "--bare", "--quiet", str(self.upstream), self.mirror.path(name))
+        present = git(self.work, "rev-parse", "HEAD").stdout.strip()
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                first = self.commit("first %s" % partial)
+                last = self.commit("last") if partial else first
+                git(self.work, "push", "--quiet", "origin", "HEAD:refs/pull/7/merge")
+                wanted = [present, last, first, last]
+                missing = self.mirror.missing
+                observed = []
+
+                def after_read(repo, oids):
+                    absent = missing(repo, oids)
+                    observed.append(oids)
+                    if len(observed) == 1:
+                        # Finish another caller between the optimistic read and claiming the key.
+                        self.assertEqual(absent, sorted({first, last}))
+                        self.mirror.ensure_objects(name, [first])
+                        self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
+                    return absent
+
+                with mock.patch.object(self.mirror, "missing", after_read), \
+                        mock.patch.object(self.mirror, "run", wraps=self.mirror.run) as run, \
+                        mock.patch.object(gitmirror, "log") as logged:
+                    self.mirror.ensure_objects(name, wanted)
+                    self.mirror.ensure_objects(name, wanted)  # now entirely present
+                expected = [first, last] if partial else [first]
+                fetches = [args[0] for args, _ in run.call_args_list if "fetch" in args[0]]
+                self.assertEqual(len(fetches), len(expected))
+                self.assertEqual([cmd[cmd.index("origin") + 1:] for cmd in fetches],
+                                 [["+%s:%s%s" % (oid, gitmirror.ANCHOR_PREFIX, oid)] for oid in expected])
+                counts = [fields["count"] for args, fields in logged.call_args_list if args[0] == "mirror_fetched_objects"]
+                self.assertEqual(counts, [1] * len(expected))
+                self.assertEqual(observed[-2:], [sorted({first, last}), sorted(set(wanted))])
+                self.assertEqual(missing(name, wanted), [])
+                for oid in expected:
+                    self.assertEqual(git(self.mirror.path(name), "rev-parse", gitmirror.ANCHOR_PREFIX + oid).stdout.strip(), oid)
+                self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
+
+    def test_follower_joins_during_owner_recheck(self):
+        name = "owner/repo"
+        missing = self.mirror.missing
+        run = self.mirror.run
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                wanted = self.commit("wanted")
+                newer = self.commit("newer")
+                git(self.work, "push", "--quiet", "origin", "HEAD:refs/pull/8/merge")
+                joined = threading.Event()
+                key = ("objects", name, (wanted,))
+                follower = concurrent.futures.Future()
+
+                def follow():
+                    try:
+                        follower.set_result(self.mirror.ensure_objects(name, [wanted]))
+                    except BaseException as error:
+                        follower.set_exception(error)
+
+                def recheck(argv, **kwargs):
+                    if ("cat-file" in argv and kwargs["input"] == (wanted + "\n").encode()
+                            and key in self.mirror.inflight and threading.current_thread() is not thread):
+                        pending = self.mirror.inflight[key]
+                        result = pending.result
+
+                        def wait():
+                            joined.set()
+                            return result()
+
+                        with mock.patch.object(pending, "result", wait):
+                            thread.start()
+                            self.assertTrue(joined.wait(30))
+                        if fail:
+                            argv[argv.index("--git-dir") + 1] = str(Path(self.tmp.name) / "missing.git")
+                            return run(argv, **kwargs)
+                        # An independent key can finish during this check and bring in its parent.
+                        self.mirror.ensure_objects(name, [newer])
+                    return run(argv, **kwargs)
+
+                thread = threading.Thread(target=follow, daemon=True)
+                with mock.patch.object(self.mirror, "run", recheck):
+                    failure = None
+                    if fail:
+                        with self.assertRaisesRegex(gitmirror.MirrorError, "cat-file") as caught:
+                            self.mirror.ensure_objects(name, [wanted])
+                        failure = caught.exception
+                    else:
+                        self.mirror.ensure_objects(name, [wanted])
+                    self.assertTrue(joined.is_set())
+                    thread.join(30)
+                    self.assertFalse(thread.is_alive())
+                    self.assertIs(follower.exception(timeout=0), failure)
+                self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
+                if fail:
+                    self.assertEqual(missing(name, [wanted]), [wanted])
+                    self.mirror.ensure_objects(name, [wanted])
+                self.assertEqual(missing(name, [wanted]), [])
+
     def concurrent_fetches_by_id(self, callers, fetch_result=None):
         """`callers` threads ask for one commit the mirror lacks while the first one's `git fetch` by id is held open
         until the others have joined it. Returns (fetches by id run, one result per caller: None or the exception)."""
@@ -193,6 +293,11 @@ class MirrorCase(unittest.TestCase):
         self.assertTrue(all("fetch by id failed" in str(result) for result in results), results)
         self.assertEqual(self.mirror.waiting, {})
         self.assertEqual(self.mirror.missing("owner/repo", [merge]), [merge])
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(result is results[0] for result in results))
+        self.mirror.ensure_objects("owner/repo", [merge])
+        self.assertEqual(self.mirror.missing("owner/repo", [merge]), [])
+        self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
 
     def test_blobless_depth_two_fetch_like_ci(self):
         self.commit("two")

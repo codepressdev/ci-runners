@@ -548,6 +548,8 @@ class Mirror:
         if not oids:
             return []
         code, out, _ = self._git(name, "cat-file", "--batch-check", input=("\n".join(oids) + "\n").encode())
+        if code:
+            raise MirrorError("cat-file failed while checking mirror objects")
         return [line.split()[0].decode() for line in out.splitlines() if line.endswith(b" missing")]
 
     def ensure_objects(self, name, oids):
@@ -568,8 +570,13 @@ class Mirror:
         if not owner:
             pending.result()  # the owner's failure is ours too; the owner always settles it, so this never hangs
             return
-        started = self.clock()
         try:
+            # Another owner may have filled the mirror and left inflight since our first check.
+            absent = self.missing(name, absent)
+            if not absent:
+                pending.set_result(None)
+                return
+            started = self.clock()
             # Anchoring refs keep the objects reachable, so a repack never prunes them.
             refspecs = ["+%s:%s%s" % (oid, ANCHOR_PREFIX, oid) for oid in absent]
             code, _, err = self._git(name, "fetch", "--quiet", "--no-tags", "origin", *refspecs, auth=True)
