@@ -174,6 +174,14 @@ class BuildPlanTests(Scratch):
                             for row in plan["downloads"]))
         self.assertFalse((self.root / "work").exists(), "a dry run writes nothing")
 
+    def test_work_keeps_downloads_config_and_build_under_the_same_absolute_directory(self):
+        work = self.root / "store" / "images" / "candidate"
+        plan = build_image.build(build_args(work), fetch=self.no_fetch)
+        self.assertEqual(plan["writes"], {"config": str(work / "config.json"), "build": str(work / "build")})
+        self.assertTrue(all(Path(row["file"]).is_relative_to(work / "downloads") for row in plan["downloads"]))
+        with self.assertRaisesRegex(RuntimeError, "absolute_work_directory_required"):
+            build_image.build(build_args("relative"), fetch=self.no_fetch)
+
     def test_a_profile_naming_a_missing_input_stops_before_any_download_and_names_it(self):
         profile = write_profile(self.root / "p", inputs=["present.txt", "missing.txt"])
         (profile / "present.txt").write_text("SIMULATED")
