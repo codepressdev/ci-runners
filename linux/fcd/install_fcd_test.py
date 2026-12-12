@@ -4,6 +4,8 @@ Only the root/hardware prerequisite predicates and hardcoded host paths are mapp
 to temporary files. The whole install flow runs with fake host commands on PATH.
 """
 
+import contextlib
+import io
 import json
 import os
 import importlib.util
@@ -14,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import unittest
 
 
@@ -449,16 +450,12 @@ exec /usr/bin/install "${args[@]}"
         return out
 
     def purge_the_trash(self):
-        """fcd's own purge (SystemHost._purge, unchanged here) on every trash entry, as its next start does."""
+        """fcd's own purge of the trash, as its next start runs it."""
         spec = importlib.util.spec_from_file_location("fcd_purge_for_install_test", HERE / "fcd.py")
         fcd = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fcd)
-        host = types.SimpleNamespace(purge_stop=threading.Event())
-        for entry in sorted((self.root / "trash").iterdir()) if (self.root / "trash").is_dir() else []:
-            try:
-                fcd.SystemHost._purge(host, entry)
-            except OSError:
-                pass
+        with contextlib.redirect_stderr(io.StringIO()):
+            fcd.purge_trash_dir(self.root, threading.Event())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "the snapshot copy uses GNU cp and stat")
     def test_a_live_link_is_refused_before_fcd_stops_or_anything_changes(self):

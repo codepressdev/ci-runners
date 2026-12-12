@@ -31,6 +31,7 @@ import concurrent.futures
 import contextlib
 import ctypes
 import dataclasses
+import errno
 import fcntl
 import grp
 import hashlib
@@ -1227,6 +1228,239 @@ def ficlone(src, dst, mode=0o600):
         os.close(src_fd)
 
 
+# ---------------------------------------------------------------- the trash
+# sweep sets old VM folders, shards and spares aside in <root>/trash by rename; purge_trash_dir
+# deletes them later. Neither ever follows a link: the trash is opened from the root with
+# O_NOFOLLOW, everything below it is reached relative to an open folder, and only unlinkat and
+# rmdir(AT_REMOVEDIR) relative to that folder remove anything. A folder on another mount, a device,
+# an unknown type, or anything that changed between its check and its use is left and reported.
+
+TRASH = "trash"
+TRASH_DEPTH = 64  # deeper folders are left: every level holds one open descriptor
+TRASH_LOG_ITEMS = 50  # left or failed items logged by name per purge; the rest are counted
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+RENAME_NOREPLACE = 1
+
+
+class TrashUnsafe(Exception):
+    """The trash folder is missing a check (a link, not a folder, wrong owner or mode, another mount)."""
+
+
+def mount_id(fd):
+    """The mount an open descriptor is on (`mnt_id` in /proc/self/fdinfo), or None when it cannot be read."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key == "mnt_id":
+                    return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def rename_noreplace(src_dir_fd, src, dst_dir_fd, dst):
+    """renameat2(RENAME_NOREPLACE): moves the name itself (never through a link in it) and never
+    replaces an existing destination."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.renameat2
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if call(src_dir_fd, os.fsencode(src), dst_dir_fd, os.fsencode(dst), RENAME_NOREPLACE):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def open_trash(root, create):
+    """(descriptor, mount id) of <root>/trash, opened without following a link, owned by this
+    user, not writable by group or others, and on the root's own mount. FileNotFoundError when it
+    does not exist and create is false; TrashUnsafe for any failed check. The caller closes it."""
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(TRASH, 0o700, dir_fd=root_fd)
+        try:
+            fd = os.open(TRASH, DIR_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as e:  # ENOTDIR (or ELOOP): a link or not a folder
+            raise TrashUnsafe("not_a_folder:" + errno.errorcode.get(e.errno, str(e.errno))) from None
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != os.geteuid():
+                raise TrashUnsafe("owner:%d" % st.st_uid)
+            if st.st_mode & 0o022:
+                raise TrashUnsafe("mode:%o" % stat.S_IMODE(st.st_mode))
+            trash_mount, root_mount = mount_id(fd), mount_id(root_fd)
+            if trash_mount is None or root_mount is None:
+                raise TrashUnsafe("mount_unknown")
+            if trash_mount != root_mount:
+                raise TrashUnsafe("mount_point")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, trash_mount
+    finally:
+        os.close(root_fd)
+
+
+class TrashPurge:
+    """One purge of the trash: what it removed, left, failed on or did not reach, and why."""
+
+    class Stopped(Exception):
+        pass
+
+    def __init__(self, stop):
+        self.stop = stop
+        self.trees = self.removed = self.not_reached = 0
+        self.left, self.failed = [], []  # (path inside the trash, reason)
+        self.links = []  # top-level links removed, by their own name
+        self.error = None  # why the purge could not start or list the trash
+
+    @property
+    def complete(self):
+        return not (self.error or self.left or self.failed or self.not_reached)
+
+    def summary(self):
+        return {
+            "trees": self.trees,
+            "removed": self.removed,
+            "left": len(self.left),
+            "failed": len(self.failed),
+            "not_reached": self.not_reached,
+            "complete": self.complete,
+            **({"error": self.error} if self.error else {}),
+        }
+
+    def run(self, root):
+        try:
+            trash_fd, self.mount = open_trash(root, create=False)
+        except FileNotFoundError:
+            return self
+        except (TrashUnsafe, OSError) as e:
+            self.error = "trash_unsafe:" + (str(e) if isinstance(e, TrashUnsafe) else _errname(e))
+            log("trash_unsafe", reason=self.error)
+            return self
+        try:
+            try:
+                names = sorted(os.listdir(trash_fd))
+            except OSError as e:
+                self.error = "list_failed:" + _errname(e)
+                return self
+            for i, name in enumerate(names):
+                try:
+                    if self.remove(trash_fd, name, name, 0):
+                        self.trees += 1
+                except self.Stopped:
+                    self.not_reached = len(names) - i
+                    break
+        finally:
+            os.close(trash_fd)
+            for kind, items in (("trash_left", self.left), ("trash_purge_failed", self.failed)):
+                for path, reason in items[:TRASH_LOG_ITEMS]:
+                    log(kind, path=path, reason=reason)
+                if len(items) > TRASH_LOG_ITEMS:
+                    log(kind + "_more", count=len(items) - TRASH_LOG_ITEMS)
+        return self
+
+    def remove(self, dir_fd, name, path, depth):
+        """Remove `name` in the open folder `dir_fd`; True once it is gone. Raises Stopped on shutdown."""
+        if self.stop.is_set():
+            raise self.Stopped()
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except OSError as e:
+            self.failed.append((path, "stat:" + _errname(e)))
+            return False
+        mode = st.st_mode
+        if stat.S_ISDIR(mode):
+            if not self.empty(dir_fd, name, path, depth, st):
+                return False
+            remove = lambda: os.rmdir(name, dir_fd=dir_fd)  # noqa: E731
+        elif stat.S_ISLNK(mode) or stat.S_ISREG(mode) or stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode):
+            # unlinkat removes the name only: it never follows a link and refuses a folder
+            remove = lambda: os.unlink(name, dir_fd=dir_fd)  # noqa: E731
+        else:
+            self.left.append((path, "type:%o" % stat.S_IFMT(mode)))
+            return False
+        try:
+            remove()
+        except FileNotFoundError:
+            return True
+        except OSError as e:
+            self.failed.append((path, _errname(e)))
+            return False
+        self.removed += 1
+        if depth == 0 and stat.S_ISLNK(mode):
+            self.links.append(name)
+            log("trash_link_removed", name=name)
+        return True
+
+    def empty(self, dir_fd, name, path, depth, st):
+        """Empty the folder `name`, opened without following a link, if it is the folder that was
+        checked and on the trash's own mount. True when everything in it is gone."""
+        if depth >= TRASH_DEPTH:
+            self.left.append((path, "too_deep"))
+            return False
+        try:
+            fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return True
+        except OSError as e:  # ELOOP or ENOTDIR: replaced since it was checked
+            self.left.append((path, "open:" + _errname(e)))
+            return False
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                self.left.append((path, "replaced"))
+                return False
+            mount = mount_id(fd)
+            if mount is None:
+                self.left.append((path, "mount_unknown"))
+                return False
+            if mount != self.mount:
+                self.left.append((path, "mount_point"))
+                return False
+            try:
+                children = sorted(os.listdir(fd))
+            except OSError as e:
+                self.failed.append((path, "list:" + _errname(e)))
+                return False
+            clean = True
+            for child in children:
+                clean = self.remove(fd, child, path + "/" + child, depth + 1) and clean
+            return clean
+        finally:
+            os.close(fd)
+
+
+def _errname(e):
+    return errno.errorcode.get(e.errno, str(e.errno)) if isinstance(e, OSError) else type(e).__name__
+
+
+def fresh_dir(parent, name, mode):
+    """A new, empty folder parent/name, never one that already exists (a path sweep could not set
+    aside, or a link). Uses parent/name.<hex> instead when name is still taken, and logs it."""
+    path = Path(parent) / name
+    try:
+        os.mkdir(path, mode)
+        return path
+    except FileExistsError:
+        pass
+    fresh = path.with_name(f"{name}.{uuid.uuid4().hex}")
+    os.mkdir(fresh, mode)
+    log("fresh_dir", taken=str(path), using=fresh.name)
+    return fresh
+
+
+def purge_trash_dir(root, stop):
+    """Delete what sweep set aside in <root>/trash, one item at a time, giving up between names
+    when `stop` is set. Never follows a link; returns the TrashPurge with its counts."""
+    return TrashPurge(stop).run(root)
+
+
 def render_firewall(slots, denied, pool_networks, host_service=None):
     """iptables-restore input for the static pool rules (one chain set for every slot).
 
@@ -1312,6 +1546,7 @@ class SystemHost:
         self.purger = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fcd-purge")
         self.purge_stop = threading.Event()
         self.verify_task = self.purge_task = None
+        self.spare_dir = cfg.root / "spare"  # _make_shards makes it new on every start
         # Standby VMMs per class (VM objects with no slot yet) and the background work around them.
         self.standby = {k: collections.deque() for k in CLASSES}
         self.background = set()
@@ -1560,8 +1795,13 @@ class SystemHost:
             for entry in vms.iterdir():
                 if HEX32.fullmatch(entry.name):
                     self._trash(entry)
-        self._trash(c.root / "images" / c.image / "shards")
-        self._trash(c.root / "spare")
+        # A fixed name the trash left in place is never used again: _make_shards then makes a
+        # fresh, uniquely named folder (shards.<hex>, spare.<hex>), which the next sweep sets aside too.
+        for parent, name in ((c.root / "images" / c.image, "shards"), (c.root, "spare")):
+            for entry in sorted(parent.glob(name + ".*")) if parent.is_dir() else []:
+                if HEX32.fullmatch(entry.name[len(name) + 1 :]):
+                    self._trash(entry)
+            self._trash(parent / name)
         # Whatever scratch the stopped VMs left in RAM, whether or not scratch is on now: a rollback to
         # FCD_SCRATCH=0 must not leave gigabytes behind in a tmpfs nobody sweeps any more.
         with self.scratch_lock:
@@ -1579,45 +1819,50 @@ class SystemHost:
             raise HostError("sweep_incomplete:" + ",".join(left))
 
     def _trash(self, path):
-        """Move a tree out of the way at once; a failed rename deletes it instead."""
+        """Move a tree (or a link, as a link) into the trash at once, by name, without following
+        it. Returns "moved", "gone" (it was not there), "left" (still in place: the trash failed a
+        check or the rename failed) or "unknown" (it came back). Never deletes anything itself:
+        a caller never reuses a path that was left or unknown."""
         path = Path(path)
         if not os.path.lexists(path):
-            return
-        trash = self.cfg.root / "trash"
-        trash.mkdir(mode=0o700, exist_ok=True)
+            return "gone"
+        reason = None
         try:
-            os.rename(path, trash / f"{path.name}.{uuid.uuid4().hex}")
-        except OSError:
-            shutil.rmtree(path, ignore_errors=True)
-
-    def _purge(self, path):
-        """Delete one set-aside tree a file at a time, giving up between files on shutdown."""
-        for directory, dirs, files in os.walk(path, topdown=False):
-            for name in files:
-                if self.purge_stop.is_set():
-                    return False
-                os.unlink(os.path.join(directory, name))
-            for name in dirs:
-                full = os.path.join(directory, name)
-                (os.unlink if os.path.islink(full) else os.rmdir)(full)
-        os.rmdir(path)
-        return True
+            trash_fd, _ = open_trash(self.cfg.root, create=True)
+        except TrashUnsafe as e:
+            reason = "trash_unsafe:" + str(e)
+        except OSError as e:
+            reason = "trash_unsafe:" + _errname(e)
+        else:
+            try:
+                parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    rename_noreplace(parent_fd, path.name, trash_fd, f"{path.name}.{uuid.uuid4().hex}")
+                finally:
+                    os.close(parent_fd)
+                return "moved"
+            except FileNotFoundError:
+                if not os.path.lexists(path):
+                    return "gone"
+                reason = "came_back"
+            except OSError as e:
+                reason = "rename:" + _errname(e)
+            finally:
+                os.close(trash_fd)
+        result = "unknown" if reason == "came_back" else "left"
+        log("trash_" + result, path=str(path), reason=reason)
+        return result
 
     async def purge_trash(self):
-        """Delete what sweep set aside, one tree at a time on its own thread. Called once
-        the daemon serves; whatever shutdown interrupts is finished by the next start."""
-        trash = self.cfg.root / "trash"
-        t0, trees = time.monotonic(), 0
-        loop = asyncio.get_running_loop()
-        for entry in sorted(trash.iterdir()) if trash.is_dir() else []:
-            try:
-                if not await loop.run_in_executor(self.purger, self._purge, entry):
-                    break
-                trees += 1
-            except OSError as e:
-                log("trash_purge_failed", path=entry.name, error=str(e)[:200])
-        log("trash_purged", trees=trees, seconds=round(time.monotonic() - t0, 1))
-        return trees
+        """Delete what sweep set aside, one item at a time on the purge thread, which owns every
+        descriptor it opens. Called once the daemon serves; whatever shutdown interrupts is
+        finished by the next start. Returns how many top-level items were removed whole."""
+        t0 = time.monotonic()
+        purge = await asyncio.get_running_loop().run_in_executor(
+            self.purger, purge_trash_dir, self.cfg.root, self.purge_stop
+        )
+        log("trash_purged", **purge.summary(), seconds=round(time.monotonic() - t0, 1))
+        return purge.trees
 
     async def close(self):
         """Stop background work that outlives requests (not the VMs: shutdown destroys those)."""
@@ -1738,9 +1983,8 @@ class SystemHost:
         """Source files for clones. XFS locks a reflink's source inode, so one
         golden image would serialize every create; clones fan out over N copies.
         The time of each is logged: it scales with the golden image's extent count."""
-        shard_dir = self.image_dir / "shards"
-        shard_dir.mkdir(mode=0o755)
-        (self.cfg.root / "spare").mkdir(mode=0o700, exist_ok=True)
+        shard_dir = fresh_dir(self.image_dir, "shards", 0o755)
+        self.spare_dir = fresh_dir(self.cfg.root, "spare", 0o700)
         self.shards, took = [], []
         for k in range(self.cfg.image_shards):
             shard = shard_dir / f"{k:02d}.ext4"
@@ -1764,7 +2008,7 @@ class SystemHost:
 
     def _make_spare(self):
         n, self._spare_n = self._spare_n, self._spare_n + 1
-        path = self.cfg.root / "spare" / f"{os.getpid()}-{n}.ext4"
+        path = self.spare_dir / f"{os.getpid()}-{n}.ext4"
         ficlone(self.shards[n % len(self.shards)], path, 0o600)
         self.spare.append(path)
 
@@ -3028,7 +3272,7 @@ class SystemHost:
 
     def _make_restore_spare(self, snapshot):
         n, self._spare_n = self._spare_n, self._spare_n + 1
-        target = self.cfg.root / "spare" / f"{os.getpid()}-{n}-{snapshot.klass}"
+        target = self.spare_dir / f"{os.getpid()}-{n}-{snapshot.klass}"
         try:
             self._make_restore_files(snapshot, target)
         except HostError as e:

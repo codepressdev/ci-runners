@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import ipaddress
 import json
+import re
 import os
 from pathlib import Path
 import shlex
@@ -4357,14 +4358,16 @@ class TrashTest(SystemHostTest):
         self.assertFalse((self.cfg.root / "trash").exists())
         self.assertEqual(await self.host.purge_trash(), 0)
 
-    async def test_a_rename_that_fails_deletes_the_tree_instead(self):
+    async def test_a_rename_that_fails_leaves_the_tree_and_never_deletes_it(self):
         (self.cfg.root / "spare").mkdir()
         (self.cfg.root / "spare" / "x").write_text("x")
         with patch.object(
-            fcd.os, "rename", side_effect=OSError(errno.EXDEV, "cross-device")
+            fcd, "rename_noreplace", side_effect=OSError(errno.EXDEV, "cross-device")
+        ), patch.object(
+            fcd.shutil, "rmtree", side_effect=AssertionError("deleted inline")
         ):
-            self.host._trash(self.cfg.root / "spare")
-        self.assertFalse((self.cfg.root / "spare").exists())
+            self.assertEqual(self.host._trash(self.cfg.root / "spare"), "left")
+        self.assertEqual((self.cfg.root / "spare" / "x").read_text(), "x")
 
     async def test_the_purge_stops_between_files_on_shutdown(self):
         tree = self.cfg.root / "trash" / ("b" * 32 + ".x")
@@ -4393,15 +4396,358 @@ class TrashTest(SystemHostTest):
     async def test_one_unremovable_tree_does_not_stop_the_rest(self):
         for name in ("d", "e"):
             (self.cfg.root / "trash" / (name * 32 + ".z")).mkdir(parents=True)
-        real = self.host._purge
+        real = os.rmdir
 
-        def flaky(path):
-            if path.name.startswith("d"):
+        def flaky(path, *a, **k):
+            if str(path).startswith("d"):
                 raise OSError(errno.EBUSY, "busy")
+            return real(path, *a, **k)
+
+        with patch.object(fcd.os, "rmdir", flaky):
+            self.assertEqual(await self.host.purge_trash(), 1)
+
+
+class TrashNoFollowTest(SystemHostTest):
+    """The purge and _trash never follow a link, never cross a mount, and leave and report anything unclear."""
+
+    def setUp(self):
+        super().setUp()
+        self.logs = []
+        patcher = patch.object(fcd, "log", lambda event, **f: self.logs.append((event, f)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.trash = self.cfg.root / "trash"
+        self.trash.mkdir(mode=0o700)
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        for name in ("a", "b"):
+            (self.outside / name).write_text("keep " + name)
+        (self.outside / "sub").mkdir()
+        (self.outside / "sub" / "c").write_text("keep c")
+
+    def tree(self, path):
+        out = {}
+        for directory, dirs, files in os.walk(path):
+            for name in dirs + files:
+                full = os.path.join(directory, name)
+                st = os.lstat(full)
+                out[os.path.relpath(full, path)] = (
+                    os.readlink(full) if stat.S_ISLNK(st.st_mode)
+                    else None if stat.S_ISDIR(st.st_mode)
+                    else (Path(full).read_bytes(), stat.S_IMODE(st.st_mode)),
+                )
+        return out
+
+    def purge(self):
+        return fcd.purge_trash_dir(self.cfg.root, threading.Event())
+
+    def events(self, name):
+        return [f for e, f in self.logs if e == name]
+
+    def open_fds(self):
+        return sorted(os.listdir("/proc/self/fd"))
+
+    async def test_a_top_level_link_to_a_full_folder_removes_only_the_link(self):
+        before = self.tree(self.outside)
+        (self.trash / ("f" * 32 + ".1")).symlink_to(self.outside)
+        self.assertEqual(await self.host.purge_trash(), 1)
+        self.assertEqual(os.listdir(self.trash), [])
+        self.assertEqual(self.tree(self.outside), before)
+        self.assertEqual(self.events("trash_link_removed"), [{"name": "f" * 32 + ".1"}])
+        summary = self.events("trash_purged")[0]
+        self.assertEqual((summary["trees"], summary["removed"], summary["complete"]), (1, 1, True))
+        self.assertNotIn(str(self.outside), json.dumps(self.logs), "no target path is logged")
+
+    def test_a_missing_target_that_comes_back_is_never_reached(self):
+        gone = self.root / "generation"
+        for comes_back_before_purge in (True, False):
+            with self.subTest(comes_back_before_purge=comes_back_before_purge):
+                shutil.rmtree(gone, ignore_errors=True)
+                (self.trash / "small.1").symlink_to(gone)
+                if comes_back_before_purge:
+                    gone.mkdir()
+                    (gone / "memory").write_text("came back")
+                self.assertTrue(self.purge().complete)
+                if not comes_back_before_purge:
+                    gone.mkdir()
+                    (gone / "memory").write_text("came back")
+                self.purge()
+                self.assertEqual((gone / "memory").read_text(), "came back")
+                self.assertEqual(os.listdir(self.trash), [])
+
+    def test_links_to_files_links_the_trash_and_parents_remove_only_the_link(self):
+        targets = {
+            "file": lambda: self.outside / "a",
+            "another link": lambda: self.root / "hop",
+            "the trash": lambda: self.trash,
+            "the root": lambda: self.cfg.root,
+            "a parent": lambda: self.root,
+            "itself": lambda: self.trash / "x" / "inner",
+        }
+        (self.root / "hop").symlink_to(self.outside)
+        for label, target in targets.items():
+            for inside_a_folder in (False, True):
+                with self.subTest(label, inside_a_folder=inside_a_folder):
+                    before = self.tree(self.root)
+                    holder = self.trash / "x" if inside_a_folder else self.trash
+                    holder.mkdir(exist_ok=True)
+                    (holder / "inner").symlink_to(target())
+                    purge = self.purge()
+                    self.assertTrue(purge.complete, purge.summary())
+                    self.assertEqual(os.listdir(self.trash), [])
+                    after = self.tree(self.root)
+                    self.assertEqual(
+                        {k: v for k, v in after.items() if not k.startswith("fcd/trash")},
+                        {k: v for k, v in before.items() if not k.startswith("fcd/trash")},
+                    )
+
+    def test_a_folder_swapped_for_a_link_between_the_check_and_the_open_is_left(self):
+        before = self.tree(self.outside)
+        item = self.trash / "vm.1"
+        item.mkdir()
+        (item / "disk").write_text("disk")
+        real_open = os.open
+
+        def swap_then_open(path, flags, *a, dir_fd=None, **k):
+            if path == "vm.1" and dir_fd is not None and not item.is_symlink():
+                os.rename(item, self.root / "moved")
+                item.symlink_to(self.outside)
+            return real_open(path, flags, *a, dir_fd=dir_fd, **k)
+
+        with patch.object(fcd.os, "open", swap_then_open):
+            purge = self.purge()
+        self.assertEqual(purge.left, [("vm.1", "open:ENOTDIR")])
+        self.assertFalse(purge.complete)
+        self.assertEqual(self.tree(self.outside), before)
+        self.assertTrue(item.is_symlink(), "the swapped-in link is left for the next purge")
+        self.assertTrue(self.purge().complete)  # the next purge removes the link alone
+        self.assertEqual(self.tree(self.outside), before)
+
+    def test_a_folder_swapped_for_another_folder_before_the_open_is_left(self):
+        item = self.trash / "vm.1"
+        item.mkdir()
+        real_open = os.open
+        swapped = []
+
+        def swap_then_open(path, flags, *a, dir_fd=None, **k):
+            if path == "vm.1" and dir_fd is not None and not swapped:
+                swapped.append(1)
+                os.rename(item, self.root / "moved")
+                item.mkdir()
+                (item / "new").write_text("new")
+            return real_open(path, flags, *a, dir_fd=dir_fd, **k)
+
+        with patch.object(fcd.os, "open", swap_then_open):
+            purge = self.purge()
+        self.assertEqual(purge.left, [("vm.1", "replaced")])
+        self.assertEqual((item / "new").read_text(), "new")
+
+    def test_a_link_swapped_for_a_folder_before_the_unlink_is_not_emptied(self):
+        item = self.trash / "spare.1"
+        item.symlink_to(self.outside)
+        real_unlink = os.unlink
+
+        def swap_then_unlink(path, *a, dir_fd=None, **k):
+            if path == "spare.1" and item.is_symlink():
+                item.unlink()
+                item.mkdir()
+                (item / "data").write_text("data")
+            return real_unlink(path, *a, dir_fd=dir_fd, **k)
+
+        with patch.object(fcd.os, "unlink", swap_then_unlink):
+            purge = self.purge()
+        self.assertEqual(len(purge.failed), 1)
+        self.assertEqual(purge.failed[0][0], "spare.1")
+        self.assertEqual((item / "data").read_text(), "data")
+
+    def test_a_mount_point_or_an_unreadable_mount_is_left_and_the_rest_goes_on(self):
+        for label, fake in (("another mount", lambda real: real + 1000), ("unreadable", lambda real: None)):
+            with self.subTest(label):
+                (self.trash / "a.1" / "mounted").mkdir(parents=True)
+                (self.trash / "a.1" / "mounted" / "data").write_text("data")
+                (self.trash / "b.1").mkdir()
+                (self.trash / "b.1" / "f").write_text("f")
+                real = fcd.mount_id
+                mounted = os.stat(self.trash / "a.1" / "mounted").st_ino
+
+                def mount_id(fd):
+                    value = real(fd)
+                    return fake(value) if os.fstat(fd).st_ino == mounted else value
+
+                with patch.object(fcd, "mount_id", mount_id):
+                    purge = self.purge()
+                self.assertEqual(
+                    purge.left,
+                    [("a.1/mounted", "mount_point" if label == "another mount" else "mount_unknown")],
+                )
+                self.assertEqual((self.trash / "a.1" / "mounted" / "data").read_text(), "data")
+                self.assertFalse((self.trash / "b.1").exists())
+                self.assertEqual((purge.trees, purge.complete), (1, False))
+                shutil.rmtree(self.trash / "a.1")
+
+    def test_a_permission_error_is_reported_and_the_purge_goes_on(self):
+        for name in ("a.1", "b.1"):
+            (self.trash / name).mkdir()
+            (self.trash / name / "f").write_text("f")
+        real = os.unlink
+
+        def refuse(path, *a, dir_fd=None, **k):
+            if path == "f" and dir_fd is not None and os.fstat(dir_fd).st_ino == os.stat(self.trash / "a.1").st_ino:
+                raise PermissionError(errno.EACCES, "denied")
+            return real(path, *a, dir_fd=dir_fd, **k)
+
+        with patch.object(fcd.os, "unlink", refuse):
+            purge = self.purge()
+        self.assertEqual(purge.failed, [("a.1/f", "EACCES")])
+        self.assertEqual((purge.trees, purge.complete), (1, False))
+        self.assertTrue((self.trash / "a.1" / "f").exists())
+        self.assertEqual(self.events("trash_purge_failed"), [{"path": "a.1/f", "reason": "EACCES"}])
+
+    def test_sockets_fifos_hard_links_and_devices_match_the_table(self):
+        import socket as socketlib
+
+        keep = self.outside / "hard"
+        keep.write_text("shared data")
+        os.chmod(keep, 0o640)
+        for holder in (self.trash, self.trash / "dir.1"):
+            holder.mkdir(exist_ok=True)
+            os.mkfifo(holder / "fifo")
+            os.link(keep, holder / "hard")
+            fd = os.open(holder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                sock = socketlib.socket(socketlib.AF_UNIX)
+                sock.bind(f"/proc/self/fd/{fd}/sock")
+                sock.close()
+            finally:
+                os.close(fd)
+        purge = self.purge()  # a FIFO is never opened, so nothing blocks
+        self.assertTrue(purge.complete, purge.summary())
+        self.assertEqual(os.listdir(self.trash), [])
+        self.assertEqual((keep.read_text(), stat.S_IMODE(keep.stat().st_mode)), ("shared data", 0o640))
+
+        # A device or unknown type (faked: making one needs root) is left, at the top and inside a folder.
+        (self.trash / "dev").write_text("")
+        (self.trash / "d.1").mkdir()
+        (self.trash / "d.1" / "dev").write_text("")
+        real_stat = os.stat
+
+        def as_device(path, *a, dir_fd=None, follow_symlinks=True, **k):
+            st = real_stat(path, *a, dir_fd=dir_fd, follow_symlinks=follow_symlinks, **k)
+            if path == "dev" and dir_fd is not None:
+                fields = list(st)
+                fields[0] = stat.S_IFCHR | 0o600
+                return os.stat_result(fields)
+            return st
+
+        with patch.object(fcd.os, "stat", as_device):
+            purge = self.purge()
+        self.assertEqual(sorted(p for p, _ in purge.left), ["d.1/dev", "dev"])
+        self.assertTrue(all(r == "type:%o" % stat.S_IFCHR for _, r in purge.left))
+        self.assertTrue((self.trash / "dev").exists() and (self.trash / "d.1" / "dev").exists())
+
+    def test_the_trash_as_a_link_a_file_or_with_a_bad_mode_is_never_used(self):
+        before = self.tree(self.outside)
+        spare = self.cfg.root / "spare"
+        for label, arrange, reason in (
+            ("a link", lambda: self.trash.symlink_to(self.outside), "not_a_folder:ENOTDIR"),
+            ("a file", lambda: self.trash.write_text("x"), "not_a_folder:ENOTDIR"),
+            ("writable by others", lambda: (self.trash.mkdir(), os.chmod(self.trash, 0o777)), "mode:777"),
+        ):
+            with self.subTest(label):
+                if self.trash.is_symlink() or self.trash.is_file():
+                    self.trash.unlink()
+                elif self.trash.exists():
+                    shutil.rmtree(self.trash)
+                arrange()
+                spare.mkdir(exist_ok=True)
+                (spare / "1-0.ext4").write_text("spare")
+                self.logs.clear()
+                self.assertEqual(self.host._trash(spare), "left")
+                self.assertEqual(self.events("trash_left"), [{"path": str(spare), "reason": "trash_unsafe:" + reason}])
+                self.assertEqual((spare / "1-0.ext4").read_text(), "spare")
+                purge = self.purge()
+                self.assertEqual(purge.error, "trash_unsafe:" + reason)
+                self.assertFalse(purge.complete)
+                self.assertEqual(self.tree(self.outside), before)
+
+    def test_listing_the_trash_fails_or_a_stop_is_never_reported_complete(self):
+        for name in ("a.1", "b.1", "c.1"):
+            (self.trash / name).mkdir()
+            (self.trash / name / "f").write_text("f")
+        real = os.listdir
+
+        def fail_on_the_trash(path="."):
+            if isinstance(path, int):
+                raise OSError(errno.EIO, "io")
             return real(path)
 
-        with patch.object(self.host, "_purge", flaky):
-            self.assertEqual(await self.host.purge_trash(), 1)
+        with patch.object(fcd.os, "listdir", fail_on_the_trash):
+            purge = self.purge()
+        self.assertEqual((purge.error, purge.complete), ("list_failed:EIO", False))
+        stop = threading.Event()
+        stop.set()
+        purge = fcd.purge_trash_dir(self.cfg.root, stop)
+        self.assertEqual((purge.trees, purge.not_reached, purge.complete), (0, 3, False))
+        self.assertEqual(len(os.listdir(self.trash)), 3)
+
+    def test_every_descriptor_is_closed_after_success_errors_and_a_stop(self):
+        before = self.open_fds()
+        (self.trash / "a.1" / "b" / "c").mkdir(parents=True)
+        (self.trash / "a.1" / "b" / "c" / "f").write_text("f")
+        (self.trash / "link").symlink_to(self.outside)
+        stop = threading.Event()
+        stop.set()
+        fcd.purge_trash_dir(self.cfg.root, stop)
+        self.assertEqual(self.open_fds(), before)
+        with patch.object(fcd, "mount_id", lambda fd: None):
+            self.assertFalse(self.purge().complete)
+        self.assertEqual(self.open_fds(), before)
+        self.assertTrue(self.purge().complete)
+        self.assertEqual(self.open_fds(), before)
+
+    async def test_a_left_spare_or_shards_is_never_reused_and_startup_still_makes_fresh_ones(self):
+        image = self.cfg.root / "images" / self.cfg.image
+        image.mkdir(parents=True)
+        (image / "rootfs.ext4").write_text("rootfs")
+        (image / "shards").mkdir()
+        (image / "shards" / "00.ext4").write_text("old shard")
+        (self.cfg.root / "spare").symlink_to(self.outside)  # a spare that is a link to a full folder
+        self.runner.answers = {"list-units": "[]", "link": "[]", "-S": 1}
+        with patch.object(fcd, "rename_noreplace", side_effect=OSError(errno.ENOSPC, "full")):
+            await self.host.sweep()
+        self.assertEqual(sorted(e["reason"] for e in self.events("trash_left")), ["rename:ENOSPC"] * 2)
+        made = []
+        with patch.object(fcd, "ficlone", lambda src, dst, mode=0o600: (made.append(dst), Path(dst).write_text("c"))):
+            self.host.image_dir = image
+            self.host._make_shards()
+            self.host._make_spare()
+        self.assertEqual((image / "shards" / "00.ext4").read_text(), "old shard")
+        self.assertTrue((self.cfg.root / "spare").is_symlink())
+        self.assertRegex(self.host.spare_dir.name, r"^spare\.[a-f0-9]{32}$")
+        self.assertTrue(made and all(re.fullmatch(r"(shards|spare)\.[a-f0-9]{32}", Path(p).parent.name) for p in made), made)
+        self.assertEqual(sorted(os.listdir(self.outside)), ["a", "b", "sub"], "nothing was written through the link")
+        # The next sweep sets aside the fixed names and the fresh ones alike; the purge removes the link alone.
+        await self.host.sweep()
+        self.assertEqual(sorted(p.name for p in image.iterdir()), ["rootfs.ext4"])
+        self.assertFalse(os.path.lexists(self.cfg.root / "spare"))
+        before = self.tree(self.outside)
+        self.assertTrue(self.purge().complete)
+        self.assertEqual(self.tree(self.outside), before)
+        self.assertEqual(sorted(self.tree(self.outside)), ["a", "b", "sub", "sub/c"])
+
+    def test_a_path_that_comes_back_after_the_rename_misses_it_is_unknown(self):
+        spare = self.cfg.root / "spare"
+        spare.mkdir()
+
+        def gone_then_back(*a):
+            os.rmdir(spare)
+            spare.mkdir()
+            raise FileNotFoundError(errno.ENOENT, "gone")
+
+        with patch.object(fcd, "rename_noreplace", gone_then_back):
+            self.assertEqual(self.host._trash(spare), "unknown")
+        self.assertTrue(spare.is_dir())
+        self.assertEqual(self.host._trash(self.cfg.root / "never"), "gone")
 
 
 class StartupTimeoutTest(unittest.IsolatedAsyncioTestCase):
