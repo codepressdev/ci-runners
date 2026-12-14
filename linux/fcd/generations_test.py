@@ -719,6 +719,7 @@ class SnapshotGenerationsTest(GenerationsCase):
         with (
             patch.object(fcd.os, "link", side_effect=unsupported),
             patch.object(fcd, "ficlone", side_effect=unsupported),
+            patch.object(fcd, "same_device", return_value=False),
             patch.object(fcd, "HASH_CHUNK", 8),
             patch.object(
                 self.host.verify_stop, "is_set", side_effect=[False, False, True]
@@ -728,6 +729,89 @@ class SnapshotGenerationsTest(GenerationsCase):
             self.host._import_generation({"small": snapshot}, destination)
         self.assertEqual((destination / "small" / "manifest.json").stat().st_size, 8)
         self.assertFalse((destination / "small" / "memory").exists())
+
+    async def test_reflinked_import_reports_every_file_reflinked_in_health(self):
+        await self.stage()
+        health = await self.daemon.op_health({}, fixtures.Present())
+        files = 1 + len(fcd.SNAPSHOT_FILES)
+        self.assertEqual(
+            health["restore"]["staged"]["next"]["import"],
+            {"files": files, "reflinked": files, "copied": 0, "copied_bytes": 0},
+        )
+
+    async def test_same_device_clone_failure_refuses_import_and_leaves_no_partial_generation(
+        self,
+    ):
+        clone, cloned = fcd.ficlone, []
+
+        def clone_first_file_only(src, dst, mode=0o600):
+            if cloned:
+                raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            cloned.append(dst)
+            clone(src, dst, mode)
+
+        with (
+            patch.object(fcd, "ficlone", clone_first_file_only),
+            patch.object(fcd, "log") as logged,
+        ):
+            await self.stage("noclone")
+        # Linux names errno 95 ENOTSUP in errno.errorcode; EOPNOTSUPP is its alias.
+        reason = "reflink_failed_same_device:" + errno.errorcode[errno.EOPNOTSUPP]
+        status = self.host.staged_status()["noclone"]
+        self.assertEqual(
+            status["classes"]["small"], {"state": "refused", "error": reason}
+        )
+        self.assertIsNone(status["import"])
+        destination = self.cfg.root / "snapshots.gen" / "noclone"
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertNotIn("noclone", self.generations()["generations"])
+        events = [call.args[0] for call in logged.mock_calls]
+        self.assertIn("generation_import_refused", events)
+        self.assertNotIn("generation_import_copied", events)
+        with self.assertRaises(fcd.ApiError):
+            await self.activate("noclone")
+        self.assertIs(self.host.snapshot_for("small"), self.original)
+        await self.reclaim()
+        self.assertFalse(destination.exists())
+        self.assertNotIn("noclone", self.host.staged)
+
+    async def test_cross_device_import_copies_and_reports_copied_files_and_bytes(self):
+        source = self.source("copied")
+        files = ("manifest.json", *fcd.SNAPSHOT_FILES.values())
+        size = sum((source / "small" / name).stat().st_size for name in files)
+        with (
+            patch.object(
+                fcd, "ficlone", side_effect=OSError(errno.EXDEV, "cross device")
+            ),
+            patch.object(fcd, "same_device", return_value=False),
+            patch.object(fcd, "log") as logged,
+        ):
+            await self.stage("copied", source)
+        status = self.host.staged_status()["copied"]
+        self.assertEqual(status["classes"]["small"]["state"], "ready")
+        self.assertEqual(
+            status["import"],
+            {
+                "files": len(files),
+                "reflinked": 0,
+                "copied": len(files),
+                "copied_bytes": size,
+            },
+        )
+        logged.assert_any_call(
+            "generation_import_copied",
+            gen="copied",
+            files=len(files),
+            bytes=size,
+            **{"class": "small"},
+        )
+        await self.activate("copied")
+        vm = await self.create()
+        self.assertEqual(self.effects.mapped[vm.id][:], b"copied:memory")
+
+    def test_same_device_detects_one_filesystem(self):
+        (self.root / "a").write_bytes(b"a")
+        self.assertTrue(fcd.same_device(self.root / "a", self.root))
 
     async def test_source_write_after_final_activation_check_cannot_change_verified_memory(
         self,

@@ -1461,6 +1461,11 @@ def purge_trash_dir(root, stop):
     return TrashPurge(stop).run(root)
 
 
+def same_device(a, b):
+    """True when paths a and b are on one filesystem device, where a generation import must reflink."""
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
 def render_firewall(slots, denied, pool_networks, host_service=None):
     """iptables-restore input for the static pool rules (one chain set for every slot).
 
@@ -2537,7 +2542,11 @@ class SystemHost:
 
     def staged_status(self):
         return {
-            gen: {"classes": entry["classes"], "pin_deferred": entry["pin_deferred"]}
+            gen: {
+                "classes": entry["classes"],
+                "pin_deferred": entry["pin_deferred"],
+                "import": entry["import"],
+            }
             for gen, entry in self.staged.items()
         }
 
@@ -2740,33 +2749,84 @@ class SystemHost:
                 self.generations[klass][gen] = snapshot
 
     def _import_generation(self, sources, destination):
-        for klass, snapshot in sources.items():
-            if self.verify_stop.is_set():
-                raise concurrent.futures.CancelledError()
-            directory = destination / klass
-            directory.mkdir(mode=0o755)
-            os.chmod(directory, 0o755)
-            for filename in ("manifest.json", *SNAPSHOT_FILES.values()):
-                source, target = snapshot.dir / filename, directory / filename
-                if not stat.S_ISREG(source.lstat().st_mode):
-                    raise SnapshotRefused("snapshot_file_not_regular")
-                # Own an independent inode even for read-only sources: their owner
-                # can change them later without changing this verified generation.
-                # The unprivileged VMM must be able to read the imported memory.
-                try:
-                    ficlone(source, target)
-                except OSError:
-                    with source.open("rb") as reader, target.open("wb") as writer:
-                        while True:
-                            if self.verify_stop.is_set():
-                                raise concurrent.futures.CancelledError()
-                            chunk = reader.read(HASH_CHUNK)
-                            if not chunk:
-                                break
-                            writer.write(chunk)
-                os.chmod(target, 0o444)
-            if not snapshot.unchanged():
-                raise SnapshotRefused("snapshot_replaced")
+        """Import each class's files as owned inodes under `destination`; return how they got there.
+
+        A file on the destination's device must reflink: if FICLONE fails there the import is
+        refused (`reflink_failed_same_device:<errno>`), never turned into a silent full copy.
+        Only a file on another device is copied, and the returned counts and a log line say so.
+        A refused or failed import removes the class directories it made, so no partial
+        generation is left behind."""
+        counts = {"files": 0, "reflinked": 0, "copied": 0, "copied_bytes": 0}
+        made = []
+        try:
+            for klass, snapshot in sources.items():
+                if self.verify_stop.is_set():
+                    raise concurrent.futures.CancelledError()
+                directory = destination / klass
+                directory.mkdir(mode=0o755)
+                made.append(directory)
+                os.chmod(directory, 0o755)
+                copied, copied_bytes = 0, 0
+                for filename in ("manifest.json", *SNAPSHOT_FILES.values()):
+                    source, target = snapshot.dir / filename, directory / filename
+                    if not stat.S_ISREG(source.lstat().st_mode):
+                        raise SnapshotRefused("snapshot_file_not_regular")
+                    # Own an independent inode even for read-only sources: their owner
+                    # can change them later without changing this verified generation.
+                    # The unprivileged VMM must be able to read the imported memory.
+                    counts["files"] += 1
+                    try:
+                        ficlone(source, target)
+                    except OSError as error:
+                        if same_device(source, directory):
+                            code = errno.errorcode.get(error.errno, str(error.errno))
+                            log(
+                                "generation_import_refused",
+                                gen=destination.name,
+                                file=filename,
+                                error=code,
+                                **{"class": klass},
+                            )
+                            raise SnapshotRefused(
+                                "reflink_failed_same_device:" + code
+                            ) from None
+                        copied_bytes += self._copy_file(source, target)
+                        copied += 1
+                    else:
+                        counts["reflinked"] += 1
+                    os.chmod(target, 0o444)
+                if copied:
+                    log(
+                        "generation_import_copied",
+                        gen=destination.name,
+                        files=copied,
+                        bytes=copied_bytes,
+                        **{"class": klass},
+                    )
+                counts["copied"] += copied
+                counts["copied_bytes"] += copied_bytes
+                if not snapshot.unchanged():
+                    raise SnapshotRefused("snapshot_replaced")
+        except concurrent.futures.CancelledError:
+            raise
+        except Exception:
+            for directory in made:
+                shutil.rmtree(directory, ignore_errors=True)
+            raise
+        return counts
+
+    def _copy_file(self, source, target):
+        """Byte-copy a file from another device in cancellable chunks; return the bytes copied."""
+        copied = 0
+        with source.open("rb") as reader, target.open("wb") as writer:
+            while True:
+                if self.verify_stop.is_set():
+                    raise concurrent.futures.CancelledError()
+                chunk = reader.read(HASH_CHUNK)
+                if not chunk:
+                    return copied
+                writer.write(chunk)
+                copied += len(chunk)
 
     def stage_shapes(self, shapes=None):
         """class -> the one (vCPUs, GiB) a staged snapshot of it must declare: the configured shape, or the one a
@@ -2838,6 +2898,7 @@ class SystemHost:
                 "pins": {},
                 "pin_deferred": pin_deferred,
                 "pin_budget": 0 if pin_deferred else pin_bytes,
+                "import": None,
                 "task": None,
             }
             self.staged[gen] = entry
@@ -2850,7 +2911,7 @@ class SystemHost:
         entry = self.staged[gen]
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(
+            entry["import"] = await loop.run_in_executor(
                 self.verifier,
                 low_priority_io,
                 self._import_generation,
