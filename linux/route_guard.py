@@ -92,6 +92,16 @@ queued after the release included, acts as before. On 2026-12-10 an fcd install'
 `queued_unserved:medium:499s`, while the server drained that queue within two minutes. An expired hold gets
 no such grace: its window overran.
 
+Root free space (`root_path`, `/`) is read every tick. Below `root_free_warn_gb` (default 476.5 GB: the nightly
+image refresh's own root floor at the start of a build, 426.5 GB, plus 50 GB) the state carries a
+`root_free_low:<free>GB:warn=<threshold>GB` warning in `warnings`, which a reporter can add to the guard's reason
+and the /status page shows. A warning changes no route: CI on a healthy server keeps running there. Only below
+`root_free_critical_gb` (5 GB, where the scheduler can no longer write its state) is
+`root_free_critical:<free>GB:min=<threshold>GB` a health reason, waited out for `unhealthy_s` like a down scheduler,
+which unsets the routes. A full root once kept a server's scheduler down until someone started it again. An
+unreadable disk is the warning `root_free_unreadable`. Each change between ok, low, critical and unreadable is logged
+once (`root_free`).
+
 Does nothing unless `route_guard.enabled` is true in `<root>/config.json`.
 
 A guard on the server cannot see the server die, so `offhost-probe` and
@@ -112,6 +122,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import sys
@@ -145,6 +156,11 @@ HEARTBEAT_MAX_AGE_S = 120.0  # the scheduler's loop must have run this recently
 # How many longest waits the scheduler lists per latency window (`LONGEST_WAITS` in scheduler.py):
 # `latency_min_slow` can ask for no more slow jobs than that.
 LONGEST_PUBLISHED = 5
+# The free space the nightly image refresh requires on root (its builder's drive) before it builds, with its default
+# budgets: (280 + 80) GiB + a 40 GB margin. A host whose refresh requires more sets GUARD_ROOT_FREE_WARN_GB.
+REFRESH_ROOT_FLOOR_GB = 426.5
+ROOT_FREE_WARN_MARGIN_GB = 50.0
+GB = 1_000_000_000
 
 
 def log(event, **fields):
@@ -215,6 +231,9 @@ class Config:
     failure_hold_streak: int = 3
     failure_hold_s: float = 120.0
     queue_wait_log_s: float = 300.0  # how often the per-class queue wait goes to journald
+    root_path: str = "/"  # the filesystem whose free space is watched (the scheduler's state and the refresh's builder)
+    root_free_warn_gb: float = REFRESH_ROOT_FLOOR_GB + ROOT_FREE_WARN_MARGIN_GB  # below: a warning, no route change
+    root_free_critical_gb: float = 5.0  # below: a health reason, the routes go off
 
 
 # The horizons the scheduler publishes in /status.json (`LATENCY_WINDOWS_S` and
@@ -229,6 +248,7 @@ KNOBS = (
     "latency_p95_max_s", "latency_min_samples", "latency_min_slow", "never_online_window_s", "never_online_min_samples",
     "queued_unserved_s", "reconcile_stale_s", "probe_timeout_s",
     "capacity_restore_s", "queue_wait_log_s", "failure_hold_streak", "failure_hold_s",
+    "root_path", "root_free_warn_gb", "root_free_critical_gb",
 )  # fmt: skip
 
 
@@ -274,6 +294,8 @@ def load_config(path, env=None, root=None):
         raise ValueError("tick_s and probe_timeout_s must be positive")
     if cfg.failure_hold_streak < 1 or cfg.failure_hold_s < 0:
         raise ValueError("failure_hold_streak must be at least 1 and failure_hold_s not negative")
+    if not 0 <= cfg.root_free_critical_gb <= cfg.root_free_warn_gb:
+        raise ValueError("root_free_critical_gb must be between 0 and root_free_warn_gb")
     if not 1 <= cfg.latency_min_slow <= LONGEST_PUBLISHED:
         raise ValueError(f"latency_min_slow must be between 1 and {LONGEST_PUBLISHED}, the waits the scheduler lists")
     for name, published in PUBLISHED_WINDOWS_S.items():
@@ -448,6 +470,27 @@ def probe_fcd(cfg):
     if not isinstance(reply, dict) or not reply.get("ok"):
         return "fcd_error"
     return None if reply.get("status") == "ok" else "fcd_degraded"
+
+
+def root_free(cfg, free_bytes):
+    """(level, code) for root's free space: ("ok", None), ("low", warning) or ("critical", health reason).
+    `free_bytes` None (unreadable) is ("unreadable", a warning): not knowing is no reason to move CI."""
+    if free_bytes is None:
+        return "unreadable", "root_free_unreadable"
+    free = free_bytes / GB
+    if free < cfg.root_free_critical_gb:
+        return "critical", f"root_free_critical:{free:.1f}GB:min={cfg.root_free_critical_gb:g}GB"
+    if free < cfg.root_free_warn_gb:
+        return "low", f"root_free_low:{free:.1f}GB:warn={cfg.root_free_warn_gb:g}GB"
+    return "ok", None
+
+
+def probe_root_free(cfg):
+    """Free bytes on `root_path` for an unprivileged user, or None when they cannot be read."""
+    try:
+        return shutil.disk_usage(cfg.root_path).free
+    except OSError:
+        return None
 
 
 def admission_view(status, known=CLASSES, hold_streak=Config.failure_hold_streak, hold_s=Config.failure_hold_s):
@@ -667,12 +710,16 @@ def read_capacity(status, explained, known=CLASSES):
 
 class Guard:
     def __init__(
-        self, cfg, variables, clock=time.time, scheduler_probe=None, fcd_probe=None, public_probe=None
+        self, cfg, variables, clock=time.time, scheduler_probe=None, fcd_probe=None, public_probe=None,
+        root_free_probe=None,
     ):
         self.cfg, self.variables, self.clock = cfg, variables, clock
         self.scheduler_probe = scheduler_probe or (lambda: probe_scheduler(self.cfg))
         self.fcd_probe = fcd_probe or (lambda: probe_fcd(self.cfg))
         self.public_probe = public_probe or self.probe_public
+        self.root_free_probe = root_free_probe or (lambda: probe_root_free(self.cfg))
+        self.warnings = []  # named conditions shown with the state that change no route (root_free_low)
+        self.root_level = None  # the last root free level logged
         self.desired = None  # "on", "off", or None until the first decision
         self.healthy_since = None
         self.bad_since = None
@@ -717,6 +764,7 @@ class Guard:
             "desired": self.desired,
             "healthy": not reasons,
             "reasons": reasons,
+            "warnings": list(self.warnings),
             "full": dict(self.full),
             "last_full_at": self.last_full_at,
             "capacity": self.capacity.reasons,
@@ -809,6 +857,19 @@ class Guard:
                 service.append(f"tunnel_unhealthy:{reason}")
         except Exception as error:  # noqa: BLE001 - a broken probe is an unhealthy server
             service.append(f"guard_error:{type(error).__name__}")
+        self.warnings = []
+        try:
+            free = self.root_free_probe()
+        except Exception:  # noqa: BLE001 - an unreadable disk is a warning, never a dead guard
+            free = None
+        level, code = root_free(self.cfg, free)
+        if level == "critical":
+            service.append(code)  # waited out for unhealthy_s: one tick's dip does not move CI
+        elif code:
+            self.warnings.append(code)
+        if level != self.root_level:
+            self.root_level = level
+            log("root_free", level=level, code=code, path=self.cfg.root_path)
         return service, immediate
 
     def read_hold(self, now):

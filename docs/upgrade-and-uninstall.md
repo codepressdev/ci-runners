@@ -115,10 +115,10 @@ Do the steps in this order. The first two move CI to hosted runners before anyth
    sudo bash /opt/ci-runners/linux/install-uplink-watch.sh uninstall --config /home/acme/ci-server/config.json
    ```
 
-4. Stop the scheduler:
+4. Stop the scheduler and its recovery timer:
 
    ```sh
-   sudo systemctl --user -M acme@ disable --now ci-server-scheduler.service
+   sudo systemctl --user -M acme@ disable --now ci-server-scheduler-recover.timer ci-server-scheduler.service
    ```
 
 5. Stop the host caches and drop their loopback address:

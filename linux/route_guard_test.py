@@ -202,6 +202,7 @@ class GuardCase(unittest.TestCase):
         self.held = {}  # class -> seconds the scheduler still holds it off after a failure
         self.last_reconcile_age = 10
         self.by_class = None  # the scheduler's latency_windows_by_class (an older scheduler has none)
+        self.root_free = 695 * route_guard.GB  # root's free bytes (None: unreadable)
         self.states = []  # every tick's state, kept in memory: a file per tick is slow
         self.guard = self.make()
 
@@ -221,6 +222,7 @@ class GuardCase(unittest.TestCase):
             scheduler_probe=self.probe_scheduler,
             fcd_probe=lambda: self.fcd,
             public_probe=lambda: (True, "unreachable:530") if self.tunnel_down else (False, "heartbeat_age=1s"),
+            root_free_probe=lambda: self.root_free,
         )
         guard.save_state = self.states.append
         return guard
@@ -451,6 +453,79 @@ class FlipOffTests(GuardCase):
         self.run_for(75)
         self.assertEqual(self.routes_on(), [])
         self.assertIn("guard_error:RuntimeError", self.flips()[-1]["reasons"])
+
+
+class RootFreeTests(GuardCase):
+    """A full root once kept the scheduler down: low free space is named early, and only a nearly full root moves CI."""
+
+    def test_above_the_threshold_no_warning_and_below_it_a_named_one_that_never_unsets_a_route(self):
+        self.arm()
+        self.assertEqual(self.state()["warnings"], [])
+        self.root_free = 476 * route_guard.GB  # under the 476.5 GB default: the refresh floor + 50 GB
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.state()["warnings"], ["root_free_low:476.0GB:warn=476.5GB"])
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertTrue(self.state()["healthy"])
+        self.assertEqual([f["direction"] for f in self.flips()], ["on"])
+        self.root_free = 5.5 * route_guard.GB  # low, not critical: still a warning only
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.state()["warnings"], ["root_free_low:5.5GB:warn=476.5GB"])
+        self.assertEqual([f["direction"] for f in self.flips()], ["on"])
+        self.root_free = 477 * route_guard.GB
+        self.tick()
+        self.assertEqual(self.state()["warnings"], [])
+        levels = [c.kwargs["level"] for c in self.log.call_args_list if c.args == ("root_free",)]
+        self.assertEqual(levels, ["ok", "low", "ok"])  # once per change, not per tick
+
+    def test_below_five_gb_the_routes_go_off_after_the_unhealthy_wait_and_return_after_a_healthy_window(self):
+        self.arm()
+        self.root_free = 4 * route_guard.GB
+        self.run_for(60)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # a dip shorter than unhealthy_s is waited out like a down scheduler
+        self.assertEqual(self.state()["reasons"], ["root_free_critical:4.0GB:min=5GB"])
+        self.tick()  # 60 s since the first critical reading
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], ["root_free_critical:4.0GB:min=5GB"])
+        self.root_free = 6 * route_guard.GB
+        self.run_for(600)  # the first healthy reading opens the ten minutes
+        self.assertEqual(self.routes_on(), [])
+        self.tick()
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual(self.state()["warnings"], ["root_free_low:6.0GB:warn=476.5GB"])
+
+    def test_a_single_tick_below_five_gb_moves_no_route(self):
+        self.arm()
+        self.root_free = 3 * route_guard.GB
+        self.tick()
+        self.root_free = 600 * route_guard.GB
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertEqual([f["direction"] for f in self.flips()], ["on"])
+
+    def test_an_unreadable_disk_is_a_warning_and_never_moves_ci(self):
+        self.arm()
+        for probe in (lambda: None, mock.Mock(side_effect=OSError("gone"))):
+            self.guard.root_free_probe = probe
+            self.run_for(900)
+            self.assertEqual(self.routes_on(), SMALL_ROUTES)
+            self.assertEqual(self.state()["warnings"], ["root_free_unreadable"])
+            self.assertEqual(self.state()["reasons"], [])
+
+    def test_the_thresholds_are_knobs(self):
+        self.guard = self.make(root_free_warn_gb=700.0, root_free_critical_gb=10.0)
+        self.tick(0)
+        self.assertEqual(self.state()["warnings"], ["root_free_low:695.0GB:warn=700GB"])
+        self.root_free = 9 * route_guard.GB
+        self.tick()
+        self.assertEqual(self.state()["reasons"], ["root_free_critical:9.0GB:min=10GB"])
+
+    def test_the_default_threshold_is_the_refresh_floor_plus_fifty_gb(self):
+        # scripts/ci-linux-server/codepress/config_equivalence_test.py pins REFRESH_ROOT_FLOOR_GB to the image
+        # refresh's own check_space; this package does not ship the refresh.
+        self.assertEqual(route_guard.REFRESH_ROOT_FLOOR_GB, 426.5)
+        self.assertEqual(route_guard.Config.root_free_warn_gb, route_guard.REFRESH_ROOT_FLOOR_GB + 50)
 
 
 class MaintenanceHoldTests(GuardCase):
@@ -2059,6 +2134,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.status_url, "http://127.0.0.1:9999/status.json")
         self.assertIsNone(cfg.public_url)  # no default: the public /health is not probed
         self.assertEqual((cfg.routes, cfg.names), (ROUTES, ci_names.DEFAULT))
+
+    def test_the_root_free_thresholds_default_to_the_refresh_floor_plus_fifty_and_five_gb_and_are_knobs(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
+            self.assertEqual((cfg.root_path, cfg.root_free_warn_gb, cfg.root_free_critical_gb), ("/", 476.5, 5.0))
+            cfg = route_guard.load_config(self.write(tmp, root_free_critical_gb=8), root=tmp,
+                                          env={"GUARD_ROOT_FREE_WARN_GB": "600", "GUARD_ROOT_PATH": "/srv"})
+            self.assertEqual((cfg.root_path, cfg.root_free_warn_gb, cfg.root_free_critical_gb), ("/srv", 600.0, 8.0))
+            for section in ({"root_free_critical_gb": -1}, {"root_free_critical_gb": 500}):
+                with self.subTest(section=section), self.assertRaises(ValueError):
+                    route_guard.load_config(self.write(tmp, **section), env={}, root=tmp)
 
     def test_the_capacity_drain_timer_defaults_to_two_minutes_and_is_a_knob(self):
         with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:

@@ -29,15 +29,16 @@ class InstallSchedulerDriftTest(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         fake = bin_dir / "systemctl"  # the installer only reloads user units; nothing reaches systemd
-        fake.write_text("#!/bin/sh\nexit 0\n")
+        self.calls = self.tmp / "systemctl.calls"
+        fake.write_text(f'#!/bin/sh\necho "$*" >> {self.calls}\nexit 0\n')
         fake.chmod(0o755)
         self.env = {**os.environ, "HOME": str(self.home), "CI_SERVER_ROOT": str(self.root),
                     "FCD_SOCKET": str(self.tmp / "fcd.sock"), "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
         for name in ("XDG_CONFIG_HOME", "CI_RUNNERS_CONFIG", "HOSTCACHE_LIBEXEC"):
             self.env.pop(name, None)
 
-    def install(self, **env):
-        done = subprocess.run(["bash", str(SCRIPT)], env={**self.env, **env}, capture_output=True, text=True)
+    def install(self, *args, **env):
+        done = subprocess.run(["bash", str(SCRIPT), *args], env={**self.env, **env}, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.root / "sched/bin/ci_runtime_config.py").read_bytes(), (HERE / "ci_runtime_config.py").read_bytes())
         return done
@@ -67,6 +68,29 @@ class InstallSchedulerDriftTest(unittest.TestCase):
         self.libexec.mkdir(parents=True)
         shutil.copy(HERE / "ci_runtime_config.py", self.libexec / "ci_runtime_config.py")
         self.assertIn(f"{WARNING} {other}/ci_runtime_config.py differs", self.install(HOSTCACHE_LIBEXEC=str(other)).stderr)
+
+    def test_the_recovery_timer_is_written_with_the_scheduler_and_enabled_and_started_only_on_request(self):
+        self.install()
+        units = self.home / ".config/systemd/user"
+        service = (units / "ci-server-scheduler-recover.service").read_text()
+        self.assertIn(f"{self.root}/sched/bin/scheduler_recover.py once --root {self.root}", service)
+        self.assertIn("Slice=acmeci-control.slice", service.splitlines())
+        self.assertNotIn("@ROOT@", service)
+        self.assertNotIn("{{", service + (units / "ci-server-scheduler-recover.timer").read_text())
+        self.assertIn("OnUnitActiveSec=60s", (units / "ci-server-scheduler-recover.timer").read_text().splitlines())
+        self.assertEqual((self.root / "sched/bin/scheduler_recover.py").read_bytes(), (HERE / "scheduler_recover.py").read_bytes())
+        self.assertEqual(self.calls.read_text().splitlines(), ["--user daemon-reload"])  # nothing enabled or started unasked
+        self.install("--enable")
+        self.assertEqual(self.calls.read_text().splitlines()[1:], [
+            "--user daemon-reload",
+            "--user enable ci-server-scheduler.service ci-server-scheduler-recover.timer",
+        ])  # --enable alone restarts nothing
+        self.install("--start")
+        self.assertEqual(self.calls.read_text().splitlines()[3:], [
+            "--user daemon-reload",
+            "--user restart ci-server-scheduler.service",
+            "--user start ci-server-scheduler-recover.timer",
+        ])
 
 
 if __name__ == "__main__":

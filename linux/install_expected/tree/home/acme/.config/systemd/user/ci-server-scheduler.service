@@ -3,6 +3,8 @@ Description=Acme CI scheduler: webhook-driven Firecracker VMs on fcd
 After=network-online.target
 # The legacy pool listens on the same webhook port; a clash fails the start
 # visibly. Stop this unit and ci-server-pool before switching either on.
+# A crash loop of 10 starts in 300 s leaves the unit failed (start-limit-hit), visibly. It does not stay down:
+# ci-server-scheduler-recover.timer starts it again after 300 s failed, and logs each attempt (scheduler_recover.py).
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

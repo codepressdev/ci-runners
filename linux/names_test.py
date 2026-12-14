@@ -126,7 +126,8 @@ class RenderTest(unittest.TestCase):
     def test_every_unit_template_renders_completely(self):
         names = ci_names.derive("acme", {"title": "Acme"})
         units = ci_names.units(names)
-        self.assertEqual(sorted(units), sorted(["ci-server-scheduler.service", "ci-server-route-guard.service",
+        self.assertEqual(sorted(units), sorted(["ci-server-scheduler.service", "ci-server-scheduler-recover.service",
+                                                "ci-server-scheduler-recover.timer", "ci-server-route-guard.service",
                                                 "ci-server-uplink-watch.service", "ci-server-uplink-watch.timer",
                                                 "acme-fcd.service", "ci-hostcache@.service"]))
         for name, text in units.items():
@@ -136,6 +137,7 @@ class RenderTest(unittest.TestCase):
                 self.assertTrue(any(line.startswith("Description=Acme ") for line in lines))
                 self.assertFalse(any(line.startswith("Documentation=") for line in lines))
         self.assertIn("Slice=acmeci-control.slice", units["ci-server-scheduler.service"].splitlines())
+        self.assertIn("Slice=acmeci-control.slice", units["ci-server-scheduler-recover.service"].splitlines())
         self.assertIn("ExecStart=/usr/bin/python3 -I /usr/local/libexec/acme-fcd/fcd.py serve",
                       units["acme-fcd.service"].splitlines())
         self.assertIn("User=acme", units["ci-hostcache@.service"].splitlines())

@@ -57,6 +57,7 @@ The guard runs as the user service `ci-server-route-guard`. It does nothing unti
 - **Unset every route** when the scheduler, fcd or the tunnel has been unhealthy for `unhealthy_s` (60 s), or at once when jobs start slowly (p95 over `latency_p95_max_s`, 30 s, with enough samples), a queued job has had no runner for `queued_unserved_s` (90 s), or runners of a class keep failing to come online.
 - **Set the routes back** after `restore_after_s` (600 s) of unbroken health. This is also how long the first "on" takes after you enable the guard.
 - **Keep the routes** when a class is only full. Its jobs wait on the host for room; only ill health sends them to hosted runners.
+- **Warn, and keep the routes,** when the root filesystem (`route_guard.root_path`, `/`) has less than `root_free_warn_gb` (476.5 GB) free: `state.json` and `/status` show `root_free_low:<free>GB:warn=<threshold>GB` under `warnings`. Only below `root_free_critical_gb` (5 GB), for `unhealthy_s`, is it a health reason that unsets the routes. Lower `root_free_warn_gb` on a host with a smaller root.
 
 It writes "on" only after a successful read of the variables in the same tick, and reads every write back. A guard that cannot reach GitHub changes nothing. `linux/route_guard.py` documents every rule and setting.
 

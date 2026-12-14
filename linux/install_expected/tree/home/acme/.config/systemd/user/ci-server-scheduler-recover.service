@@ -1,0 +1,12 @@
+[Unit]
+Description=Acme CI scheduler recovery: start ci-server-scheduler again after its start limit, past a cool-down
+# scheduler_recover.py acts only on a failed, enabled scheduler unit that has been failed for 300 s, and logs each
+# attempt (journald scheduler_recover, /home/acme/ci-server/sched/recoveries.jsonl). /home/acme/ci-server/sched/no-auto-recover turns it off.
+
+[Service]
+# In the control slice, outside any memory ceiling put on the agents' slice.
+Slice=acmeci-control.slice
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/acme/ci-server/sched/bin/scheduler_recover.py once --root /home/acme/ci-server --unit ci-server-scheduler.service --cooldown-s 300
+TimeoutStartSec=90
+UMask=0077

@@ -319,6 +319,23 @@
           "type": "number",
           "minimum": 0,
           "default": 300.0
+        },
+        "root_path": {
+          "description": "The filesystem whose free space the guard watches (the scheduler's state).",
+          "type": "string",
+          "default": "/"
+        },
+        "root_free_warn_gb": {
+          "description": "GB free on root_path below which state.json carries a root_free_low warning; no route changes.",
+          "type": "number",
+          "minimum": 0,
+          "default": 476.5
+        },
+        "root_free_critical_gb": {
+          "description": "GB free on root_path below which, for unhealthy_s, the routes are unset (root_free_critical). At most root_free_warn_gb.",
+          "type": "number",
+          "minimum": 0,
+          "default": 5.0
         }
       }
     },

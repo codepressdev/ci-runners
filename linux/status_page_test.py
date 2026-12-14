@@ -537,6 +537,16 @@ class GuardBannerTests(unittest.TestCase):
         self.assertIn("maintenance hold (imgswap) until", self.banner(guard(maintenance_hold=held)["state"]))
         self.assertIn("routes ON: small", self.banner(guard(maintenance_hold={**held, "status": "expired"})["state"]))
 
+    def test_a_low_root_free_warning_is_shown_on_a_healthy_server_and_nothing_without_one(self):
+        section = status_page.guard_section(guard(warnings=["root_free_low:420.3GB:warn=476.5GB"]), NOW)
+        text = re.sub(r"<[^>]+>", "", section)
+        self.assertIn("routes ON: small", text)
+        self.assertIn("warning, no route change: root_free_low:420.3GB:warn=476.5GB", text)
+        self.assertIn('class="banner warn"', section)
+        section = status_page.guard_section(guard(warnings=[]), NOW)
+        self.assertNotIn("warning", re.sub(r"<[^>]+>", "", section))
+        self.assertIn('class="banner ok"', section)
+
     def test_the_wait_for_the_routes_to_return_is_shown(self):
         text = self.banner(guard(desired="off", restore_at=NOW + 300)["state"])
         self.assertIn("routes return in 5m00s", text)

@@ -3,8 +3,9 @@
 # Merging the source installs nothing. This copies scheduler.py, github_app.py,
 # status_page.py, host_samples.py, live_resources.py, dynamic_admission.py,
 # placement.py, router_oidc.py, ci_classes.py, ci_runtime_config.py, ci_names.py, capacity.py,
-# providers.py, maintenance_hold.py and host_settings.py under <root>/sched/bin and writes the unit;
-# it starts or enables only on request.
+# providers.py, maintenance_hold.py, host_settings.py and scheduler_recover.py under <root>/sched/bin and writes the
+# unit and its recovery timer (ci-server-scheduler-recover.timer, which starts a scheduler its start limit left failed
+# again after a cool-down); it starts or enables the two only on request.
 #   install-scheduler.sh [--start] [--enable] [--config PATH]
 # The names (slice, title) come from the deployment's config.json: --config, else CI_RUNNERS_CONFIG, else
 # <root>/config.json. <root> is CI_SERVER_ROOT, else ~/ci-server.
@@ -30,7 +31,11 @@ done
 # The names are checked (and the unit rendered) before anything is replaced: a refused config installs nothing.
 unit=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler.service" --config "$config") \
   || { echo "install-scheduler: $config is refused (above); nothing installed" >&2; exit 1; }
-python3 -m py_compile "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/maintenance_hold.py" "$here/host_settings.py"
+recover_unit=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler-recover.service" --config "$config") \
+  || { echo "install-scheduler: $config is refused (above); nothing installed" >&2; exit 1; }
+recover_timer=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler-recover.timer" --config "$config") \
+  || { echo "install-scheduler: $config is refused (above); nothing installed" >&2; exit 1; }
+python3 -m py_compile "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/maintenance_hold.py" "$here/host_settings.py" "$here/scheduler_recover.py"
 install -d -m 0700 "$root/sched" "$root/sched/bin"
 # New modules first: a restart mid-install must never load a module whose import is not there yet.
 install -m 0644 "$here/ci_names.py" "$root/sched/bin/ci_names.py"
@@ -47,13 +52,19 @@ install -m 0644 "$here/dynamic_admission.py" "$root/sched/bin/dynamic_admission.
 install -m 0644 "$here/placement.py" "$root/sched/bin/placement.py"
 install -m 0644 "$here/router_oidc.py" "$root/sched/bin/router_oidc.py"
 install -m 0644 "$here/maintenance_hold.py" "$root/sched/bin/maintenance_hold.py"
+install -m 0755 "$here/scheduler_recover.py" "$root/sched/bin/scheduler_recover.py"
 install -m 0755 "$here/scheduler.py" "$root/sched/bin/scheduler.py"
 unit_dir=$HOME/.config/systemd/user
 install -d -m 0755 "$unit_dir"
 printf '%s\n' "$unit" | sed "s|@ROOT@|$root|g" > "$unit_dir/ci-server-scheduler.service"
+printf '%s\n' "$recover_unit" | sed "s|@ROOT@|$root|g" > "$unit_dir/ci-server-scheduler-recover.service"
+printf '%s\n' "$recover_timer" > "$unit_dir/ci-server-scheduler-recover.timer"
 systemctl --user daemon-reload
-if (( enable )); then systemctl --user enable ci-server-scheduler.service; fi
-if (( start )); then systemctl --user restart ci-server-scheduler.service; fi
+if (( enable )); then systemctl --user enable ci-server-scheduler.service ci-server-scheduler-recover.timer; fi
+if (( start )); then
+  systemctl --user restart ci-server-scheduler.service
+  systemctl --user start ci-server-scheduler-recover.timer
+fi
 echo "Installed ci-server-scheduler under $root/sched; started=$start enabled=$enable."
 # The git mirror loads its own copy of ci_runtime_config.py, which root's hostcache/install-hostcache.sh installs. This
 # installer runs as the CI user and cannot replace it (nor restart the mirror's system unit), so it says when the copies

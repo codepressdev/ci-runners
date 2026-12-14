@@ -73,6 +73,8 @@ PLACEHOLDER = re.compile(r"\{\{([a-z_]+)\}\}")
 # The unit templates in this package, by the path the installer renders: (template, the unit's installed name).
 UNIT_TEMPLATES = (
     ("ci-server-scheduler.service", "ci-server-scheduler.service"),
+    ("ci-server-scheduler-recover.service", "ci-server-scheduler-recover.service"),
+    ("ci-server-scheduler-recover.timer", "ci-server-scheduler-recover.timer"),
     ("ci-server-route-guard.service", "ci-server-route-guard.service"),
     ("ci-server-uplink-watch.service", "ci-server-uplink-watch.service"),
     ("ci-server-uplink-watch.timer", "ci-server-uplink-watch.timer"),

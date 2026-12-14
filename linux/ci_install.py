@@ -338,6 +338,9 @@ def plan(raw, facts, env=None, work=None):
     files.append(File(f"{user_units}/ci-server-scheduler.service",
                       unit_as_installed("ci-server-scheduler.service", names, {"ROOT": root}),
                       owner=names.user, group=names.group, by="install-scheduler.sh"))
+    for unit in ("ci-server-scheduler-recover.service", "ci-server-scheduler-recover.timer"):
+        files.append(File(f"{user_units}/{unit}", unit_as_installed(unit, names, {"ROOT": root}),
+                          owner=names.user, group=names.group, by="install-scheduler.sh"))
     steps.append(Step("scheduler", ["bash", "<package>/linux/install-scheduler.sh", "--enable", "--start"],
                       user=names.user, env=dict(as_user)))
 

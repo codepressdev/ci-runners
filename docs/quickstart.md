@@ -155,10 +155,12 @@ Every check should now be `OK`. To look at the services:
 
 ```sh
 sudo systemctl status acme-fcd.service 'ci-hostcache@*'
-sudo systemctl --user -M acme@ status ci-server-scheduler ci-server-route-guard
+sudo systemctl --user -M acme@ status ci-server-scheduler ci-server-route-guard ci-server-scheduler-recover.timer
 sudo journalctl _SYSTEMD_USER_UNIT=ci-server-scheduler.service -n 50
 curl -s http://127.0.0.1:8787/health
 ```
+
+The scheduler restarts 2 s after any exit, up to 10 starts in 300 s. A crash loop past that leaves it `failed`; `ci-server-scheduler-recover.timer` starts it again once it has been failed for 300 s and logs each attempt (`scheduler_recover` in its journal, `/home/acme/ci-server/sched/recoveries.jsonl`). A stopped scheduler is left alone. To keep a failed one down, disable it or create `/home/acme/ci-server/sched/no-auto-recover`.
 
 ## 9. Send a job to the host
 

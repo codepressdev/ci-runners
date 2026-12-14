@@ -592,7 +592,8 @@ def guard_section(guard, now, public=False):
                 + f" · {esc(', '.join(sorted(spilled)))} on Blacksmith while the server is full"
             )
         elif state.get("desired") == "on":
-            level, text = "ok", "routes ON: " + esc(", ".join(state.get("classes") or []))
+            level = "warn" if state.get("warnings") else "ok"
+            text = "routes ON: " + esc(", ".join(state.get("classes") or []))
         else:
             level, text = "warn", "waiting for the first healthy window"
         detail = []
@@ -600,6 +601,8 @@ def guard_section(guard, now, public=False):
             detail.append("unhealthy: " + ", ".join(f"<code>{esc(r)}</code>" for r in reasons))
         elif state.get("enabled"):
             detail.append("healthy")
+        if state.get("warnings"):
+            detail.append("warning, no route change: " + ", ".join(f"<code>{esc(w)}</code>" for w in state["warnings"]))
         if spilled:
             detail.append(
                 "full, not unhealthy: "

@@ -33,6 +33,13 @@
         "type": "string"
       }
     },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "named conditions that change no route (root_free_low, root_free_unreadable); absent from a guard before them"
+    },
     "full": {
       "type": "object",
       "description": "class -> why it is full (waiting for room)",

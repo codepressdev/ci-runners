@@ -21,6 +21,8 @@ write /etc/systemd/system/var-lib-fcd.mount 0644 root:root (install-fcd.sh)
 write /usr/local/libexec/acme-fcd/names.json 0644 root:root (install-fcd.sh)
 run   CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json bash <package>/linux/fcd/install-fcd.sh
 write /home/acme/.config/systemd/user/ci-server-scheduler.service 0644 acme:acme (install-scheduler.sh)
+write /home/acme/.config/systemd/user/ci-server-scheduler-recover.service 0644 acme:acme (install-scheduler.sh)
+write /home/acme/.config/systemd/user/ci-server-scheduler-recover.timer 0644 acme:acme (install-scheduler.sh)
 run   as acme: CI_RUNNERS_CONFIG=/home/acme/ci-server/config.json CI_SERVER_ROOT=/home/acme/ci-server bash <package>/linux/install-scheduler.sh --enable --start
 write /etc/systemd/system/ci-hostcache@.service 0644 root:root (install-hostcache.sh)
 write /usr/local/libexec/acme-hostcache/names.json 0644 root:root (install-hostcache.sh)
