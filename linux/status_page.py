@@ -52,6 +52,7 @@ REFRESH_CLASSES = {
     "postcheck_failed": "postcheck failed; rolled back",
     "postcondition_failed": "installed snapshots are not the new build's",
     "rollback_failed": "rollback failed; needs a person",
+    "rollback_refused": "rollback refused before any change (not eligible); fcd serves what it served; needs a person",
     "serving_mixed": "installed snapshots are of different builds; needs a person",
     "launch_refused": "the launcher refused the commit (fetch, export or ownership check); nothing ran",
 }
