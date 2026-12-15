@@ -26,6 +26,7 @@
     }
   },
   "host": {
+    "mode": "pool",
     "image_copy": "sparse",
     "class_shapes": {
       "small": [1, 2]

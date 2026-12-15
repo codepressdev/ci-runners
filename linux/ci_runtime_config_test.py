@@ -469,6 +469,47 @@ class Extensions(Base):
                                     {"route_guard": {"offhost_extra_routes": extra}})
 
 
+class HostMode(Base):
+    """host.mode: a deployment whose classes all belong to a plugin provider is controller-only, and a host.mode that
+    contradicts the classes is refused at load by name, by every loader."""
+
+    PLUGINS = {"providers": {"plugins": [{"module": "spot_fleet", "provider": "spot"}]}}
+    SPOT = {"name": "spot-x", "provider": "spot", "labels": ["self-hosted", "Linux", "X64", "spot-pool-x"]}
+
+    def test_the_classes_decide_when_host_mode_is_unset(self):
+        self.assertEqual(runtime.host_mode({}), "pool")  # the four local default classes
+        self.assertEqual(runtime.host_mode({**self.PLUGINS, "classes": [{"name": "small"}, self.SPOT]}), "pool")
+        self.assertEqual(runtime.host_mode({**self.PLUGINS, "classes": [self.SPOT]}), "controller")
+        self.assertTrue(runtime.controller_only({**self.PLUGINS, "classes": [self.SPOT]}))
+        self.assertEqual(runtime.host_mode({**self.PLUGINS, "classes": [self.SPOT], "host": {"mode": "controller"}}),
+                         "controller")
+        self.assertEqual(runtime.host_mode({"host": {"mode": "pool"}}), "pool")
+        self.assertEqual(runtime.host_mode({"host": {"mode": "controller"}}, local_classes=()), "controller")
+
+    def test_a_contradiction_is_refused_with_its_code(self):
+        for raw, code in (({"host": {"mode": "controller"}}, "controller_mode_local_class"),
+                          ({**self.PLUGINS, "host": {"mode": "controller"}, "classes": [{"name": "small"}, self.SPOT]},
+                           "controller_mode_local_class"),
+                          ({**self.PLUGINS, "host": {"mode": "pool"}, "classes": [self.SPOT]},
+                           "pool_mode_without_local_class"),
+                          ({"host": {"mode": "edge"}}, "invalid_host_mode")):
+            with self.subTest(code=code):
+                self.assert_refused(code, runtime.host_mode, raw)
+
+    def test_every_loader_refuses_a_controller_mode_beside_a_local_class(self):
+        raw = {"repositories": [REPOSITORY], "github_app": {"app_id": 1, "private_key_path": "/k"},
+               "webhook": {"secret_path": "/s"}, "route_guard": {"route_variables": {"RUNNER_X": "small"}},
+               "host": {"mode": "controller"}}
+        path = self.write(raw)
+        self.assert_refused("controller_mode_local_class", scheduler.load_config, path, env={}, root=self.root)
+        self.assert_refused("controller_mode_local_class", route_guard.load_config, path, env={}, root=self.root)
+
+    def test_host_settings_accept_the_key_and_ignore_it(self):
+        import host_settings
+
+        self.assertEqual(host_settings.settings({"host": {"mode": "controller"}}), host_settings.settings({}))
+
+
 class GuestAgent(unittest.TestCase):
     def test_the_guest_agent_has_no_repository_of_its_own(self):
         # A mirror without a list is taken to serve the repository the runner was minted for, which its JIT config

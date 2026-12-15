@@ -27,6 +27,8 @@ sets the section, as bootstrap.config.json does:
   them. Default 8. The helper caps the VM's cgroup at this plus 2 GiB and lets none of it swap, so on a small machine
   it must fit beside `mem_reserve_gib`: bootstrap.py refuses a host whose memory is smaller than the two together
   (host_memory_too_small) rather than letting the build crawl.
+- `mode`: `"pool"` or `"controller"`, whether this host runs the fcd pool at all. ci_runtime_config.host_mode checks
+  and resolves it; nothing here reads it. A controller-only host ignores every other key of this section.
 
 The last three travel to the root helper and fcd in host-policy.json, which bootstrap.py writes (host_policy below) and
 the image builder installs with its assets: neither reads config.json.
@@ -52,7 +54,8 @@ COPY_MODES = ("sparse", "full")
 SHAPE_CLASSES = ("small", "medium", "large", "medium-lite", "fast")
 SHAPE_VCPUS = (1, 16)
 SHAPE_GIB = (2, 64)
-KEYS = {"rootfs_size_gib", "image_copy", "class_shapes", "mem_reserve_gib", "require_global_host_cidr",
+# `mode` (pool or controller) is ci_runtime_config.host_mode's to check; these settings do not read it.
+KEYS = {"mode", "rootfs_size_gib", "image_copy", "class_shapes", "mem_reserve_gib", "require_global_host_cidr",
         "large_host_checks", "builder_memory_gib"}
 # What a host-policy.json from before these options means: the large server's rules.
 POLICY_DEFAULTS = {"require_global_host_cidr": True, "large_host_checks": True, "rootfs_size_gib": MAX_ROOTFS_GIB,

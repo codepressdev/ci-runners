@@ -146,6 +146,15 @@ class RefusalTest(Case):
         without = {key: value for key, value in example.items() if key != "route_guard"}
         self.assertIn("install: config: route_guard is required", self.refuse(without))
 
+    def test_a_contradictory_host_mode_is_refused_with_its_code(self):
+        example = json.loads(EXAMPLE.read_text())
+        controller_beside_local = {**example, "host": {**example["host"], "mode": "controller"}}
+        for raw, code in ((controller_beside_local, "controller_mode_local_class"),
+                          (controller_config("pool"), "pool_mode_without_local_class"),
+                          ({**example, "host": {**example["host"], "mode": "edge"}}, "host.mode")):
+            with self.subTest(code=code):
+                self.assertIn(code, self.refuse(raw))
+
     def test_the_host_caches_need_repository_ids(self):
         example = json.loads(EXAMPLE.read_text())
         raw = {key: value for key, value in example.items() if key != "hostcache"}
@@ -169,6 +178,80 @@ class RefusalTest(Case):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(ci_install.main(["--config", str(EXAMPLE)]), 2)
         self.assertIn("root_required", err.getvalue())
+
+
+def controller_config(mode="controller"):
+    """The example as a controller-only deployment: every class a plugin provider's, no host caches. `mode`: its
+    host.mode (None: unset, which the plugin-only classes resolve to controller)."""
+    raw = json.loads(EXAMPLE.read_text())
+    raw.pop("hostcache")
+    raw.pop("install")
+    raw["host"] = {} if mode is None else {"mode": mode}
+    raw["providers"] = {"plugins": [{"module": "spot_fleet", "provider": "spot", "settings": {}}]}
+    raw["classes"] = [{"name": "spot-x", "provider": "spot", "placement_class": "spot-x",
+                       "labels": ["self-hosted", "Linux", "X64", "spot-x"]}]
+    raw["route_guard"] = {"enabled": False, "classes": ["spot-x"], "known_classes": ["spot-x"],
+                          "route_variables": {"RUNNER_LINUX_SMALL": "spot-x"}}
+    return raw
+
+
+class ControllerOnlyTest(Case):
+    # Every word of a plan line that belongs to a pool host's VM side: fcd, the image, the host caches, the VM slice,
+    # IPv4 forwarding and the kvm group.
+    VM_HOST = re.compile(r"fcd|bootstrap|hostcache|\.slice|ip-forward|ip_forward|kvm|polkit")
+
+    def plan_of(self, raw):
+        status, out, err = dry_run(self.config(raw), self.tmp / "root")
+        self.assertEqual(status, 0, err)
+        return out
+
+    def test_a_controller_only_plan_has_no_vm_host_step_and_still_installs_scheduler_and_guard(self):
+        out = self.plan_of(controller_config())
+        acted = [line for line in out.splitlines() if line.startswith(("run ", "write", "keep "))]
+        self.assertEqual([line for line in acted if self.VM_HOST.search(line)], [])
+        self.assertIn("skip  vm host (controller-only host: no kvm group, VM slice, IPv4 forwarding, host caches, "
+                      "image or fcd)", out)
+        order = [step for step in ("useradd", "enable-linger", "ci-server/config.json", "install-scheduler.sh",
+                                   "install-route-guard.sh", "install-uplink-watch.sh") if step in out]
+        self.assertEqual(order, ["useradd", "enable-linger", "ci-server/config.json", "install-scheduler.sh",
+                                 "install-route-guard.sh", "install-uplink-watch.sh"])
+        self.assertEqual(sorted(path for path in tree(self.tmp / "root") if self.VM_HOST.search(path)), [])
+        self.assertIn("home/acme/.config/systemd/user/ci-server-scheduler.service", tree(self.tmp / "root"))
+        self.assertIn("home/acme/.config/systemd/user/ci-server-route-guard.service", tree(self.tmp / "root"))
+
+    def test_plugin_only_classes_without_host_mode_plan_the_same(self):
+        explicit = self.plan_of(controller_config())
+        shutil.rmtree(self.tmp / "root")
+        self.assertEqual(self.plan_of(controller_config(None)), explicit)
+
+    def test_configured_polkit_units_are_still_written(self):
+        raw = controller_config()
+        raw["install"] = {"polkit_units": ["acme-extra.service"]}
+        self.plan_of(raw)
+        self.assertIn('"acme-extra.service"', tree(self.tmp / "root")["etc/polkit-1/rules.d/50-acme-ci-runners.rules"])
+
+    def test_a_leftover_bootstrap_work_directory_does_not_refuse_a_controller(self):
+        work = self.tmp / "work"
+        (work / "build").mkdir(parents=True)
+        actions = ci_install.plan(controller_config(), ci_install.Facts(False, False, None, False), env={},
+                                  work=str(work))
+        self.assertFalse(any(isinstance(a, ci_install.Step) and "bootstrap" in " ".join(a.argv) for a in actions))
+
+    def test_a_pool_config_plans_exactly_the_checked_in_plan_with_or_without_host_mode(self):
+        """The negative golden: install_expected/plan.txt is the plan the example gave before controller-only mode
+        existed, and a local-class config with host.mode pool, or with no host.mode, still gives it byte for byte."""
+        example = json.loads(EXAMPLE.read_text())
+        self.assertEqual(example["host"]["mode"], "pool")
+        unset = {**example, "host": {k: v for k, v in example["host"].items() if k != "mode"}}
+        for raw in (example, unset):
+            with self.subTest(mode=raw["host"].get("mode")):
+                shutil.rmtree(self.tmp / "root", ignore_errors=True)
+                self.assertEqual(self.plan_of(raw), (EXPECTED / "plan.txt").read_text())
+                got, want = tree(self.tmp / "root"), tree(EXPECTED / "tree")
+                config = "home/acme/ci-server/config.json"
+                self.assertEqual(json.loads(got.pop(config)), raw)
+                want.pop(config)
+                self.assertEqual(got, want)
 
 
 class FakeMachine(ci_install.Machine):

@@ -66,6 +66,7 @@ Everything the runtime needs to know about a deployment is in its `config.json` 
 | `providers.plugins`              | The scheduler drives only its local fcd pool, and every `/host/*` request answers 404.                                                                                                                              |
 | `scorecard.path`                 | No hosted-runner comparison file is read.                                                                                                                                                                           |
 | `scheduler.agent_ceiling_cgroup` | No agent memory ceiling is read or reserved.                                                                                                                                                                        |
+| `host.mode`                      | The classes decide: a controller-only host when no class has provider `local`, else a pool host (see Controller-only mode).                                                                                         |
 | `host`                           | The large server's sizes: 80 GiB guest disks, full image copies, the host's public /32 required, the large-host checks on (see A first image on a small machine).                                                   |
 | `name_prefix`, `names`           | The names below use the prefix `ci-runners`.                                                                                                                                                                        |
 | `hostcache`                      | The host caches keep their default caps (100, 60 and 50 GiB) and the Actions cache serves each `repositories` entry's `repository_id`; with neither ids, `install.sh` refuses (`missing_hostcache_repository_ids`). |
@@ -97,6 +98,17 @@ A deployment that sets `"name_prefix": "codepress"` and `"names": {"title": "Cod
 ### Provider plugins
 
 A class's `provider` is `local` (the fcd pool) or the provider a plugin names. `providers.plugins` lists them: `{"module": ..., "path": ..., "provider": ..., "settings": {...}}`. The scheduler imports the module by name (with `path`, if given, first on the import path) and calls its `create(context)`, which returns the fleet the scheduler drives for that provider. The fleet's `routes()` adds endpoints under `/host/` to the scheduler's listener. `linux/providers.py` documents the contract. Remote hosts (`remote_hosts.py`) stay closed and plug in this way, with their token issuer and key set URL in the plugin's own `settings`. A plugin provider's classes, their labels and any `spill` from a local class are all config; the package ships none.
+
+### Controller-only mode
+
+A deployment whose classes all belong to plugin providers (no class has provider `local`) runs no fcd pool. Its host is a controller: a small machine with no KVM that runs only the scheduler and the route guard, while the plugin's fleet runs the jobs. `host.mode` says which a host is: `"pool"` (the local fcd pool) or `"controller"`. Unset, the classes decide. A contradiction is refused when the config loads: `"controller"` beside a local class is `controller_mode_local_class` (a config without `classes` has the four local default classes), `"pool"` with no local class is `pool_mode_without_local_class`, and any other value is `invalid_host_mode`.
+
+On a controller:
+
+- **The scheduler** has no `local` provider: it never asks fcd for metrics or adoption, and `/status.json` lists only the plugin providers.
+- **The route guard** never probes fcd. It reads the plugin fleet's health from the scheduler's `/status.json` `remote` instead: `"healthy": true` is healthy, `false` is `plugin_fleet_unhealthy[:<reason>]`, a missing `remote` is `plugin_fleet_missing`, and a missing or non-boolean `healthy` is `plugin_fleet_health_invalid`. Each is waited out for `unhealthy_s`, as fcd's `degraded` is. A plugin class's route is set to that class's own labels. On a pool host every route keeps the label set it had before (`<prefix>-ci-<class>`), a plugin class's included.
+- **`install.sh`** makes the user, lingering, the sudoers drop-in and the config copy, then installs the scheduler, the route guard and (with `uplink_watch`) the uplink watch. It adds no kvm group, VM slice, IPv4 forwarding, host caches, image or fcd, and it writes the polkit rule only when `install.polkit_units` is set.
+- **`doctor`** prints a `mode` line and checks the config, the uplink interface, the App key and installations, delivery and the listener's port. It skips the KVM, Firecracker, volume, slice, forwarding, memory, address and host cache checks.
 
 ### The primary repository
 

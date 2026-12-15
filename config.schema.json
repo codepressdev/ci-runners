@@ -1228,6 +1228,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "mode": {
+          "description": "pool runs the local fcd pool; controller runs only the scheduler and the route guard. Unset: controller when no class has provider local.",
+          "enum": ["pool", "controller"]
+        },
         "rootfs_size_gib": {
           "description": "Whole GiB of each guest's root disk. Default: the image profile's, else 80.",
           "type": "integer",

@@ -258,5 +258,64 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual({c["status"] for c in json.loads(out)} - {"ok", "warn"}, set())
 
 
+def controller_config():
+    """The example as a controller-only deployment: every class a plugin provider's, no host caches."""
+    raw = {key: value for key, value in EXAMPLE.items() if key not in ("hostcache", "install")}
+    raw["host"] = {"mode": "controller"}
+    raw["providers"] = {"plugins": [{"module": "spot_fleet", "provider": "spot"}]}
+    raw["classes"] = [{"name": "spot-x", "provider": "spot", "placement_class": "spot-x",
+                       "labels": ["self-hosted", "Linux", "X64", "spot-x"]}]
+    raw["route_guard"] = {"enabled": False, "known_classes": ["spot-x"],
+                          "route_variables": {"RUNNER_LINUX_SMALL": "spot-x"}}
+    return raw
+
+
+class ControllerOnlyTest(unittest.TestCase):
+    def small_cloud_instance(self):
+        """A small machine with no KVM, no Firecracker, no fcd volume, no VM slice, IPv4 forwarding off, 2 GiB of
+        memory and only a private address."""
+        system = FakeSystem()
+        system.has_kvm = False
+        system.paths = {f"/sys/class/net/{EXAMPLE['uplink_watch']['iface']}"}
+        system.firecracker = ""
+        system.xfs = ""
+        system.slices = set()
+        system.forward = False
+        system.memory = 2.0
+        system.addrs = ["10.0.0.5"]  # leak-check: allow a generic RFC 1918 address, the point of the test
+        return system
+
+    def test_a_controller_on_a_tree_with_no_kvm_reports_no_kvm_problem(self):
+        status, out = run_doctor(controller_config(), self.small_cloud_instance())
+        self.assertEqual(status, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertNotIn("WARN", out)
+        self.assertNotIn("kvm:", out)
+        self.assertIn("OK    mode: controller-only", out)
+        for name in ("config", "uplink_iface", "app_key", "app_installed", "delivery", "ports"):
+            self.assertIn(f"OK    {name}:", out)
+        for name in ("firecracker", "reflink", "slice", "ip_forward", "host_memory", "host_address"):
+            self.assertNotIn(f" {name}:", out)
+
+    def test_it_still_checks_the_app_and_the_listener(self):
+        system = self.small_cloud_instance()
+        system.key_ok = False
+        system.listening = 'LISTEN 0 128 0.0.0.0:8787 0.0.0.0:* users:(("nc",pid=9,fd=3))'
+        system.cmdlines = {"9": "nc -l 8787"}
+        report = doctor.doctor(controller_config(), system)
+        self.assertEqual(statuses(report)["app_key"], "fail")
+        self.assertEqual(statuses(report)["ports"], "fail")
+        ports = [c for c in report.checks if c["check"] == "ports"][0]["detail"]
+        self.assertIn("8787 (wanted by scheduler.py)", ports)
+        system.listening = 'LISTEN 0 128 127.0.0.1:8802 0.0.0.0:* users:(("nc",pid=9,fd=3))'
+        report = doctor.doctor(controller_config(), system)
+        self.assertEqual(statuses(report)["ports"], "ok")  # the host caches' ports are not a controller's
+
+    def test_a_pool_config_on_the_same_machine_still_fails_on_kvm(self):
+        _status, out = run_doctor(EXAMPLE, self.small_cloud_instance())
+        self.assertIn("FAIL  kvm:", out)
+        self.assertNotIn("OK    mode:", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,12 @@ There are no built-in deployment values: no repository, public URL, route variab
 - `scorecard.path`: a hosted-runner comparison file the status page and the router's start marks read (absolute, or
   under the root). Default none: no such file is read.
 - `name_prefix` and `names`: the names the runtime gives the host (ci_names.py). Default prefix ci-runners.
+- `host.mode`: `"pool"` or `"controller"`. Unset, the classes decide: a deployment is controller-only when no class of
+  the registry has provider `local` (every class belongs to a plugin provider), else a pool host. A controller-only
+  host runs only the scheduler and the route guard: no fcd, no image, no host caches, no VM slice, no KVM (README,
+  "Controller-only mode"). A contradiction is refused at load: `"controller"` beside a local class
+  (`controller_mode_local_class`; a config without `classes` has the four local default classes), `"pool"` with no
+  local class (`pool_mode_without_local_class`), any other value (`invalid_host_mode`). host_mode resolves it.
 - `admission.priority_room`: true (the default) or false. While a higher-priority repository's job is
   refused for room, the scheduler starts no VM for a lower-priority repository, its `min_vms` floor excepted.
 
@@ -461,6 +467,40 @@ def plugin_providers(raw):
         return frozenset(entry["provider"] for entry in plugins(raw))
     except RuntimeConfigError:
         return frozenset()
+
+
+HOST_MODES = ("pool", "controller")
+
+
+def host_mode(raw, local_classes=None):
+    """`host.mode` resolved: "controller" (no local class: the scheduler and the route guard only) or "pool" (this host
+    runs the local fcd pool). `local_classes`: the registry's classes of provider `local`; None reads them from `raw`'s
+    `classes` with ci_classes (a refused registry raises its ValueError). Contradictions raise RuntimeConfigError:
+    `invalid_host_mode`, `controller_mode_local_class`, `pool_mode_without_local_class`."""
+    host = (raw or {}).get("host")
+    mode = host.get("mode") if isinstance(host, dict) else None
+    if mode is not None and mode not in HOST_MODES:
+        raise RuntimeConfigError("invalid_host_mode", f"host.mode must be one of {', '.join(HOST_MODES)}, not {mode!r}")
+    if local_classes is None:
+        import ci_classes
+
+        local_classes = ci_classes.from_config(raw).of_provider(ci_classes.LOCAL)
+    local = tuple(local_classes)
+    if mode == "controller" and local:
+        raise RuntimeConfigError(
+            "controller_mode_local_class",
+            f"host.mode is controller, but classes {list(local)} have provider local (a config without classes has the "
+            "four local default classes): give every class a plugin provider, or remove host.mode")
+    if mode == "pool" and not local:
+        raise RuntimeConfigError(
+            "pool_mode_without_local_class",
+            "host.mode is pool, but no class has provider local: use controller, or remove host.mode")
+    return "pool" if local else "controller"
+
+
+def controller_only(raw, local_classes=None):
+    """Whether config.json `raw` describes a controller-only host (host_mode)."""
+    return host_mode(raw, local_classes) == "controller"
 
 
 def scorecard_path(raw, root):

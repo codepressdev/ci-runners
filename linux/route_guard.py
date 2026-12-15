@@ -102,6 +102,15 @@ which unsets the routes. A full root once kept a server's scheduler down until s
 unreadable disk is the warning `root_free_unreadable`. Each change between ok, low, critical and unreadable is logged
 once (`root_free`).
 
+Controller-only mode (ci_runtime_config.host_mode: `host.mode` "controller", or no class of provider `local`): this
+host runs no fcd, so fcd is never asked. In its place the plugin fleet's own health is read from the scheduler's
+/status.json `remote` (the fleet's `health()`, providers.py): it must carry `"healthy": true`; `false` is the reason
+`plugin_fleet_unhealthy[:<its "reason">]`, a missing `remote` is `plugin_fleet_missing` and a missing or non-boolean
+`healthy` is `plugin_fleet_health_invalid`. Each is waited out for `unhealthy_s`, like fcd `degraded`. Every other
+rule above is unchanged. On a controller a route of a plugin provider's class is set to that class's own registry
+labels. A pool host's routes keep the label set above for every class, a plugin provider's included, exactly as before
+this mode existed.
+
 Does nothing unless `route_guard.enabled` is true in `<root>/config.json`.
 
 A guard on the server cannot see the server die, so `offhost-probe` and
@@ -170,13 +179,14 @@ def log(event, **fields):
     )
 
 
-def route_value(kind, label_prefix):
+def route_value(kind, label_prefix, labels=None):
     """The compact array the workflows compare against, standard spelling: the label set of a local class with
-    this deployment's label prefix."""
-    return json.dumps(ci_classes.linux_labels(kind, label_prefix), separators=(",", ":"))
+    this deployment's label prefix, or `labels[kind]` (a plugin provider's class: its registry labels)."""
+    values = (labels or {}).get(kind) or ci_classes.linux_labels(kind, label_prefix)
+    return json.dumps(list(values), separators=(",", ":"))
 
 
-def wanted(desired, classes, routes, label_prefix):
+def wanted(desired, classes, routes, label_prefix, labels=None):
     """The value every route variable in `routes` ({variable: class}) must have; None means unset.
 
     `classes` names server classes (every route of that class) and/or single route variables, so one
@@ -184,7 +194,7 @@ def wanted(desired, classes, routes, label_prefix):
     RUNNER_LINUX_ARM_MEDIUM without RUNNER_LINUX_X64_MEDIUM)."""
     if desired == "on":
         return {
-            name: route_value(kind, label_prefix) if kind in classes or name in classes else None
+            name: route_value(kind, label_prefix, labels) if kind in classes or name in classes else None
             for name, kind in routes.items()
         }
     return dict.fromkeys(routes)
@@ -212,6 +222,9 @@ class Config:
     token_path: str | None = None  # a file holding a token, instead of the App's
     public_url: str | None = None  # where the tunnel serves /health to the world; None: not probed
     names: ci_names.Names = ci_names.DEFAULT  # config.json's names: the route values' label prefix, the User-Agent
+    # Controller-only (ci_runtime_config.host_mode): no fcd here; the plugin fleet's health is read instead.
+    controller: bool = False
+    labels: dict = dataclasses.field(default_factory=dict)  # a plugin provider's class -> its registry labels
     # Operational timers and thresholds; every one has a GUARD_<NAME> override.
     tick_s: float = 15.0
     unhealthy_s: float = 60.0
@@ -269,6 +282,7 @@ def load_config(path, env=None, root=None):
     classes = section.get("classes") or []
     if not isinstance(classes, list) or not set(classes) <= set(known) | set(routes):
         raise ValueError(f"route_guard.classes names {', '.join(known)}, or single route variables")
+    controller, labels = host_view(raw)
     port = (raw.get("webhook") or {}).get("port", 8787)
     cfg = Config(
         repo=repository,
@@ -283,6 +297,8 @@ def load_config(path, env=None, root=None):
         token_path=section.get("token_path"),
         public_url=(section.get("public_url") or ci_runtime_config.public_url(raw) or "").rstrip("/") or None,
         names=names,
+        controller=controller,
+        labels=labels,
     )
     for name in KNOBS:
         value = section.get(name, getattr(cfg, name))
@@ -302,6 +318,27 @@ def load_config(path, env=None, root=None):
         if getattr(cfg, name) not in published:
             raise ValueError(f"{name} must be one of the scheduler's published windows {published}")
     return cfg
+
+
+def host_view(raw):
+    """(controller-only, {plugin provider's class: its labels}) of config.json `raw`; the labels only on a controller,
+    so a pool host's route values stay the label set above for every class. A registry ci_classes refuses
+    is the scheduler's to report (the guard does not judge it): then only an explicit `host.mode` decides, and no
+    class has labels of its own. A contradictory host.mode raises RuntimeConfigError (ci_runtime_config.host_mode)."""
+    try:
+        registry = ci_classes.from_config(raw)
+    except ValueError:
+        registry = None
+    if registry is None:
+        mode = ((raw.get("host") or {}) if isinstance(raw.get("host"), dict) else {}).get("mode")
+        if mode is not None and mode not in ci_runtime_config.HOST_MODES:
+            ci_runtime_config.host_mode(raw, ())  # raises invalid_host_mode
+        return mode == "controller", {}
+    controller = ci_runtime_config.controller_only(raw, registry.of_provider(ci_classes.LOCAL))
+    if not controller:
+        return False, {}
+    labels = {spec.name: list(spec.labels) for spec in registry.classes if spec.provider != ci_classes.LOCAL}
+    return True, labels
 
 
 # ----------------------------------------------------------------- GitHub access
@@ -470,6 +507,21 @@ def probe_fcd(cfg):
     if not isinstance(reply, dict) or not reply.get("ok"):
         return "fcd_error"
     return None if reply.get("status") == "ok" else "fcd_degraded"
+
+
+def fleet_health(status):
+    """None when the scheduler's /status.json says its plugin fleet is healthy (`remote.healthy` true), else the
+    reason (controller-only mode, where it stands in for fcd)."""
+    remote = status.get("remote") if isinstance(status, dict) else None
+    if not isinstance(remote, dict):
+        return "plugin_fleet_missing"
+    healthy = remote.get("healthy")
+    if healthy is True:
+        return None
+    if healthy is False:
+        reason = remote.get("reason")
+        return "plugin_fleet_unhealthy" + (f":{reason}" if isinstance(reason, str) and reason else "")
+    return "plugin_fleet_health_invalid"
 
 
 def root_free(cfg, free_bytes):
@@ -832,8 +884,8 @@ class Guard:
     # --- one pass
 
     def observe(self):
-        """(service, immediate) reasons from the scheduler, fcd and the public tunnel. What only
-        means the server is full is left out of them and kept in `self.capacity`."""
+        """(service, immediate) reasons from the scheduler, fcd (controller-only: the plugin fleet) and the public
+        tunnel. What only means the server is full is left out of them and kept in `self.capacity`."""
         service, immediate = [], []
         self.capacity = unknown_capacity(self.cfg.known_classes)
         self.queue_wait = None
@@ -849,7 +901,12 @@ class Guard:
                     self.capacity = read_capacity(status, explained, self.cfg.known_classes)
                 waits = status.get("latency_windows_by_class")
                 self.queue_wait = waits if isinstance(waits, dict) else None
-            reason = self.fcd_probe()
+            if self.cfg.controller:
+                # No fcd on a controller: the plugin fleet's health, from the same status (none when unreachable,
+                # which is already the reason above).
+                reason = fleet_health(status) if status is not None else None
+            else:
+                reason = self.fcd_probe()
             if reason:
                 service.append(reason)
             stale, reason = self.public_probe()
@@ -952,7 +1009,7 @@ class Guard:
             if self.desired is None:
                 self.routes, self.permission, self.error = current, "ok", None
                 return
-            want = wanted(self.desired, self.cfg.classes, self.cfg.routes, self.cfg.names.label_prefix)
+            want = wanted(self.desired, self.cfg.classes, self.cfg.routes, self.cfg.names.label_prefix, self.cfg.labels)
             if self.desired == "on" and self.settled == want and current != want:
                 # Someone else changed routes the guard had verified (the off-host
                 # guard, a person): that is a flip to Blacksmith, not a fight to win.

@@ -20,6 +20,10 @@ Checks, in order:
 - app_installed: the App is installed on each configured repository (GitHub's /repos/OWNER/NAME/installation);
 - delivery: webhook mode reaches the public /health through its tunnel, or polling mode, which needs no public URL;
 - ports: the scheduler's listener and the host caches' ports are free or held by those services.
+
+A controller-only config (ci_runtime_config.host_mode: no fcd pool on this host) says so in a `mode` line and runs
+only config, uplink_iface, app_key, app_installed, delivery and ports (the listener's port alone): a controller has
+no /dev/kvm, Firecracker, fcd volume, VM slice, IPv4 forwarding duty, builder VM or host caches to check.
 """
 
 import argparse
@@ -290,9 +294,9 @@ def check_delivery(report, system, raw):
                     "webhook and public_url to use polling mode")
 
 
-def check_ports(report, system, raw):
+def check_ports(report, system, raw, controller=False):
     listener = (raw.get("webhook") or {}).get("port") or (raw.get("scheduler") or {}).get("port") or DEFAULT_LISTENER_PORT
-    wanted = {listener: "scheduler.py", **HOSTCACHE_PORTS}
+    wanted = {listener: "scheduler.py", **({} if controller else HOSTCACHE_PORTS)}
     status, out = system.capture(["ss", "-H", "-ltnp"])
     if status != 0:
         report.warn("ports", "ss is not available, so the ports were not checked", "apt-get install iproute2")
@@ -326,7 +330,15 @@ def doctor(raw, system, fix=False):
         report.fail("config", "; ".join(problems), "correct each field named, against config.schema.json")
     else:
         report.ok("config", "config.json matches config.schema.json and loads")
-    check_kvm(report, system)
+    try:
+        controller = ci_install.controller_only(raw)
+    except (ValueError, KeyError, TypeError):
+        controller = False  # the config check above names it; check the host as a pool host
+    if controller:
+        report.ok("mode", "controller-only (host.mode, or no class of provider local): no KVM, Firecracker or VM "
+                          "slice is needed here")
+    else:
+        check_kvm(report, system)
     try:
         names = ci_names.from_config(raw)
         settings = host_settings.settings(raw)
@@ -335,19 +347,20 @@ def doctor(raw, system, fix=False):
     if fix and system.euid() != 0:
         report.fail("fix", "--fix needs root", "run sudo doctor --fix")
         fix = False
-    check_firecracker(report, system, names)
-    check_reflink(report, system)
-    check_slice(report, system, names, fix)
-    check_ip_forward(report, system, names, fix)
-    check_memory(report, system, settings)
-    check_address(report, system, settings)
+    if not controller:
+        check_firecracker(report, system, names)
+        check_reflink(report, system)
+        check_slice(report, system, names, fix)
+        check_ip_forward(report, system, names, fix)
+        check_memory(report, system, settings)
+        check_address(report, system, settings)
     check_uplink(report, system, raw)
     repositories = []
     for entry in raw.get("repositories") or []:
         repositories.append(entry["repository"] if isinstance(entry, dict) else entry)
     check_app(report, system, raw, repositories)
     check_delivery(report, system, raw)
-    check_ports(report, system, raw)
+    check_ports(report, system, raw, controller)
     return report
 
 

@@ -15,6 +15,7 @@ from unittest import mock
 import urllib.error
 import urllib.parse
 
+import ci_classes
 import ci_names
 import github_app
 import maintenance_hold
@@ -343,6 +344,142 @@ class RestoreTests(GuardCase):
         self.run_for(1200)
         self.assertEqual(self.routes_on(), [])
         self.assertEqual(self.gh.sets(), [])
+
+
+SPOT = "spot-x"  # a plugin provider's class; deliberately no deployment's name
+SPOT_LABELS = ["self-hosted", "Linux", "X64", "spot-pool-x"]
+SPOT_VALUE = '["self-hosted","Linux","X64","spot-pool-x"]'
+SPOT_ROUTES = {"RUNNER_LINUX_X64_SMALL": SPOT, "RUNNER_LINUX_ARM_SMALL": SPOT}
+
+
+class ControllerOnlyTests(GuardCase):
+    """A controller-only host (no local class): fcd is never read; the plugin fleet's health, from the scheduler's
+    /status.json `remote`, stands in for it. Every other rule is the pool host's."""
+
+    def setUp(self):
+        self.fleet = {"healthy": True}  # the scheduler's `remote` (the fleet's health()); None: no remote at all
+        self.fcd_reads = 0
+        super().setUp()
+
+    def make(self, **overrides):
+        guard = super().make(**{"controller": True, "classes": (SPOT,), "known_classes": (SPOT,),
+                                "routes": dict(SPOT_ROUTES), "labels": {SPOT: SPOT_LABELS}, **overrides})
+        guard.fcd_probe = self.read_fcd
+        return guard
+
+    def read_fcd(self):
+        self.fcd_reads += 1
+        return "fcd_unreachable"  # there is none on a controller
+
+    def probe_scheduler(self):
+        status, reason = super().probe_scheduler()
+        if status is not None:
+            status["queue"][SPOT] = {"oldest_unserved_s": self.unserved.get(SPOT)}
+            if self.runner_health_windows is not None:
+                for window in status["runner_health_windows"].values():
+                    window[SPOT] = {"runner_never_online": 0, "job_bound": 0}
+            if self.fleet is not None:
+                status["remote"] = {**self.fleet, "classes": {SPOT: {"live": True, "headroom": 2}}}
+        return status, reason
+
+    def arm(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertEqual(self.routes_on(), sorted(SPOT_ROUTES))
+
+    def test_it_stays_healthy_with_no_fcd_and_sets_the_class_labels(self):
+        self.arm()
+        self.run_for(3600)
+        self.assertEqual(self.fcd_reads, 0)
+        self.assertEqual(self.routes_on(), sorted(SPOT_ROUTES))
+        self.assertEqual({self.gh.vars[name] for name in SPOT_ROUTES}, {SPOT_VALUE})
+        self.assertTrue(self.state()["healthy"])
+        self.assertEqual(len(self.flips()), 1)
+
+    def test_an_unhealthy_fleet_unsets_every_route_after_unhealthy_s_and_not_before(self):
+        self.arm()
+        self.fleet = {"healthy": False, "reason": "no_spot_capacity"}
+        self.run_for(45)
+        self.assertEqual(self.routes_on(), sorted(SPOT_ROUTES))  # within the 60 s of doubt
+        self.fleet = {"healthy": True}
+        self.run_for(120)
+        self.assertEqual(self.routes_on(), sorted(SPOT_ROUTES))  # a blip changes nothing
+        self.fleet = {"healthy": False, "reason": "no_spot_capacity"}
+        started = self.clock()
+        while self.routes_on() and self.clock() - started < 120:
+            self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertGreaterEqual(self.clock() - started, self.guard.cfg.unhealthy_s)
+        self.assertEqual(self.flips()[-1]["direction"], "off")
+        self.assertIn("plugin_fleet_unhealthy:no_spot_capacity", self.flips()[-1]["reasons"])
+        self.fleet = {"healthy": True}
+        self.tick(0)
+        self.run_for(600)
+        self.assertEqual(self.routes_on(), sorted(SPOT_ROUTES))
+        self.assertEqual(self.fcd_reads, 0)
+
+    def test_a_fleet_that_cannot_say_it_is_healthy_counts_as_unhealthy(self):
+        for fleet, reason in ((None, "plugin_fleet_missing"), ({}, "plugin_fleet_health_invalid"),
+                              ({"healthy": "yes"}, "plugin_fleet_health_invalid"),
+                              ({"healthy": False}, "plugin_fleet_unhealthy")):
+            with self.subTest(fleet=fleet):
+                self.fleet = fleet
+                self.assertEqual(self.guard.observe(), ([reason], []))
+
+    def test_the_other_rules_are_unchanged(self):
+        self.arm()
+        self.unserved = {SPOT: 91.0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn(f"queued_unserved:{SPOT}:91s", self.flips()[-1]["reasons"])
+
+    def test_a_pool_host_still_reads_fcd(self):
+        self.guard = super().make()
+        self.fcd = "fcd_degraded"
+        self.assertIn("fcd_degraded", self.guard.observe()[0])
+
+    def test_load_config_reads_controller_mode_and_plugin_labels(self):
+        base = {**FIXTURE, "providers": {"plugins": [{"module": "spot_fleet", "provider": "spot"}]},
+                "classes": [{"name": SPOT, "provider": "spot", "placement_class": SPOT, "labels": SPOT_LABELS}],
+                "route_guard": {"known_classes": [SPOT], "route_variables": SPOT_ROUTES}}
+        for host in ({}, {"host": {"mode": "controller"}}):
+            with self.subTest(host=host):
+                path = self.tmp / "config.json"
+                path.write_text(json.dumps({**base, **host}))
+                cfg = route_guard.load_config(path, env={}, root=self.tmp)
+                self.assertTrue(cfg.controller)
+                self.assertEqual(cfg.labels, {SPOT: SPOT_LABELS})
+        path = self.tmp / "config.json"
+        path.write_text(json.dumps(FIXTURE))
+        cfg = route_guard.load_config(path, env={}, root=self.tmp)
+        self.assertFalse(cfg.controller)
+        self.assertEqual(cfg.labels, {})
+        path.write_text(json.dumps({**FIXTURE, "host": {"mode": "controller"}}))
+        with self.assertRaisesRegex(ValueError, "^controller_mode_local_class: "):
+            route_guard.load_config(path, env={}, root=self.tmp)
+
+    def test_a_pool_host_with_a_plugin_class_keeps_the_route_values_of_main(self):
+        """A pool host (a local class beside a plugin class, as on the live server) sets every route, the plugin
+        class's included, to the label set it set before controller-only mode: never the plugin's registry labels."""
+        routes = {"RUNNER_LINUX_X64_SMALL": "small", **SPOT_ROUTES}
+        raw = {**FIXTURE, "providers": {"plugins": [{"module": "spot_fleet", "provider": "spot"}]},
+               "classes": [{"name": "small"},
+                           {"name": SPOT, "provider": "spot", "placement_class": SPOT, "labels": SPOT_LABELS}],
+               "route_guard": {"classes": ["small", SPOT], "known_classes": ["small", SPOT], "route_variables": routes}}
+        for host in ({}, {"host": {"mode": "pool"}}):
+            with self.subTest(host=host):
+                path = self.tmp / "config.json"
+                path.write_text(json.dumps({**raw, **host}))
+                cfg = route_guard.load_config(path, env={}, root=self.tmp)
+                self.assertFalse(cfg.controller)
+                self.assertEqual(cfg.labels, {})
+                want = route_guard.wanted("on", cfg.classes, cfg.routes, cfg.names.label_prefix, cfg.labels)
+                prefix = cfg.names.label_prefix
+                # main's route value: route_value(kind, label_prefix), the local label set of the class's name
+                main = {name: json.dumps(ci_classes.linux_labels(kind, prefix), separators=(",", ":"))
+                        for name, kind in routes.items()}
+                self.assertEqual(want, main)
+                self.assertNotEqual(want["RUNNER_LINUX_ARM_SMALL"], SPOT_VALUE)  # the registry labels differ
 
 
 class FlipOffTests(GuardCase):

@@ -22,6 +22,12 @@ It installs nothing by itself that another installer of this package already ins
    hostcache/install-hostcache.sh, install-route-guard.sh (as the CI user) and, with an `uplink_watch` section,
    install-uplink-watch.sh. Each is idempotent and refuses with its own named error; the first failure stops here.
 
+A controller-only deployment (ci_runtime_config.host_mode: `host.mode` "controller", or no class of provider `local`)
+runs on a small machine with no KVM: the scheduler and the route guard only. Its plan has no kvm group, no VM slice
+or IPv4 forwarding, no host caches (their settings file, polkit default and installer), no bootstrap or image and no
+fcd/install-fcd.sh; the user, lingering, sudoers, the config copy, the scheduler, the route guard and (when
+configured) the uplink watch are as on a pool host. `install.polkit_units` is then written only when the config sets it.
+
 Re-running is safe: every step above is skipped or leaves the machine as it was when nothing changed.
 
 --dry-run needs no root: it prints the plan (one line per file and per command). Without --root it changes nothing on
@@ -84,14 +90,29 @@ def config_problems(raw, schema=None):
     if found:
         return found  # the loaders would only repeat them less clearly
     checks = (("names", lambda: ci_names.from_config(raw)), ("host", lambda: host_settings.settings(raw)),
-              ("repositories", lambda: ci_runtime_config.repositories(raw)), ("route_guard", lambda: _guard(raw)),
-              ("hostcache.repository_ids", lambda: hostcache_repository_ids(raw)))
+              ("repositories", lambda: ci_runtime_config.repositories(raw)), ("route_guard", lambda: _guard(raw)))
     for field, check in checks:
         try:
             check()
         except (ValueError, KeyError, TypeError, InstallError) as error:
             found.append(f"{field} {error}")
+    try:
+        controller = controller_only(raw)
+    except (ValueError, KeyError, TypeError) as error:
+        field = "host.mode" if isinstance(error, ci_runtime_config.RuntimeConfigError) else "classes"
+        found.append(f"{field} {error}")
+        controller = False
+    if not controller:  # a controller-only host has no host caches to serve repositories
+        try:
+            hostcache_repository_ids(raw)
+        except InstallError as error:
+            found.append(f"hostcache.repository_ids {error}")
     return found
+
+
+def controller_only(raw):
+    """Whether `raw` is a controller-only deployment (ci_runtime_config.host_mode): no fcd pool on this host."""
+    return ci_runtime_config.controller_only(raw)
 
 
 def _guard(raw):
@@ -263,6 +284,7 @@ def plan(raw, facts, env=None, work=None):
     root = names.root
     config_path = f"{root}/config.json"
     install = raw.get("install") or {}
+    controller = controller_only(raw)
     actions = []
     files = steps = actions  # one ordered list: a file is written where it stands among the commands
 
@@ -276,23 +298,37 @@ def plan(raw, facts, env=None, work=None):
         # bootstrap.py --host-setup makes the user without a home; its user services need one.
         steps.append(Step("home", ["usermod", "--home", home, names.user], when=f"its home was {facts.user_home}"))
     steps.append(Step("home dir", ["install", "-d", "-o", names.user, "-g", names.group, "-m", "0750", home]))
-    steps.append(Step("kvm", ["usermod", "--append", "--groups", "kvm", names.user]))
+    if controller:
+        steps.append(Step("vm host", [], when="controller-only host: no kvm group, VM slice, IPv4 forwarding, host "
+                                              "caches, image or fcd"))
+    else:
+        steps.append(Step("kvm", ["usermod", "--append", "--groups", "kvm", names.user]))
     steps.append(Step("linger", ["loginctl", "enable-linger", names.user]))
 
     # 3. This installer's own files.
-    files.append(File(str(SYSTEM_UNITS / names.slice), bootstrap.slice_unit_text(names)))
-    sysctl = f"/etc/sysctl.d/90-{names.prefix}-ip-forward.conf"
-    files.append(File(sysctl, bootstrap.IP_FORWARD_SYSCTL))
-    steps.append(Step("slice", ["systemctl", "daemon-reload"]))
-    steps.append(Step("slice", ["systemctl", "start", names.slice]))
-    steps.append(Step("ip_forward", ["sysctl", "--load", sysctl]))
+    if not controller:
+        files.append(File(str(SYSTEM_UNITS / names.slice), bootstrap.slice_unit_text(names)))
+        sysctl = f"/etc/sysctl.d/90-{names.prefix}-ip-forward.conf"
+        files.append(File(sysctl, bootstrap.IP_FORWARD_SYSCTL))
+        steps.append(Step("slice", ["systemctl", "daemon-reload"]))
+        steps.append(Step("slice", ["systemctl", "start", names.slice]))
+        steps.append(Step("ip_forward", ["sysctl", "--load", sysctl]))
     commands = install.get("sudo_commands") or []
     files.append(File(f"/etc/sudoers.d/{names.prefix}-ci-runners", sudoers(names, commands) if commands else "",
                       mode=0o440))
-    files.append(File(f"/etc/polkit-1/rules.d/50-{names.prefix}-ci-runners.rules",
-                      polkit_rule(names, install.get("polkit_units", list(HOSTCACHE_UNITS)))))
+    if not controller or "polkit_units" in install:
+        files.append(File(f"/etc/polkit-1/rules.d/50-{names.prefix}-ci-runners.rules",
+                          polkit_rule(names, install.get("polkit_units", list(HOSTCACHE_UNITS)))))
     steps.append(Step("state dir", ["install", "-d", "-o", names.user, "-g", names.group, "-m", "0700", root]))
     files.append(File(config_path, json.dumps(raw, indent=2) + "\n", mode=0o600, owner=names.user, group=names.group))
+    uplink = raw.get("uplink_watch")
+    if controller:
+        # 3 (the uplink watch's settings) and 5 (the scheduler, the route guard, the uplink watch): no 4.
+        actions += _uplink_settings(names, uplink)
+        actions += _scheduler(names, home, root, config_path)
+        actions += _route_guard(names, home, root, config_path)
+        actions += _uplink_watch(names, uplink, config_path)
+        return actions
     cache = {**HOSTCACHE_DEFAULTS, **(raw.get("hostcache") or {})}
     hostcache_settings = {"HOSTCACHE_GITHUB_APP_CONFIG": config_path,
                           "HOSTCACHE_CACHE_REPOSITORY_IDS": ",".join(map(str, hostcache_repository_ids(raw))),
@@ -301,10 +337,7 @@ def plan(raw, facts, env=None, work=None):
                           "HOSTCACHE_TURBO_MAX_GIB": _number(cache["turbo_max_gib"])}
     files.append(File(names.hostcache_env_file, settings_lines(hostcache_settings),
                       merge_keys=tuple(hostcache_settings)))
-    uplink = raw.get("uplink_watch")
-    if uplink is not None:
-        values = {"UPLINK_WATCH_IFACE": uplink["iface"]} if uplink.get("iface") else {}
-        files.append(File(names.uplink_env_file, settings_lines(values), merge_keys=("UPLINK_WATCH_IFACE",)))
+    actions += _uplink_settings(names, uplink)
 
     # 4. A first image, when there is none.
     work = work or f"/var/tmp/{names.prefix}-bootstrap"
@@ -333,16 +366,7 @@ def plan(raw, facts, env=None, work=None):
     as_root = {"CI_RUNNERS_CONFIG": config_path}
     steps.append(Step("fcd", ["bash", "<package>/linux/fcd/install-fcd.sh"], env=dict(as_root)))
 
-    user_units = f"{home}/.config/systemd/user"
-    as_user = {"CI_SERVER_ROOT": root, "CI_RUNNERS_CONFIG": config_path}
-    files.append(File(f"{user_units}/ci-server-scheduler.service",
-                      unit_as_installed("ci-server-scheduler.service", names, {"ROOT": root}),
-                      owner=names.user, group=names.group, by="install-scheduler.sh"))
-    for unit in ("ci-server-scheduler-recover.service", "ci-server-scheduler-recover.timer"):
-        files.append(File(f"{user_units}/{unit}", unit_as_installed(unit, names, {"ROOT": root}),
-                          owner=names.user, group=names.group, by="install-scheduler.sh"))
-    steps.append(Step("scheduler", ["bash", "<package>/linux/install-scheduler.sh", "--enable", "--start"],
-                      user=names.user, env=dict(as_user)))
+    actions += _scheduler(names, home, root, config_path)
 
     by = "install-hostcache.sh"
     files.append(File(str(SYSTEM_UNITS / "ci-hostcache@.service"),
@@ -350,23 +374,54 @@ def plan(raw, facts, env=None, work=None):
     files.append(File(f"{names.hostcache_libexec}/names.json", names_json(names), by=by))
     steps.append(Step("hostcache", ["bash", "<package>/linux/hostcache/install-hostcache.sh"], env=dict(as_root)))
 
-    files.append(File(f"{user_units}/ci-server-route-guard.service",
-                      unit_as_installed("ci-server-route-guard.service", names, {"ROOT": root}),
-                      owner=names.user, group=names.group, by="install-route-guard.sh"))
-    steps.append(Step("route guard", ["bash", "<package>/linux/install-route-guard.sh", "--enable", "--start"],
-                      user=names.user, env=dict(as_user)))
-
-    if uplink is not None:
-        by = "install-uplink-watch.sh"
-        files.append(File(str(SYSTEM_UNITS / "ci-server-uplink-watch.service"),
-                          unit_as_installed("ci-server-uplink-watch.service", names, {"LIBDIR": names.uplink_libdir}),
-                          by=by))
-        files.append(File(str(SYSTEM_UNITS / "ci-server-uplink-watch.timer"),
-                          unit_as_installed("ci-server-uplink-watch.timer", names), by=by))
-        files.append(File(f"{names.uplink_libdir}/names.json", names_json(names), by=by))
-        steps.append(Step("uplink watch", ["bash", "<package>/linux/install-uplink-watch.sh", "install", "--config",
-                                           config_path, "--enable", "--start"]))
+    actions += _route_guard(names, home, root, config_path)
+    actions += _uplink_watch(names, uplink, config_path)
     return actions
+
+
+def _uplink_settings(names, uplink):
+    if uplink is None:
+        return []
+    values = {"UPLINK_WATCH_IFACE": uplink["iface"]} if uplink.get("iface") else {}
+    return [File(names.uplink_env_file, settings_lines(values), merge_keys=("UPLINK_WATCH_IFACE",))]
+
+
+def _as_user(root, config_path):
+    return {"CI_SERVER_ROOT": root, "CI_RUNNERS_CONFIG": config_path}
+
+
+def _scheduler(names, home, root, config_path):
+    user_units = f"{home}/.config/systemd/user"
+    actions = [File(f"{user_units}/ci-server-scheduler.service",
+                    unit_as_installed("ci-server-scheduler.service", names, {"ROOT": root}),
+                    owner=names.user, group=names.group, by="install-scheduler.sh")]
+    for unit in ("ci-server-scheduler-recover.service", "ci-server-scheduler-recover.timer"):
+        actions.append(File(f"{user_units}/{unit}", unit_as_installed(unit, names, {"ROOT": root}),
+                            owner=names.user, group=names.group, by="install-scheduler.sh"))
+    actions.append(Step("scheduler", ["bash", "<package>/linux/install-scheduler.sh", "--enable", "--start"],
+                        user=names.user, env=_as_user(root, config_path)))
+    return actions
+
+
+def _route_guard(names, home, root, config_path):
+    return [File(f"{home}/.config/systemd/user/ci-server-route-guard.service",
+                 unit_as_installed("ci-server-route-guard.service", names, {"ROOT": root}),
+                 owner=names.user, group=names.group, by="install-route-guard.sh"),
+            Step("route guard", ["bash", "<package>/linux/install-route-guard.sh", "--enable", "--start"],
+                 user=names.user, env=_as_user(root, config_path))]
+
+
+def _uplink_watch(names, uplink, config_path):
+    if uplink is None:
+        return []
+    by = "install-uplink-watch.sh"
+    return [File(str(SYSTEM_UNITS / "ci-server-uplink-watch.service"),
+                 unit_as_installed("ci-server-uplink-watch.service", names, {"LIBDIR": names.uplink_libdir}), by=by),
+            File(str(SYSTEM_UNITS / "ci-server-uplink-watch.timer"),
+                 unit_as_installed("ci-server-uplink-watch.timer", names), by=by),
+            File(f"{names.uplink_libdir}/names.json", names_json(names), by=by),
+            Step("uplink watch", ["bash", "<package>/linux/install-uplink-watch.sh", "install", "--config",
+                                  config_path, "--enable", "--start"])]
 
 
 def merged(existing, file):
@@ -507,7 +562,7 @@ def main(argv=None):
         facts = Facts.read(names, root)
         actions = plan(raw, facts, work=args.work)
         work = Path(args.work or f"/var/tmp/{names.prefix}-bootstrap")
-        if not args.dry_run and not facts.image_exists and (work / "build").exists():
+        if not args.dry_run and not facts.image_exists and not controller_only(raw) and (work / "build").exists():
             raise InstallError("bootstrap_work_exists", f"{work}/build is left from an earlier bootstrap: remove {work} "
                                                         "or pass --work with a new directory")
         print(f"install: {names.prefix}: config {names.root}/config.json; {'dry run' if args.dry_run else 'installing'}")

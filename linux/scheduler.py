@@ -515,6 +515,9 @@ def load_config(path, env=None, root=None, importer=None):
             raise ValueError(f"invalid classes: {error}") from None
         log("class_registry_refused", error=str(error), using=ci_classes.LAST_GOOD)
         cfg.classes, cfg.classes_refused = last_good, str(error)
+    # A contradictory host.mode refuses the start (controller_mode_local_class, ...); the mode itself needs no setting:
+    # a registry without local classes is a controller-only host (Scheduler.controller).
+    ci_runtime_config.host_mode(raw, cfg.classes.of_provider(ci_classes.LOCAL))
     for setting in ci_classes.SETTINGS:
         setattr(cfg, setting, cfg.classes.defaults(setting))
     names = cfg.classes.names
@@ -1701,6 +1704,12 @@ class Scheduler:
             "local": capacity.LocalFcdProvider(cfg, fcd, host, lambda *args, **kw: plan_creates(*args, **kw)),
         }
         self.local = self.providers["local"]
+        # A controller-only host (ci_runtime_config.host_mode: no class of provider local) has no fcd: the local pool
+        # is not a provider at all, so adoption never waits for fcd, fcd's metrics are never read and /status.json
+        # lists no local provider. Its classes are the plugin fleet's.
+        self.controller = not cfg.classes.of_provider("local")
+        if self.controller:
+            del self.providers["local"]
         self.clock, self.sleep = clock, sleep
         self.router = placement.PlacementRouter(cfg.router, now=clock, classes=self.classes.placement_classes,
                                                 spills=self.classes.spills())
@@ -3673,7 +3682,10 @@ class Scheduler:
     # ------------------------------------------------------------- sampling
 
     async def sample(self, max_age=0.0):
-        """Read fcd's metrics: resource counters, and which VMs fcd has destroyed."""
+        """Read fcd's metrics: resource counters, and which VMs fcd has destroyed. A controller-only host has no fcd
+        to read: nothing is asked, and nothing fails."""
+        if self.controller:
+            return
         async with self.sample_lock:  # concurrent callers share one fresh reading
             requested = self.clock()
             if requested - self.sampled_at < max_age:
@@ -3810,9 +3822,9 @@ class Scheduler:
     async def sweep_registrations(self):
         """Offline runners of VMs that no longer exist are leaks: remove them."""
         await self.sample(max_age=self.cfg.sample_s)
-        if self.fcd_vms is None:
+        if self.fcd_vms is None and not self.controller:
             return  # without fcd's view, a runner of a live VM could look orphaned
-        known = {vm.id for vm in self.vms} | self.fcd_vms
+        known = {vm.id for vm in self.vms} | (self.fcd_vms or set())  # a controller has no fcd: its own VMs alone
         primary_error = None
         for repository in self.repositories:  # each repository's runners are registered there
             client = self.client(repository)

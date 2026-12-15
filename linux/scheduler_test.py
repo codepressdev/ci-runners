@@ -4266,6 +4266,152 @@ class FastSizeTests(SchedulerCase):
         self.assertEqual((sched.create_size("fast"), sched.status()["size_fallbacks"]), ("fast", {}))
 
 
+
+SPOT_LABELS = ["self-hosted", "Linux", "X64", "spot-pool-x"]  # a plugin provider's class; no deployment's name
+
+
+class NoFcd:
+    """A controller's fcd: no socket. Every call is recorded and fails as a missing socket does."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def call(self, op, timeout, **fields):
+        self.calls.append(op)
+        raise FcdError("unavailable", "no fcd socket")
+
+
+class SpotMachine(scheduler.capacity.CapacityProvider):
+    def __init__(self, name):
+        self.name, self.vms, self.made = name, set(), 0
+
+    def supports_tools(self, kind):
+        return False
+
+    async def create(self, kind, scratch=None, tools=False):
+        self.made += 1
+        vm = f"m1-{self.made}"
+        self.vms.add(vm)
+        return {"vm": vm, "runner_name": scheduler.RUNNER_PREFIX + vm}
+
+    async def assign(self, vm, jit_config):
+        return {}
+
+    async def destroy(self, vm):
+        self.vms.discard(vm.id)
+        return {"vm": vm.id, "gone": True}
+
+    async def list(self):
+        return set(self.vms)
+
+    def usage(self, vm):
+        return {"rss_peak": None, "disk_written": None}
+
+    def health(self):
+        return {"vms": len(self.vms)}
+
+
+class SpotFleet:
+    """The smallest plugin fleet (providers.py's contract): one machine, room for two VMs of each class."""
+
+    def __init__(self, ctx):
+        self.ctx, self.planned = ctx, []
+        self.machine = ctx.providers[f"{ctx.provider}:m1"] = SpotMachine(f"{ctx.provider}:m1")
+
+    def tick(self, now):
+        pass
+
+    def plan(self, wanted, oldest, tools_wanted=None):
+        self.planned.append(dict(wanted))
+        return [(kind, self.machine.name) for kind, count in wanted.items() for _ in range(min(count, 2))]
+
+    def live(self, kind):
+        return True
+
+    def headroom(self, kind, tools=False):
+        return 2 - len(self.machine.vms)
+
+    def remaining_headroom(self, kind, reserved, oldest):
+        return max(0, self.headroom(kind) - sum(reserved.values()))
+
+    def restore(self, vm):
+        self.machine.vms.add(vm.id)
+
+    def health(self):
+        return {"healthy": True, "machines": 1}
+
+    def routes(self):
+        return {}
+
+
+class ControllerOnlyTests(SchedulerCase):
+    """A registry with no local class (a controller-only host): the scheduler starts, adopts and plans through the
+    plugin fleet alone, never asks fcd anything, and /status.json shows no local pool."""
+
+    RAW = {"repositories": [REPO], "github_app": {"app_id": 1, "private_key_path": "/unused"},
+           "webhook": {"secret_path": "unused"}, "host": {"mode": "controller"},
+           "providers": {"plugins": [{"module": "spot_fleet", "provider": "spot"}]},
+           "classes": [{"name": "spot-x", "provider": "spot", "placement_class": "spot-x", "labels": SPOT_LABELS}]}
+
+    def load(self, raw):
+        path = self.tmp / "config.json"
+        path.write_text(json.dumps(raw))
+        module = types.SimpleNamespace(create=SpotFleet)
+        return scheduler.load_config(path, env={}, root=self.tmp, importer=lambda name: module)
+
+    def make(self, **overrides):
+        self.fcd = NoFcd()
+        cfg = self.load(self.RAW)
+        for name, value in {"warm": {}, "poll_workflows": [], **overrides}.items():
+            setattr(cfg, name, value)
+        sched = scheduler.Scheduler(cfg, self.fcd, self.gh, self.host, clock=self.clock, sleep=no_sleep,
+                                    blocking=inline, sink=self.rows.append)
+        sched.reconcile_at = float("inf")
+        sched.resource_reader = types.SimpleNamespace(read=lambda now: {})
+        sched.fork_runs = False
+        sched.fork_check_at = self.clock() + cfg.host_fork_check_s
+        return sched
+
+    async def test_it_starts_adopts_and_plans_with_zero_local_classes_and_never_asks_fcd(self):
+        quiet = patch.object(scheduler, "log", lambda *args, **fields: None)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.assertTrue(self.sched.controller)
+        self.assertEqual(self.sched.local_classes, ())
+        self.assertNotIn("local", self.sched.providers)
+        # A restart: a saved row of the fleet comes back, an old local row is dropped, and adoption never waits on fcd.
+        self.sched.state_path = self.tmp / "state.json"
+        rows = [{"kind": "spot-x", "created_t": self.clock(), "id": "m1-9", "provider": "spot:m1",
+                 "runner_name": scheduler.RUNNER_PREFIX + "m1-9", "state": "assigned", "repository": REPO,
+                 "assigned_t": self.clock()},
+                {"kind": "small", "created_t": self.clock(), "id": "f" * 32, "provider": "local",
+                 "runner_name": scheduler.RUNNER_PREFIX + "f" * 32, "state": "assigned", "repository": REPO}]
+        self.sched.state_path.write_text(json.dumps({"vms": rows}))
+        await asyncio.wait_for(self.sched.adopt(), 5)
+        self.assertEqual([vm.id for vm in self.sched.vms], ["m1-9"])
+        for job_id in (1, 2):  # the adopted idle runner takes one; the fleet starts a VM for the other
+            self.sched.observe({"id": job_id, "run_id": 7, "run_attempt": 1, "labels": SPOT_LABELS, "status": "queued",
+                                "queued_at": self.clock(), "head_repo": REPO, "repository": REPO})
+        await self.settle()
+        self.assertIn({"spot-x": 1}, self.sched.remote.planned)
+        self.assertEqual(sorted(vm.provider for vm in self.sched.vms), ["spot:m1", "spot:m1"])
+        await self.sched.sample()
+        await self.sched.sweep_registrations()
+        self.assertEqual(self.fcd.calls, [])
+        self.assertEqual(self.sched.counters["sample_failed"], 0)
+        status = self.sched.status()
+        self.assertEqual(sorted(status["providers"]), ["spot:m1"])
+        self.assertEqual(status["fcd"], {})
+        self.assertIs(status["remote"]["healthy"], True)
+
+    async def test_a_controller_host_mode_beside_a_local_class_refuses_the_start(self):
+        with self.assertRaisesRegex(ValueError, "^controller_mode_local_class: "):
+            self.load({**self.RAW, "classes": [{"name": "small"}, *self.RAW["classes"]]})
+        with self.assertRaisesRegex(ValueError, "^pool_mode_without_local_class: "):
+            self.load({**self.RAW, "host": {"mode": "pool"}})
+        self.assertTrue(self.make().controller)  # host.mode unset: the classes alone make it a controller
+
+
 class ConfigTests(unittest.TestCase):
     def test_env_overrides_the_config_file_which_overrides_the_defaults(self):
         with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
