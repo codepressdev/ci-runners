@@ -12,8 +12,9 @@ import unittest
 import dynamic_admission
 from dynamic_admission import GIB
 
-from placement import (CLASSES, DEFAULTS, PRESSURE_SIGNALS, PlacementRouter, capacity_slots, estimate_wait,
-                       job_position, start_wait, validate_config, validate_request)
+from placement import (CLASSES, DEFAULTS, POOL_SPEED_DEFAULTS, PRESSURE_SIGNALS, PlacementRouter,
+                       PoolSpeedTracker, capacity_slots, estimate_wait, job_position, start_wait,
+                       validate_config, validate_pool_speed_config, validate_request)
 
 # One recorded /place decision per (class, route, reason) seen on a live server over two days,
 # with the inputs the scheduler fed the router (state.json router.decisions, run ids kept, job ids dropped).
@@ -1249,6 +1250,263 @@ class RecordedDecisionTests(unittest.TestCase):
                         self.assertEqual(result["route"], "server")
                     retained += recorded["route"] == "hosted" and result["route"] == "server"
         self.assertGreater(retained, 0)
+
+
+class PoolSpeedTrackerTests(unittest.TestCase):
+    @staticmethod
+    def host(at, busy, cpu_cores=192, cpu_psi=0.1, active_vcpus=78):
+        return {
+            "sample_at": at,
+            "cpu_cores": cpu_cores,
+            "cpu_idle_cores": cpu_cores - busy,
+            "cpu_psi": cpu_psi,
+            "active_vcpus": active_vcpus,
+        }
+
+    @staticmethod
+    def medium_row(job_id, first_step, done, workflow="CI", job_name="Backend Test (1/8)", kind="medium"):
+        return {
+            "job_id": job_id,
+            "workflow": workflow,
+            "job_name": job_name,
+            "class": kind,
+            "t": {"first_step": first_step, "done": done},
+        }
+
+    def test_cold_start_missing_metrics_stale_and_clock_jitter_fail_closed(self):
+        tracker = PoolSpeedTracker()
+        # Cold start (zero host samples): fail closed with basis "no_samples".
+        cold = tracker.evaluate(1000.0)
+        self.assertEqual(cold, {
+            "degraded": True,
+            "slowdown_ratio": None,
+            "busy_cores_5m": None,
+            "cpu_cores": None,
+            "active_vcpus": None,
+            "cpu_psi": None,
+            "basis": "no_samples",
+            "window_s": 300,
+            "sample_age_s": None,
+        })
+
+        # Missing cpu_cores / cpu_idle_cores / cpu_psi / sample_at fail closed.
+        for bad_sample in (
+            None,
+            {"sample_at": 1000.0, "cpu_cores": None, "cpu_idle_cores": 100.0, "cpu_psi": 0.1},
+            {"sample_at": 1000.0, "cpu_cores": 192, "cpu_idle_cores": None, "cpu_psi": 0.1},
+            {"sample_at": 1000.0, "cpu_cores": 0, "cpu_idle_cores": 0.0, "cpu_psi": 0.1},
+            {"sample_at": 1000.0, "cpu_cores": 192, "cpu_idle_cores": 150.0, "cpu_psi": None},
+            {"sample_at": 1000.0, "cpu_cores": True, "cpu_idle_cores": 150.0, "cpu_psi": 0.1},
+            {"cpu_cores": 192, "cpu_idle_cores": 150.0, "cpu_psi": 0.1},
+        ):
+            with self.subTest(bad_sample=bad_sample):
+                probe = PoolSpeedTracker()
+                probe.observe_host(bad_sample)
+                out = probe.evaluate(1005.0)
+                self.assertIs(out["degraded"], True)
+                self.assertEqual(out["basis"], "missing_metrics")
+
+        # Fresh quiet sample recovers; exact stale_s boundary stays fresh; > stale_s fails closed.
+        tracker.observe_host(self.host(1000.0, busy=50.0, cpu_psi=0.12, active_vcpus=78))
+        fresh = tracker.evaluate(1045.0)
+        self.assertIs(fresh["degraded"], False)
+        self.assertEqual(fresh["basis"], "busy_cores_5m")
+        self.assertEqual(fresh["sample_age_s"], 45.0)
+
+        stale = tracker.evaluate(1045.1)
+        self.assertIs(stale["degraded"], True)
+        self.assertEqual(stale["basis"], "stale_metrics")
+        self.assertEqual(stale["sample_age_s"], 45.1)
+
+        # Clock jitter (sample_at > now) and non-finite now fail closed as stale_metrics.
+        tracker.observe_host(self.host(1100.0, busy=40.0, cpu_psi=0.1))
+        jitter = tracker.evaluate(1095.0)
+        self.assertIs(jitter["degraded"], True)
+        self.assertEqual(jitter["basis"], "stale_metrics")
+        self.assertEqual(jitter["sample_age_s"], -5.0)
+        self.assertEqual(tracker.evaluate(float("nan"))["basis"], "stale_metrics")
+
+        # A valid sample recovers, then a subsequent missing-metrics probe fails closed immediately.
+        self.assertIs(tracker.evaluate(1105.0)["degraded"], False)
+        tracker.observe_host({"sample_at": 1110.0, "resource_error": "OSError"})
+        broken = tracker.evaluate(1112.0)
+        self.assertIs(broken["degraded"], True)
+        self.assertEqual(broken["basis"], "missing_metrics")
+
+    def test_busy_cores_rolling_window_and_hysteresis_without_flapping(self):
+        tracker = PoolSpeedTracker()
+        # First sample inside hysteresis band (75/192 = 0.391) stays degraded from cold start.
+        tracker.observe_host(self.host(1000.0, busy=75.0))
+        first = tracker.evaluate(1005.0)
+        self.assertIs(first["degraded"], True)
+        self.assertEqual(first["basis"], "hysteresis")
+
+        # Drop below recover_busy_fraction (<= 0.365, ~70/192) after window ages out -> normal.
+        tracker.observe_host(self.host(1350.0, busy=54.2, cpu_psi=0.12, active_vcpus=78))
+        normal = tracker.evaluate(1356.4)
+        self.assertEqual(normal, {
+            "degraded": False,
+            "slowdown_ratio": None,
+            "busy_cores_5m": 54.2,
+            "cpu_cores": 192,
+            "active_vcpus": 78,
+            "cpu_psi": 0.12,
+            "basis": "busy_cores_5m",
+            "window_s": 300,
+            "sample_age_s": 6.4,
+        })
+
+        # Entering the hysteresis band from normal (75/192 = 0.391) stays normal.
+        tracker.observe_host(self.host(1700.0, busy=75.0))
+        mid_normal = tracker.evaluate(1705.0)
+        self.assertIs(mid_normal["degraded"], False)
+        self.assertEqual(mid_normal["basis"], "busy_cores_5m")
+
+        # Crossing >= 0.42 (81/192 = 0.4219) enters degraded.
+        tracker.observe_host(self.host(2100.0, busy=81.0))
+        degraded = tracker.evaluate(2105.0)
+        self.assertIs(degraded["degraded"], True)
+        self.assertEqual(degraded["basis"], "busy_cores_5m")
+
+        # Dropping back into the hysteresis band (75/192) stays degraded (no flapping).
+        tracker.observe_host(self.host(2500.0, busy=75.0))
+        mid_degraded = tracker.evaluate(2505.0)
+        self.assertIs(mid_degraded["degraded"], True)
+        self.assertEqual(mid_degraded["basis"], "hysteresis")
+
+        # Dropping to <= 0.365 (70/192 = 0.3646) recovers normal.
+        tracker.observe_host(self.host(2900.0, busy=70.0))
+        recovered = tracker.evaluate(2905.0)
+        self.assertIs(recovered["degraded"], False)
+        self.assertEqual(recovered["basis"], "busy_cores_5m")
+
+        # Rolling average uses only samples within [now - window_s, now].
+        tracker.observe_host(self.host(3000.0, busy=40.0))
+        tracker.observe_host(self.host(3100.0, busy=100.0))
+        # Window [2810, 3110] holds t=2900 (70), t=3000 (40), t=3100 (100) -> mean 70.0.
+        rolling = tracker.evaluate(3110.0)
+        self.assertEqual(rolling["busy_cores_5m"], 70.0)
+        self.assertIs(rolling["degraded"], False)
+
+    def test_medium_slowdown_ratio_trigger_hysteresis_and_insufficient_samples(self):
+        tracker = PoolSpeedTracker()
+        tracker.observe_host(self.host(1000.0, busy=40.0, cpu_psi=0.1))
+        self.assertIs(tracker.evaluate(1005.0)["degraded"], False)
+
+        # Non-medium jobs and < 5 quiet completions do not emit slowdown_ratio or block recovery.
+        self.assertFalse(tracker.note_timeline(self.medium_row(1, 900.0, 1000.0, kind="small")))
+        for idx in range(4):
+            self.assertTrue(tracker.note_timeline(self.medium_row(10 + idx, 900.0, 1000.0), busy_fraction=0.20))
+        self.assertIsNone(tracker.evaluate(1005.0)["slowdown_ratio"])
+
+        # Duplicate job_id does not count as the 5th quiet sample.
+        self.assertFalse(tracker.note_timeline(self.medium_row(10, 900.0, 1000.0), busy_fraction=0.20))
+        self.assertIsNone(tracker.evaluate(1005.0)["slowdown_ratio"])
+
+        # 5th quiet completion establishes the quiet baseline (p50 = 100s) and ratio = 1.0.
+        self.assertTrue(tracker.note_timeline(self.medium_row(14, 900.0, 1000.0), busy_fraction=0.20))
+        self.assertEqual(tracker.evaluate(1005.0)["slowdown_ratio"], 1.0)
+        self.assertIs(tracker.evaluate(1005.0)["degraded"], False)
+
+        # Advance past 900s so old quiet completions expire; feed 5 slow completions (125s -> 1.25x)
+        # while busy_cores stays below degrade_busy_fraction (75/192 = 0.391 >= 0.35 so quiet baseline is preserved).
+        t = 2200.0
+        tracker.observe_host(self.host(t, busy=75.0, cpu_psi=0.2))
+        for idx in range(5):
+            tracker.note_timeline(self.medium_row(100 + idx, t - 125.0, t))
+        degraded = tracker.evaluate(t + 5.0)
+        self.assertIs(degraded["degraded"], True)
+        self.assertEqual(degraded["basis"], "slowdown_ratio")
+        self.assertEqual(degraded["slowdown_ratio"], 1.25)
+
+        # Advance past 900s and feed 5 completions at 1.15x (in hysteresis band (1.12, 1.20)) while host is quiet.
+        t2 = 3400.0
+        tracker.observe_host(self.host(t2, busy=40.0, cpu_psi=0.1))
+        for idx in range(5):
+            tracker.note_timeline(self.medium_row(200 + idx, t2 - 115.0, t2), busy_fraction=0.40)
+        held = tracker.evaluate(t2 + 5.0)
+        self.assertIs(held["degraded"], True)
+        self.assertEqual(held["basis"], "hysteresis")
+        self.assertEqual(held["slowdown_ratio"], 1.15)
+
+        # Advance past 900s and feed 5 completions at 1.10x (<= 1.12) while host is quiet -> recovers normal.
+        t3 = 4600.0
+        tracker.observe_host(self.host(t3, busy=40.0, cpu_psi=0.1))
+        for idx in range(5):
+            tracker.note_timeline(self.medium_row(300 + idx, t3 - 110.0, t3), busy_fraction=0.36)
+        recovered = tracker.evaluate(t3 + 5.0)
+        self.assertIs(recovered["degraded"], False)
+        self.assertEqual(recovered["basis"], "busy_cores_5m")
+        self.assertEqual(recovered["slowdown_ratio"], 1.1)
+
+        # If degraded by slowdown and completions age out (>900s so slowdown_ratio becomes None),
+        # None does not block recovery when busy and cpu_psi are quiet.
+        t4 = 5800.0
+        tracker.observe_host(self.host(t4, busy=40.0, cpu_psi=0.1))
+        for idx in range(5):
+            tracker.note_timeline(self.medium_row(400 + idx, t4 - 130.0, t4), busy_fraction=0.40)
+        self.assertIs(tracker.evaluate(t4 + 5.0)["degraded"], True)
+        t5 = t4 + 950.0
+        tracker.observe_host(self.host(t5, busy=40.0, cpu_psi=0.1))
+        after_expiry = tracker.evaluate(t5 + 5.0)
+        self.assertIsNone(after_expiry["slowdown_ratio"])
+        self.assertIs(after_expiry["degraded"], False)
+
+    def test_cpu_psi_trigger_and_hysteresis(self):
+        tracker = PoolSpeedTracker()
+        tracker.observe_host(self.host(1000.0, busy=40.0, cpu_psi=0.2))
+        self.assertIs(tracker.evaluate(1005.0)["degraded"], False)
+
+        # PSI >= 3.0 triggers degraded even when busy_cores_5m is quiet.
+        tracker.observe_host(self.host(1020.0, busy=40.0, cpu_psi=3.0))
+        degraded = tracker.evaluate(1025.0)
+        self.assertIs(degraded["degraded"], True)
+        self.assertEqual(degraded["basis"], "cpu_psi")
+
+        # PSI at 1.5 (strictly < 1.5 required to recover) stays degraded in hysteresis band.
+        tracker.observe_host(self.host(1040.0, busy=40.0, cpu_psi=1.5))
+        held = tracker.evaluate(1045.0)
+        self.assertIs(held["degraded"], True)
+        self.assertEqual(held["basis"], "hysteresis")
+
+        # PSI < 1.5 recovers normal.
+        tracker.observe_host(self.host(1060.0, busy=40.0, cpu_psi=1.49))
+        recovered = tracker.evaluate(1065.0)
+        self.assertIs(recovered["degraded"], False)
+        self.assertEqual(recovered["basis"], "busy_cores_5m")
+
+    def test_config_validation_rejects_invalid_thresholds_and_preserves_defaults(self):
+        self.assertEqual(validate_pool_speed_config(), POOL_SPEED_DEFAULTS)
+        overrides = {"window_s": 180.0, "degrade_busy_fraction": 0.5, "recover_busy_fraction": 0.4}
+        before = deepcopy(overrides)
+        validated = validate_config({"pool_speed": overrides})
+        self.assertEqual(overrides, before)
+        self.assertEqual(validated["pool_speed"], {**POOL_SPEED_DEFAULTS, **overrides})
+        self.assertEqual(DEFAULTS["pool_speed"], POOL_SPEED_DEFAULTS)
+
+        # recover >= degrade rejected for every threshold pair.
+        invalid = [
+            {"degrade_busy_fraction": 0.40, "recover_busy_fraction": 0.40},
+            {"degrade_busy_fraction": 0.40, "recover_busy_fraction": 0.45},
+            {"degrade_slowdown_ratio": 1.15, "recover_slowdown_ratio": 1.15},
+            {"degrade_slowdown_ratio": 1.15, "recover_slowdown_ratio": 1.25},
+            {"degrade_cpu_psi": 2.0, "recover_cpu_psi": 2.0},
+            {"degrade_cpu_psi": 2.0, "recover_cpu_psi": 2.5},
+            {"unknown": 1},
+            {"window_s": 0},
+            {"stale_s": -1},
+            {"slowdown_window_s": float("inf")},
+            {"quiet_min_samples": 0},
+            {"slowdown_min_samples": True},
+            {"degrade_busy_fraction": 1.5},
+            {"recover_cpu_psi": -0.1},
+        ]
+        for bad in invalid:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_config({"pool_speed": bad})
+        for bad_container in (None, [], "fast", 1):
+            with self.subTest(bad_container=bad_container), self.assertRaises(ValueError):
+                validate_config({"pool_speed": bad_container})
 
 
 if __name__ == "__main__":

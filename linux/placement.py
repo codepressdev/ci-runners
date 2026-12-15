@@ -5,7 +5,7 @@ module has no host, network or controller side effects.
 """
 
 from copy import deepcopy
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from fractions import Fraction
 import math
@@ -19,6 +19,20 @@ import ci_classes
 
 CLASSES = ci_classes.DEFAULT.placement_classes  # the default registry's /place classes
 WINDOW_S = 900
+POOL_SPEED_DEFAULTS = {
+    "window_s": 300.0,
+    "stale_s": 45.0,
+    "slowdown_window_s": 900.0,
+    "quiet_busy_fraction": 0.35,
+    "quiet_min_samples": 5,
+    "slowdown_min_samples": 5,
+    "degrade_busy_fraction": 0.42,
+    "recover_busy_fraction": 0.365,
+    "degrade_slowdown_ratio": 1.20,
+    "recover_slowdown_ratio": 1.12,
+    "degrade_cpu_psi": 3.0,
+    "recover_cpu_psi": 1.5,
+}
 DEFAULTS = {
     "enabled": True,
     "max_wait_s": 480,
@@ -33,6 +47,7 @@ DEFAULTS = {
     # and attempt still gets its recorded answer. Today's UTC decisions are kept regardless: they
     # carry the hosted_daily_job_cap tally.
     "decision_retention_s": 172800,
+    "pool_speed": dict(POOL_SPEED_DEFAULTS),
 }
 # Admission refusals that mean the host is contended, not paced: no capacity beyond its paced answer.
 PRESSURE_SIGNALS = ("memory_pressure", "cpu_pressure", "io_pressure", "disk_write")
@@ -45,6 +60,39 @@ def _finite(value):
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def validate_pool_speed_config(config=None):
+    """Return independent defaults merged with validated pool-speed settings."""
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError("router.pool_speed must be an object")
+    if config.keys() - POOL_SPEED_DEFAULTS.keys():
+        raise ValueError("router.pool_speed contains unknown settings")
+    result = {**POOL_SPEED_DEFAULTS, **config}
+    for key in ("window_s", "stale_s", "slowdown_window_s", "degrade_slowdown_ratio",
+                "recover_slowdown_ratio", "degrade_cpu_psi"):
+        if not _finite(result[key]) or result[key] <= 0:
+            raise ValueError(f"router.pool_speed.{key} must be finite and positive")
+    if not _finite(result["recover_cpu_psi"]) or result["recover_cpu_psi"] < 0:
+        raise ValueError("router.pool_speed.recover_cpu_psi must be finite and nonnegative")
+    for key in ("quiet_busy_fraction", "degrade_busy_fraction"):
+        if not _finite(result[key]) or not 0 < result[key] <= 1:
+            raise ValueError(f"router.pool_speed.{key} must be in (0, 1]")
+    if not _finite(result["recover_busy_fraction"]) or not 0 <= result["recover_busy_fraction"] <= 1:
+        raise ValueError("router.pool_speed.recover_busy_fraction must be in [0, 1]")
+    for key in ("quiet_min_samples", "slowdown_min_samples"):
+        if type(result[key]) is not int or result[key] < 1:
+            raise ValueError(f"router.pool_speed.{key} must be a positive integer")
+    for degrade, recover in (
+        ("degrade_busy_fraction", "recover_busy_fraction"),
+        ("degrade_slowdown_ratio", "recover_slowdown_ratio"),
+        ("degrade_cpu_psi", "recover_cpu_psi"),
+    ):
+        if result[recover] >= result[degrade]:
+            raise ValueError(f"router.pool_speed.{recover} must be below {degrade}")
+    return result
 
 
 def validate_config(config=None):
@@ -70,6 +118,9 @@ def validate_config(config=None):
     retention = result["decision_retention_s"]
     if not _finite(retention) or retention < result["promise_ttl_s"]:
         raise ValueError("router.decision_retention_s must be finite and at least router.promise_ttl_s")
+    if "pool_speed" in config and config["pool_speed"] is None:
+        raise ValueError("router.pool_speed must be an object")
+    result["pool_speed"] = validate_pool_speed_config(config.get("pool_speed"))
     return result
 
 
@@ -688,3 +739,270 @@ class PlacementRouter:
                     request["counts"][kind] for kind, result in routes.items() if result["route"] == "hosted")
                 raise
             return deepcopy(answer)
+
+
+def _whole_or_round(value, digits=1):
+    if value is None or not _finite(value):
+        return None
+    if value == int(value):
+        return int(value)
+    return round(value, digits)
+
+
+class PoolSpeedTracker:
+    """Hysteresis-guarded live pool-speed evaluator over rolling host samples and medium completions.
+
+    Fails closed (degraded=True) on cold start, missing CPU metrics, stale samples, or clock skew.
+    """
+
+    def __init__(self, config=None):
+        self.config = validate_pool_speed_config(config)
+        self.lock = threading.RLock()
+        self._degraded = True
+        self._latest = None
+        self._samples = deque(maxlen=max(4096, int(self.config["window_s"]) + 64))
+        self._quiet_durations = OrderedDict()
+        self._completions = OrderedDict()
+        self._seen_job_ids = OrderedDict()
+        self._anon_seq = 0
+        self._max_done = -float("inf")
+
+    def observe_host(self, sample, active_vcpus=None):
+        """Record one host sample tuple `(at, busy_cores, cpu_cores, active_vcpus, cpu_psi)`."""
+        with self.lock:
+            if not isinstance(sample, dict):
+                self._latest = {"at": None, "valid": False, "cpu_cores": None,
+                                "active_vcpus": None, "cpu_psi": None}
+                return False
+            at = sample.get("sample_at")
+            cpu_cores = sample.get("cpu_cores")
+            cpu_idle = sample.get("cpu_idle_cores")
+            cpu_psi = sample.get("cpu_psi")
+            vcpus = active_vcpus if active_vcpus is not None else sample.get("active_vcpus")
+            at_ok = _finite(at)
+            cores_ok = _finite(cpu_cores) and cpu_cores > 0
+            idle_ok = _finite(cpu_idle) and cpu_idle >= 0
+            psi_ok = _finite(cpu_psi) and cpu_psi >= 0
+            vcpus_val = float(vcpus) if _finite(vcpus) and vcpus >= 0 else None
+            valid = at_ok and cores_ok and idle_ok and psi_ok
+            at_val = float(at) if at_ok else None
+            if valid:
+                busy = max(0.0, min(float(cpu_cores), float(cpu_cores) - float(cpu_idle)))
+                self._samples.append((at_val, busy, float(cpu_cores), vcpus_val, float(cpu_psi)))
+                cutoff = at_val - self.config["window_s"]
+                while self._samples and self._samples[0][0] < cutoff:
+                    self._samples.popleft()
+            if (self._latest is None or at_val is None or self._latest["at"] is None
+                    or at_val >= self._latest["at"]):
+                self._latest = {
+                    "at": at_val,
+                    "valid": valid,
+                    "cpu_cores": float(cpu_cores) if cores_ok else None,
+                    "active_vcpus": vcpus_val,
+                    "cpu_psi": float(cpu_psi) if psi_ok else None,
+                }
+            return valid
+
+    def _busy_fraction_for_span(self, first_step, done):
+        matching = [sample[1] / sample[2] for sample in self._samples
+                    if first_step <= sample[0] <= done and sample[2] > 0]
+        if matching:
+            return sum(matching) / len(matching)
+        recent = [sample for sample in self._samples
+                  if done - self.config["stale_s"] <= sample[0] <= done and sample[2] > 0]
+        if recent:
+            latest = max(recent, key=lambda sample: sample[0])
+            return latest[1] / latest[2]
+        return None
+
+    def note_timeline(self, row, busy_fraction=None):
+        """Record one completed medium job timeline row for quiet baselines and slowdown ratios."""
+        if not isinstance(row, dict) or row.get("class") != "medium":
+            return False
+        workflow, job_name = row.get("workflow"), row.get("job_name")
+        if not (isinstance(workflow, str) and workflow.strip()
+                and isinstance(job_name, str) and job_name.strip()):
+            return False
+        times = row.get("t") or {}
+        first_step, done = times.get("first_step"), times.get("done")
+        if not _finite(done):
+            return False
+        if _finite(first_step) and done > first_step:
+            duration_s = float(done - first_step)
+            start_at = float(first_step)
+        else:
+            span = (row.get("span_s") or {}).get("first_step_to_done")
+            if not _finite(span) or span <= 0:
+                return False
+            duration_s = float(span)
+            start_at = float(done) - duration_s
+        done_at = float(done)
+        with self.lock:
+            raw_id = row.get("job_id")
+            if raw_id is not None and str(raw_id):
+                key = f"id:{raw_id}"
+                if key in self._seen_job_ids:
+                    return False
+                self._seen_job_ids[key] = True
+                while len(self._seen_job_ids) > 4000:
+                    self._seen_job_ids.popitem(last=False)
+            else:
+                self._anon_seq += 1
+                key = f"anon:{self._anon_seq}"
+            if busy_fraction is None:
+                busy = self._busy_fraction_for_span(start_at, done_at)
+            elif _finite(busy_fraction) and 0 <= busy_fraction <= 1:
+                busy = float(busy_fraction)
+            else:
+                busy = None
+            job_key = (workflow, job_name)
+            if busy is not None and busy < self.config["quiet_busy_fraction"]:
+                history = self._quiet_durations.pop(job_key, deque(maxlen=50))
+                history.append(duration_s)
+                self._quiet_durations[job_key] = history
+                while len(self._quiet_durations) > 500:
+                    self._quiet_durations.popitem(last=False)
+            self._completions[key] = (done_at, job_key, duration_s)
+            if done_at > self._max_done:
+                self._max_done = done_at
+            cutoff = self._max_done - self.config["slowdown_window_s"]
+            stale_keys = [comp_key for comp_key, record in self._completions.items() if record[0] < cutoff]
+            for comp_key in stale_keys:
+                del self._completions[comp_key]
+            while len(self._completions) > 2000:
+                self._completions.popitem(last=False)
+            return True
+
+    def _slowdown_ratio(self, now):
+        if not _finite(now):
+            return None
+        cutoff = now - self.config["slowdown_window_s"]
+        ratios = []
+        for done_at, job_key, duration_s in self._completions.values():
+            if not cutoff <= done_at <= now:
+                continue
+            quiet = self._quiet_durations.get(job_key)
+            if quiet is not None and len(quiet) >= self.config["quiet_min_samples"]:
+                baseline = statistics.median(quiet)
+                if baseline > 0:
+                    ratios.append(duration_s / baseline)
+        if len(ratios) < self.config["slowdown_min_samples"]:
+            return None
+        return statistics.median(ratios)
+
+    def evaluate(self, now):
+        """Return the compact, hysteresis-guarded pool_speed telemetry dict at `now`."""
+        with self.lock:
+            window_out = _whole_or_round(self.config["window_s"], 1)
+            slowdown = self._slowdown_ratio(now)
+            slowdown_out = round(slowdown, 3) if slowdown is not None and _finite(slowdown) else None
+            if self._latest is None:
+                self._degraded = True
+                return {
+                    "degraded": True,
+                    "slowdown_ratio": slowdown_out,
+                    "busy_cores_5m": None,
+                    "cpu_cores": None,
+                    "active_vcpus": None,
+                    "cpu_psi": None,
+                    "basis": "no_samples",
+                    "window_s": window_out,
+                    "sample_age_s": None,
+                }
+            latest = self._latest
+            cpu_cores_out = _whole_or_round(latest["cpu_cores"], 1)
+            active_vcpus_out = _whole_or_round(latest["active_vcpus"], 1)
+            cpu_psi_out = (round(latest["cpu_psi"], 2)
+                           if latest["cpu_psi"] is not None and _finite(latest["cpu_psi"]) else None)
+            if not _finite(now):
+                self._degraded = True
+                return {
+                    "degraded": True,
+                    "slowdown_ratio": slowdown_out,
+                    "busy_cores_5m": None,
+                    "cpu_cores": cpu_cores_out,
+                    "active_vcpus": active_vcpus_out,
+                    "cpu_psi": cpu_psi_out,
+                    "basis": "stale_metrics",
+                    "window_s": window_out,
+                    "sample_age_s": None,
+                }
+            latest_at = latest["at"]
+            if latest_at is None or latest_at <= now:
+                cutoff = now - self.config["window_s"]
+                while self._samples and self._samples[0][0] < cutoff:
+                    self._samples.popleft()
+            window_samples = [sample for sample in self._samples
+                              if now - self.config["window_s"] <= sample[0] <= now]
+            busy_5m = (sum(sample[1] for sample in window_samples) / len(window_samples)
+                       if window_samples else None)
+            busy_out = round(busy_5m, 1) if busy_5m is not None and _finite(busy_5m) else None
+            if latest_at is None:
+                self._degraded = True
+                return {
+                    "degraded": True,
+                    "slowdown_ratio": slowdown_out,
+                    "busy_cores_5m": busy_out,
+                    "cpu_cores": cpu_cores_out,
+                    "active_vcpus": active_vcpus_out,
+                    "cpu_psi": cpu_psi_out,
+                    "basis": "missing_metrics",
+                    "window_s": window_out,
+                    "sample_age_s": None,
+                }
+            age = now - latest_at
+            age_out = round(age, 1) if _finite(age) else None
+            if age < 0 or age > self.config["stale_s"]:
+                self._degraded = True
+                return {
+                    "degraded": True,
+                    "slowdown_ratio": slowdown_out,
+                    "busy_cores_5m": busy_out,
+                    "cpu_cores": cpu_cores_out,
+                    "active_vcpus": active_vcpus_out,
+                    "cpu_psi": cpu_psi_out,
+                    "basis": "stale_metrics",
+                    "window_s": window_out,
+                    "sample_age_s": age_out,
+                }
+            if (not latest["valid"] or busy_5m is None or latest["cpu_cores"] is None
+                    or latest["cpu_cores"] <= 0 or latest["cpu_psi"] is None):
+                self._degraded = True
+                return {
+                    "degraded": True,
+                    "slowdown_ratio": slowdown_out,
+                    "busy_cores_5m": busy_out,
+                    "cpu_cores": cpu_cores_out,
+                    "active_vcpus": active_vcpus_out,
+                    "cpu_psi": cpu_psi_out,
+                    "basis": "missing_metrics",
+                    "window_s": window_out,
+                    "sample_age_s": age_out,
+                }
+            busy_fraction = busy_5m / latest["cpu_cores"]
+            cpu_psi = latest["cpu_psi"]
+            busy_degraded = busy_fraction >= self.config["degrade_busy_fraction"]
+            slowdown_degraded = slowdown is not None and slowdown >= self.config["degrade_slowdown_ratio"]
+            psi_degraded = cpu_psi >= self.config["degrade_cpu_psi"]
+            if busy_degraded or slowdown_degraded or psi_degraded:
+                self._degraded = True
+                basis = ("busy_cores_5m" if busy_degraded
+                         else "slowdown_ratio" if slowdown_degraded else "cpu_psi")
+            elif (busy_fraction <= self.config["recover_busy_fraction"]
+                  and (slowdown is None or slowdown <= self.config["recover_slowdown_ratio"])
+                  and cpu_psi < self.config["recover_cpu_psi"]):
+                self._degraded = False
+                basis = "busy_cores_5m"
+            else:
+                basis = "hysteresis" if self._degraded else "busy_cores_5m"
+            return {
+                "degraded": bool(self._degraded),
+                "slowdown_ratio": slowdown_out,
+                "busy_cores_5m": busy_out,
+                "cpu_cores": cpu_cores_out,
+                "active_vcpus": active_vcpus_out,
+                "cpu_psi": cpu_psi_out,
+                "basis": basis,
+                "window_s": window_out,
+                "sample_age_s": age_out,
+            }

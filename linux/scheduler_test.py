@@ -1767,6 +1767,54 @@ class GrowthTests(SchedulerCase):
         self.assertEqual(row["active_vcpus"], 14)
         self.assertEqual(row["max_active_vcpus"], 176)
 
+    async def test_pool_speed_tracks_host_samples_medium_timelines_and_probe_failures(self):
+        sched = self.make()
+        sched.shapes = {"medium": {"vcpus": 6, "memory_gib": 16}}
+        sched.vms = [scheduler.Vm("medium", self.clock(), id="v1", state="assigned", shape={"vcpus": 6, "memory_gib": 16})]
+        # Cold start fails closed in /status.json.
+        self.assertEqual((sched.status()["pool_speed"]["degraded"], sched.status()["pool_speed"]["basis"]),
+                         (True, "no_samples"))
+        # Quiet host sample clears degraded and records active_vcpus.
+        self.host.snap["cpu_psi"] = 0.2
+        sched.resource_reader.read = lambda _now: {
+            "cpu_cores": 192, "cpu_idle_cores": 152.0, "disk_device": "259:0", "disk_write_bps": 0.0, "io_full_psi": 0.0,
+        }
+        sched.sample_host(self.clock())
+        self.assertIs(sched.status()["pool_speed"]["degraded"], False)
+        self.assertEqual(sched.status()["pool_speed"]["active_vcpus"], 6)
+        # Record 5 quiet medium completions (100s each) to train the quiet baseline.
+        now = self.clock()
+        for idx in range(5):
+            vm = scheduler.Vm("medium", now - 120, id=f"q{idx}", runner_name=f"fc-ci-q{idx}")
+            job = scheduler.Job(100 + idx, "medium", now - 120, run_id=10, workflow="CI",
+                                name="Backend Test (1/8)", first_step_at=now - 100, completed_at=now, vm=vm)
+            sched.record(job)
+        self.assertEqual(sched.status()["pool_speed"]["slowdown_ratio"], 1.0)
+        # Advance past 900s, sample moderate load (75/192 = 0.391, below busy degrade threshold),
+        # and record 5 slowed medium completions (130s -> 1.30x >= 1.20x) -> degrades on slowdown_ratio.
+        self.clock.advance(1000.0)
+        now = self.clock()
+        sched.resource_reader.read = lambda _now: {
+            "cpu_cores": 192, "cpu_idle_cores": 117.0, "disk_device": "259:0", "disk_write_bps": 0.0, "io_full_psi": 0.0,
+        }
+        sched.sample_host(now)
+        for idx in range(5):
+            vm = scheduler.Vm("medium", now - 140, id=f"s{idx}", runner_name=f"fc-ci-s{idx}")
+            job = scheduler.Job(200 + idx, "medium", now - 140, run_id=11, workflow="CI",
+                                name="Backend Test (1/8)", first_step_at=now - 130, completed_at=now, vm=vm)
+            sched.record(job)
+        degraded = sched.status()["pool_speed"]
+        self.assertEqual((degraded["degraded"], degraded["basis"], degraded["slowdown_ratio"]),
+                         (True, "slowdown_ratio", 1.3))
+        # A host probe error fails closed immediately with missing_metrics.
+        self.clock.advance(20.0)
+        def boom(_now):
+            raise OSError("proc unreadable")
+        sched.resource_reader.read = boom
+        sched.sample_host(self.clock())
+        failed = sched.status()["pool_speed"]
+        self.assertEqual((failed["degraded"], failed["basis"]), (True, "missing_metrics"))
+
     async def room_for_a_small_vm_not_a_medium(self, first, second):
         """One small VM runs; 209 GiB are in the slice, so a small VM (8) fits below the ceiling of
         228 and a medium (12) does not. Then a job of each class is queued, `first` the older."""

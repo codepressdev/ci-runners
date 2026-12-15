@@ -267,7 +267,7 @@ class Config:
     # Each repository's per-class `min_vms` floor (ci_runtime_config.repository_floors), clamped to max_vms.
     repository_min_vms: dict = dataclasses.field(default_factory=dict)
     repository_hosted_off: tuple = ()  # entries with `"hosted": false`: /place answers server for them
-    router: dict = dataclasses.field(default_factory=lambda: dict(placement.DEFAULTS))
+    router: dict = dataclasses.field(default_factory=placement.validate_config)
     config_path: Path | None = None  # reload only the operator's spill switch per fresh decision
     host: str = "127.0.0.1"
     port: int = 8787
@@ -1713,6 +1713,7 @@ class Scheduler:
         self.clock, self.sleep = clock, sleep
         self.router = placement.PlacementRouter(cfg.router, now=clock, classes=self.classes.placement_classes,
                                                 spills=self.classes.spills())
+        self.pool_speed_tracker = placement.PoolSpeedTracker(cfg.router.get("pool_speed"))
         self.router_timelines = {}
         self.oidc = router_oidc.GitHubOIDC(
             now=clock, repositories=self.repositories, audience=getattr(cfg, "router_audience", None),
@@ -2813,9 +2814,11 @@ class Scheduler:
             self.host_sample = {**self.local.snapshot(), **self.resource_reader.read(now), "sample_at": now}
             self.shadow_policy.observe(self.host_sample, now)
             self.dynamic_policy.observe(self.host_sample, now)
+            self.pool_speed_tracker.observe_host(self.host_sample, active_vcpus=self.host_active_vcpus)
         except Exception as error:
             # Enabled classes fail closed on this sample; the legacy path remains independent.
             self.host_sample = {"sample_at": now, "resource_error": type(error).__name__}
+            self.pool_speed_tracker.observe_host(self.host_sample, active_vcpus=None)
             self.counters["host_probe_failed"] += 1
             log("host_probe_failed", error=str(error)[:300])
 
@@ -3925,6 +3928,7 @@ class Scheduler:
         self.window.append(row)
         self.router_timelines[str(job.id)] = row
         self.router.note_timeline(row)
+        self.pool_speed_tracker.note_timeline(row)
         self.note_peak(row)
         self.sink(json.dumps(row, separators=(",", ":")))
         self.counters["recorded"] += 1
@@ -4178,6 +4182,10 @@ class Scheduler:
                 pass
         return call.response
 
+    def pool_speed(self, now=None):
+        """Hysteresis-guarded live pool-speed telemetry for /place and /status.json."""
+        return self.pool_speed_tracker.evaluate(self.clock() if now is None else now)
+
     def _place_authenticated(self, request, trusted=False, primary=True, repository=None):
         key = placement.decision_key(request)
         if self.adoption_pending and self.router.config["enabled"] and key not in self.router.decisions:
@@ -4187,7 +4195,8 @@ class Scheduler:
         except (OSError, ValueError):
             guard = {}
         health_off = isinstance(guard, dict) and guard.get("desired") == "off"
-        views = self.queue_views(self.clock())
+        now = self.clock()
+        views = self.queue_views(now)
         queue = views[self.cfg.repo]
         unserved = {kind: view["unserved"] for kind, view in queue.items()}
         if repository not in (None, self.cfg.repo):
@@ -4246,6 +4255,8 @@ class Scheduler:
                                                      and self.jobs[vm.job_id].status == "in_progress"
                                                      for vm in self.vms if vm.state in PIPELINE)
                                             for kind in self.classes.placement_classes})
+        if self.router.config["enabled"]:
+            answer = {**answer, "pool_speed": self.pool_speed(now)}
         inputs = self.router.decisions.get(key, {}).get("inputs", {})
         event = {**request, "unserved": unserved, "health_off": health_off, "inputs": inputs, "answer": answer}
         return (200, answer), event
@@ -4866,6 +4877,7 @@ class Scheduler:
                                      self.router.config["hosted_daily_job_cap"], router_jobs, router_jobs_at,
                                      self.classes),
                        "server_timeline_records": len(self.router_timelines)},
+            "pool_speed": self.pool_speed(now),
             "latency_windows": self.latency_windows(now),
             "latency_windows_by_class": self.latency_windows_by_class(now),
             "runner_health_windows": self.runner_health_windows(now),

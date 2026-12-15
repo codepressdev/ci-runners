@@ -317,7 +317,9 @@ class SchedulerRouterTests(SchedulerCase):
         with contextlib.redirect_stderr(output):
             status, answer = await self.sched.place(request(), token)
         self.assertEqual(status, 200)
-        self.assertEqual(answer, {"routes": {"medium": {"route": "server", "expected_wait_s": 0, "reason": "empty_queue"}}})
+        self.assertEqual(answer["routes"], {"medium": {"route": "server", "expected_wait_s": 0, "reason": "empty_queue"}})
+        self.assertEqual(answer["pool_speed"], self.sched.pool_speed())
+        self.assertEqual((answer["pool_speed"]["degraded"], answer["pool_speed"]["basis"]), (True, "no_samples"))
         saved = json.loads(self.sched.state_path.read_text())["router"]
         self.assertEqual(saved, self.sched.router.dump())
         event = json.loads(output.getvalue())
@@ -389,7 +391,7 @@ class SchedulerRouterTests(SchedulerCase):
         self.assertEqual(restarted.router.dump(), after_arrival)
         restarted.observe(rec)
         self.assertEqual(restarted.router.dump(), after_arrival)
-        self.assertEqual(restarted.router.place(request(), {"medium": 100}), answer)
+        self.assertEqual(restarted.router.place(request(), {"medium": 100}), {"routes": answer["routes"]})
         self.assertEqual(restarted.router.dump(), after_arrival)
 
     async def test_staged_second_place_keeps_entry_promises_journals_its_stage_and_survives_restart(self):
@@ -430,8 +432,9 @@ class SchedulerRouterTests(SchedulerCase):
         self.assertEqual(restarted.router.promised("medium"), 2)
         # A retried late call replays its stored answer and changes nothing.
         before = restarted.router.dump()
-        self.assertEqual(restarted.router.place({**request(medium=9), "stage": "e2e-route"}, {"medium": 50}), staged)
-        self.assertEqual(restarted.router.place(request(medium=9), {"medium": 50}), entry)
+        self.assertEqual(restarted.router.place({**request(medium=9), "stage": "e2e-route"}, {"medium": 50}),
+                         {"routes": staged["routes"]})
+        self.assertEqual(restarted.router.place(request(medium=9), {"medium": 50}), {"routes": entry["routes"]})
         self.assertEqual(restarted.router.dump(), before)
 
     async def test_health_hold_forces_hosted_but_capacity_full_does_not(self):
@@ -535,7 +538,8 @@ class SchedulerRouterTests(SchedulerCase):
                 status, answer = await asyncio.to_thread(post)
             saved = json.loads(self.sched.state_path.read_text())["router"]
             self.assertEqual(status, 200)
-            self.assertEqual(answer, saved["decisions"]["100:1"]["answer"])
+            self.assertEqual(answer["routes"], saved["decisions"]["100:1"]["answer"]["routes"])
+            self.assertIn("pool_speed", answer)
             self.assertEqual(saved, self.sched.router.dump())
             self.assertEqual(self.sched.router.promised("medium"), 10)
         finally:
@@ -711,6 +715,67 @@ class SchedulerRouterTests(SchedulerCase):
         self.assertNotIn("100:1", self.sched.router.dump()["decisions"])
         self.assertEqual((await self.sched.place(
             request(run_id="200", medium=1), self.bearer(run_id="200")))[0], 200)
+
+    async def test_place_and_status_expose_live_pool_speed_without_altering_routes_or_replay(self):
+        # Cold start fails closed on both /place and /status.json while preserving normal routing.
+        status, cold = await self.sched.place(request(run_id="501", medium=6), self.bearer(run_id="501"))
+        self.assertEqual(status, 200)
+        self.assertEqual(cold["routes"]["medium"], {"route": "server", "expected_wait_s": 0, "reason": "empty_queue"})
+        self.assertEqual((cold["pool_speed"]["degraded"], cold["pool_speed"]["basis"]), (True, "no_samples"))
+        self.assertEqual(self.sched.status()["pool_speed"], cold["pool_speed"])
+
+        # Feed a fresh quiet host sample with active local VMs (12 active vCPUs).
+        self.sched.shapes = {"medium": {"vcpus": 6, "memory_gib": 16}}
+        self.sched.vms = [
+            scheduler.Vm("medium", self.clock(), id="v1", state="assigned", shape={"vcpus": 6, "memory_gib": 16}),
+            scheduler.Vm("medium", self.clock(), id="v2", state="assigned", shape={"vcpus": 6, "memory_gib": 16}),
+        ]
+        self.host.snap["cpu_psi"] = 0.12
+        self.sched.resource_reader.read = lambda _now: {
+            "cpu_cores": 192,
+            "cpu_idle_cores": 137.8,
+            "disk_device": "259:0",
+            "disk_write_bps": 0.0,
+            "io_full_psi": 0.0,
+        }
+        self.sched.sample_host(self.clock())
+        self.clock.advance(6.4)
+        status, normal = await self.sched.place(request(run_id="502", medium=6), self.bearer(run_id="502"))
+        self.assertEqual(status, 200)
+        self.assertEqual(normal["routes"]["medium"]["route"], "server")
+        self.assertEqual(normal["pool_speed"], {
+            "degraded": False,
+            "slowdown_ratio": None,
+            "busy_cores_5m": 54.2,
+            "cpu_cores": 192,
+            "active_vcpus": 12,
+            "cpu_psi": 0.12,
+            "basis": "busy_cores_5m",
+            "window_s": 300,
+            "sample_age_s": 6.4,
+        })
+        self.assertEqual(self.sched.status()["pool_speed"], normal["pool_speed"])
+
+        # Transition to high busy load (>0.42) after window ages out: /place reports degraded=True,
+        # while replaying run 501 preserves its exact recorded routes and attaches fresh valid pool_speed JSON.
+        self.clock.advance(320.0)
+        self.sched.resource_reader.read = lambda _now: {
+            "cpu_cores": 192,
+            "cpu_idle_cores": 100.0,  # 92/192 = 0.479 >= 0.42
+            "disk_device": "259:0",
+            "disk_write_bps": 0.0,
+            "io_full_psi": 0.0,
+        }
+        self.sched.sample_host(self.clock())
+        self.clock.advance(5.0)
+        status, replay = await self.sched.place(request(run_id="501", medium=6), self.bearer(run_id="501"))
+        self.assertEqual(status, 200)
+        self.assertEqual(replay["routes"], cold["routes"])
+        self.assertIs(replay["pool_speed"]["degraded"], True)
+        self.assertEqual(replay["pool_speed"]["basis"], "busy_cores_5m")
+        self.assertEqual(replay["pool_speed"]["busy_cores_5m"], 92.0)
+        self.assertEqual(json.loads(json.dumps(replay["pool_speed"])), replay["pool_speed"])
+        self.assertEqual(self.sched.status()["pool_speed"], replay["pool_speed"])
 
 
 class RouterCapacityTests(SchedulerCase):

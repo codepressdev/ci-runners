@@ -111,8 +111,11 @@ class SchedulerDocumentTests(scheduler_test.SchedulerCase, SchemaCase):
         self.assertEqual(len(status["recent"]), 1)
         self.assertIn("small", status["admission"]["decision"]["dynamic"]["per_class"])
         self.assertEqual(status["admission"]["dynamic"]["max_active_vcpus"], 176)
+        self.assertIn("pool_speed", status)
+        self.assertIsInstance(status["pool_speed"]["degraded"], bool)
         self.assertValid("status", status)
         self.assertValid(part("status", "admission"), status["admission"])
+        self.assertValid(part("status", "pool_speed"), status["pool_speed"])
 
     async def test_the_served_status_with_its_hostcache_section_validates(self):
         # /status.json is scheduler.listener_status: the scheduler's view plus status_page.read_hostcache.
@@ -265,6 +268,17 @@ class RefusalTests(SchemaCase):
         self.assertRefused("timelines", {**timeline_row(), "job_id": "11"}, "job_id")
         self.assertRefused("guard-state", {**guard_state(), "healthy": "yes"}, "healthy")
         self.assertRefused("guard-flips", {**guard_flip(), "t": "now"}, "t")
+        pool_speed = {
+            "degraded": False, "slowdown_ratio": 1.05, "busy_cores_5m": 54.2, "cpu_cores": 192,
+            "active_vcpus": 78, "cpu_psi": 0.12, "basis": "busy_cores_5m", "window_s": 300, "sample_age_s": 6.4,
+        }
+        self.assertValid("status", {**status_document(), "pool_speed": pool_speed})
+        self.assertRefused("status", {**status_document(), "pool_speed": {**pool_speed, "degraded": "no"}},
+                           "pool_speed.degraded")
+        self.assertRefused("status", {**status_document(), "pool_speed": {**pool_speed, "window_s": 0}},
+                           "pool_speed.window_s")
+        missing_basis = {k: v for k, v in pool_speed.items() if k != "basis"}
+        self.assertRefused("status", {**status_document(), "pool_speed": missing_basis}, "pool_speed.basis")
 
     def test_a_flip_names_a_known_direction_and_a_failed_one_says_why(self):
         self.assertRefused("guard-flips", {**guard_flip(), "direction": "sideways"}, "direction")

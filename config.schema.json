@@ -142,6 +142,10 @@
           "type": "number",
           "minimum": 0,
           "default": 172800
+        },
+        "pool_speed": {
+          "description": "Hysteresis-guarded pool-speed telemetry settings for /place and /status.json.",
+          "$ref": "#/$defs/pool_speed"
         }
       }
     },
@@ -1621,6 +1625,88 @@
           "minimum": 0,
           "default": 0.8,
           "maximum": 1
+        }
+      }
+    },
+    "pool_speed": {
+      "description": "Pool-speed telemetry window and hysteresis thresholds (each recover threshold must be below its degrade threshold).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window_s": {
+          "description": "Seconds of host samples averaged for busy_cores_5m.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 300.0
+        },
+        "stale_s": {
+          "description": "Seconds after which the latest host sample fails closed as stale.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 45.0
+        },
+        "slowdown_window_s": {
+          "description": "Seconds of completed medium jobs included in slowdown_ratio.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 900.0
+        },
+        "quiet_busy_fraction": {
+          "description": "Maximum host busy-core fraction for a completed medium job to train the quiet baseline.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.35
+        },
+        "quiet_min_samples": {
+          "description": "Minimum quiet completions per (workflow, job_name) before its baseline is used.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 5
+        },
+        "slowdown_min_samples": {
+          "description": "Minimum recent medium completions with quiet baselines required to emit slowdown_ratio.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 5
+        },
+        "degrade_busy_fraction": {
+          "description": "Rolling busy_cores_5m / cpu_cores fraction at or above which pool_speed enters degraded.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 0.42
+        },
+        "recover_busy_fraction": {
+          "description": "Rolling busy_cores_5m / cpu_cores fraction at or below which pool_speed may recover.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.365
+        },
+        "degrade_slowdown_ratio": {
+          "description": "Medium job slowdown ratio at or above which pool_speed enters degraded.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.2
+        },
+        "recover_slowdown_ratio": {
+          "description": "Medium job slowdown ratio at or below which pool_speed may recover.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.12
+        },
+        "degrade_cpu_psi": {
+          "description": "Host CPU pressure (PSI avg10) at or above which pool_speed enters degraded.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 3.0
+        },
+        "recover_cpu_psi": {
+          "description": "Host CPU pressure (PSI avg10) below which pool_speed may recover.",
+          "type": "number",
+          "minimum": 0,
+          "default": 1.5
         }
       }
     }

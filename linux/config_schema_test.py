@@ -156,6 +156,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_router_classes_and_repositories_match_their_loaders(self):
         self.assertEqual(properties("router"), set(placement.DEFAULTS))
+        self.assertEqual(properties("router", "pool_speed"), set(placement.POOL_SPEED_DEFAULTS))
         self.assertEqual(set(SCHEMA["properties"]["classes"]["items"]["properties"]), set(ci_classes.FIELDS))
         self.assertEqual(set(SCHEMA["$defs"]["repository"]["properties"]),
                          set(ci_runtime_config.POLICY_KEYS) | set(ci_runtime_config.IDENTITY_KEYS))
@@ -226,6 +227,28 @@ class RefusalTest(unittest.TestCase):
                 self.assertNames(found, f"scheduler.dynamic_admission.{key}", "at least 0")
                 found_str = self.refused(lambda d, k=key: d["scheduler"].update(dynamic_admission={k: "176"}))
                 self.assertNames(found_str, f"scheduler.dynamic_admission.{key}", "number")
+
+    def test_invalid_router_pool_speed_settings_are_refused(self):
+        self.assertEqual(self.refused(lambda d: d.update(router={"pool_speed": {"window_s": 180.0}})), [])
+        found = self.refused(lambda d: d.update(router={"pool_speed": {"unknown": 1}}))
+        self.assertNames(found, "router.pool_speed.unknown", "is not a known setting")
+        found_zero = self.refused(lambda d: d.update(router={"pool_speed": {"window_s": 0}}))
+        self.assertNames(found_zero, "router.pool_speed.window_s", "more than 0")
+        found_frac = self.refused(lambda d: d.update(router={"pool_speed": {"degrade_busy_fraction": 1.5}}))
+        self.assertNames(found_frac, "router.pool_speed.degrade_busy_fraction", "at most 1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for bad in (
+                {"degrade_busy_fraction": 0.4, "recover_busy_fraction": 0.4},
+                {"degrade_slowdown_ratio": 1.15, "recover_slowdown_ratio": 1.2},
+                {"degrade_cpu_psi": 2.0, "recover_cpu_psi": 2.0},
+            ):
+                with self.subTest(bad=bad):
+                    doc = copy.deepcopy(EXAMPLE)
+                    doc["router"] = {"pool_speed": bad}
+                    path.write_text(json.dumps(doc))
+                    with self.assertRaisesRegex(ValueError, "must be below"):
+                        scheduler.load_config(path, env={}, root=Path(tmp))
 
 
 class PartialConfigTest(unittest.TestCase):

@@ -67,6 +67,9 @@
     "router": {
       "$ref": "#/$defs/router"
     },
+    "pool_speed": {
+      "$ref": "#/$defs/pool_speed"
+    },
     "latency_windows": {
       "$ref": "#/$defs/latency_windows"
     },
@@ -577,6 +580,52 @@
         "hosted_today",
         "hosted_observed_at",
         "server_timeline_records"
+      ]
+    },
+    "pool_speed": {
+      "type": "object",
+      "description": "Hysteresis-guarded live pool-speed telemetry exposed on /place and /status.json.",
+      "properties": {
+        "degraded": {
+          "type": "boolean"
+        },
+        "slowdown_ratio": {
+          "type": ["number", "null"]
+        },
+        "busy_cores_5m": {
+          "type": ["number", "null"]
+        },
+        "cpu_cores": {
+          "type": ["number", "null"]
+        },
+        "active_vcpus": {
+          "type": ["number", "null"]
+        },
+        "cpu_psi": {
+          "type": ["number", "null"]
+        },
+        "basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "window_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "sample_age_s": {
+          "type": ["number", "null"]
+        }
+      },
+      "required": [
+        "degraded",
+        "slowdown_ratio",
+        "busy_cores_5m",
+        "cpu_cores",
+        "active_vcpus",
+        "cpu_psi",
+        "basis",
+        "window_s",
+        "sample_age_s"
       ]
     },
     "router_class": {
