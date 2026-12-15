@@ -7,7 +7,7 @@
 > Licensed under [Apache-2.0](./LICENSE); [NOTICE](./NOTICE) lists the
 > third-party software it downloads and their licenses.
 
-> **Work in progress, not used by our CI yet.** Our CI still runs the live copies in `scripts/ci-linux-server/` and `scripts/ci-macbook-vm/`. This package moves in only at the switchover, one live path at a time.
+> **Work in progress.** Our CI server switched to this package in December 2026. The live copies in `scripts/ci-linux-server/` stay while other live tools still read them (`drift.json` maps each to its copy here); the live Mac VM pool copy in `scripts/ci-macbook-vm/` was removed, all but `guest-firewall/`.
 
 The CI runner runtime, on its way to open source as `codepressdev/ci-runners`:
 
@@ -45,7 +45,7 @@ sudo ./install.sh --config /etc/acme-ci/config.json     # installs everything; s
 | Folder                  | Copied from                                                                                                                                                                                                                                  |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `linux/`                | `scripts/ci-linux-server/`: `fcd/`, the scheduler and its modules, `ci-maint`, the route guard with `cancelled_runs.py`, `hostcache/`, the guest agent, the image builder, `uplink_watch.py`, the install scripts and units, and their tests |
-| `mac/ci-macbook-vm/`    | `scripts/ci-macbook-vm/`, now config-driven (see `mac/README.md`)                                                                                                                                                                            |
+| `mac/ci-macbook-vm/`    | `scripts/ci-macbook-vm/` (since removed there, all but `guest-firewall/`), now config-driven (see `mac/README.md`)                                                                                                                           |
 | `mac/ci-macbook-linux/` | `scripts/ci-macbook-linux/pool-governor.mjs`, with its test and fixtures                                                                                                                                                                     |
 
 `mac/` keeps the two folder names because the pool imports `../ci-macbook-linux/pool-governor.mjs` and its installer copies both folders.

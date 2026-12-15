@@ -149,4 +149,4 @@ These scripts are Apache-2.0 and redistribute none of the following software. Ea
 
 ## Tests
 
-From `packages/ci-runners`: `pnpm run test:node`. Inside the monorepo, `live-equivalence.test.mjs` also checks the package against our live pool: it gives the package our names (`ci-macbook-vm/fixtures/live-names.json`) plus the live repository, labels and tuning, and checks that the LaunchAgent plists, runner registrations and heartbeat writes are the same as the live pool's. Outside the monorepo there is no live copy, so it skips.
+From `packages/ci-runners`: `pnpm run test:node`.
