@@ -1729,7 +1729,7 @@ class Scheduler:
             self.remote = providers.create(plugin, providers.Context(
                 cfg=cfg, settings=plugin.settings, provider=plugin.provider, classes=self.classes,
                 providers=self.providers, loop=self.loop, clock=clock, vm_gone=self.remote_vm_gone,
-                runner_prefix=RUNNER_PREFIX, log=log))
+                runner_prefix=RUNNER_PREFIX, log=log, jobs=lambda: list(self.jobs.values()), github=self.github))
             self.remote_provider = plugin.provider
         self.untrusted_jobs = set()  # ids of untrusted jobs that asked for a remote class (counted once)
         self.verify_retry_at = RunKeys(cfg.repo)  # run -> when a remote-bound job's trust may be looked up again

@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ci-runners/ec2_spot/settings.schema.json",
+  "title": "EC2 spot provider settings",
+  "description": "The `settings` object of the ec2_spot entry in config.json's providers.plugins. provider.py's DEFAULTS and CLASS_DEFAULTS hold the same defaults; provider_test checks the two agree. Times are seconds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["region", "deployment", "controller_url", "classes"],
+  "properties": {
+    "region": {
+      "type": "string",
+      "description": "The AWS region the instances run in, for example us-east-1."
+    },
+    "deployment": {
+      "type": "string",
+      "minLength": 1,
+      "description": "This deployment's name: the value of the ci-runners:deployment tag on every instance it launches. The reaper terminates any instance with this tag that the provider does not know, so two deployments must never share a name."
+    },
+    "controller_url": {
+      "type": "string",
+      "description": "The URL instances call for /host/hello, /host/interrupt and /host/exit: the private proxy on the controller's VPC address (docs/ec2-spot.md, Networking). Passed to the agent in user data."
+    },
+    "endpoint_url": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "The EC2 API endpoint. Null: https://ec2.<region>.amazonaws.com/. Set it for a VPC interface endpoint."
+    },
+    "credentials": {
+      "enum": ["imds", "env"],
+      "default": "imds",
+      "description": "Where the controller's AWS credentials come from: imds, the controller instance's role through IMDSv2, refreshed 300 seconds before they expire; env, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN."
+    },
+    "launch_template_id": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "The launch template every class uses unless it names its own (classes.<class>.launch_template_id). It holds the security group, instance profile, disks and metadata options."
+    },
+    "launch_template_version": {
+      "type": "string",
+      "default": "$Default",
+      "description": "The template version each launch's own version is based on: a number, $Default or $Latest."
+    },
+    "image_id": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "The AMI every class uses unless it names its own. Null: the launch template's."
+    },
+    "subnets": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": [],
+      "description": "Subnet ids to launch in, each a capacity pool with every instance type. Classes may name their own."
+    },
+    "hello_timeout_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 600,
+      "description": "An instance that has not received its runner config this long after launch is terminated (a boot that hung, or a second launch for a job)."
+    },
+    "exit_grace_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 300,
+      "description": "An instance still running this long after its job ended (its exit, or the job completed) is terminated."
+    },
+    "sweep_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 30,
+      "description": "How often the provider lists this deployment's instances (DescribeInstances), to notice lost ones and strays."
+    },
+    "describe_grace_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 120,
+      "description": "A launched instance missing from the listing is taken as gone only once it is older than this (DescribeInstances is eventually consistent)."
+    },
+    "template_sweep_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 300,
+      "description": "How often the provider looks for per-launch launch template versions that outlived their launch (a failed delete, or a controller that stopped between create and delete) and deletes them."
+    },
+    "template_version_max_age_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 900,
+      "description": "A per-launch template version (VersionDescription 'ci-runners launch <deployment>') older than this is deleted by that sweep. It must be at least twice the longest a launch can take (2 × (aws_attempts × aws_timeout_s + the retry backoff), 331 with the defaults), or the settings are refused. Never the template's default version, or one another deployment or a person made."
+    },
+    "forget_after_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 3600,
+      "description": "How long a terminated instance stays in the provider's view and /status.json."
+    },
+    "launch_backoff_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 60,
+      "description": "After a failed launch or a capacity miss, the class launches nothing for this long. A job GitHub did not confirm waits this long before it is asked about again."
+    },
+    "unhealthy_after_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 300,
+      "description": "health() says healthy: false (reason aws_api_error or aws_credentials) once every listing for this long has failed."
+    },
+    "failure_threshold": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 3,
+      "description": "health() says healthy: false after this many launches in a row failed (reason launch_failures) or found no capacity in any market (reason capacity_miss), until one succeeds."
+    },
+    "confirm_webhook_jobs": {
+      "type": "boolean",
+      "default": true,
+      "description": "In webhook mode, before launching for a job, read it back from GitHub (GET /repos/{owner}/{repo}/actions/jobs/{job_id}): it must exist, be queued and ask for the class's labels. Polling mode reads jobs from the API already and skips this."
+    },
+    "on_demand_fallback": {
+      "type": "boolean",
+      "default": true,
+      "description": "When no spot pool has capacity, launch the same request on-demand."
+    },
+    "aws_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 5,
+      "description": "Tries per EC2 call when AWS throttles, answers 5xx or the connection breaks. Any other 4xx fails at once."
+    },
+    "aws_retry_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 0.5,
+      "description": "The first backoff between tries; it doubles each time."
+    },
+    "aws_timeout_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 30,
+      "description": "The socket timeout of one EC2 call."
+    },
+    "tags": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "default": {},
+      "description": "Extra tags on every instance (and its volumes)."
+    },
+    "agent": {
+      "type": "object",
+      "default": {},
+      "description": "Extra keys for the agent's user data: job_user (default runner), runner_dir (default /opt/actions-runner), hello_deadline_s (default 900), poll_s (default 5). See agent/agent.py."
+    },
+    "classes": {
+      "type": "object",
+      "description": "One entry per class of this provider in config.json's classes, and no other.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "max_instances": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 10,
+            "description": "The most instances of the class at once, launching ones included. 0 stops the class."
+          },
+          "instance_types": {
+            "type": "array",
+            "items": { "type": "string" },
+            "default": [],
+            "description": "Instance types to choose from, each in every subnet. Empty: vcpus and memory_mib choose (attribute-based selection)."
+          },
+          "vcpus": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "default": null,
+            "description": "With no instance_types: exactly this many vCPUs."
+          },
+          "memory_mib": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "default": null,
+            "description": "With no instance_types: at least this much memory. Null: 2048 MiB per vCPU."
+          },
+          "subnets": {
+            "type": ["array", "null"],
+            "items": { "type": "string" },
+            "default": null,
+            "description": "This class's subnets. Null: the top-level subnets."
+          },
+          "launch_template_id": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "This class's launch template. Null: the top-level one."
+          },
+          "launch_template_version": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "This class's template base version. Null: the top-level one."
+          },
+          "image_id": {
+            "type": ["string", "null"],
+            "default": null,
+            "description": "This class's AMI. Null: the top-level one."
+          },
+          "tools": {
+            "type": "boolean",
+            "default": false,
+            "description": "The AMI carries the class's tools, so its runners register with the class's tools_label too."
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "default": {},
+            "description": "Extra tags on this class's instances."
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,736 @@
+"""The EC2 spot provider (provider.py) against a fake EC2 HTTP endpoint (fake_ec2.py) and a fake GitHub.
+
+The fleet is driven directly, as the scheduler drives it (tick, plan, then a machine's create/assign/destroy), with
+an injected clock: no real waiting, no AWS. One case runs it inside the real scheduler and its listener.
+"""
+
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest import mock
+
+import ci_classes
+import importlib
+import providers
+import providers_test
+import scheduler
+from ec2_spot import fake_ec2, provider
+from scheduler_test import payload
+from ec2_spot.provider import TAG_CLASS, TAG_CONFIGURED, TAG_DEPLOYMENT, TAG_JOB, TAG_MARKET, TAG_TOKEN
+
+PROVIDER = "spot"
+KIND = "spot-x"
+OTHER = "spot-y"
+LABELS = ["self-hosted", "Linux", "X64", "spot-x"]
+OTHER_LABELS = ["self-hosted", "Linux", "X64", "spot-y"]
+DEPLOYMENT = "acme-ci"
+T0 = 1_800_000_000.0
+REGISTRY = ci_classes.parse([{"name": KIND, "provider": PROVIDER, "labels": LABELS},
+                             {"name": OTHER, "provider": PROVIDER, "labels": OTHER_LABELS}], {PROVIDER})
+
+
+class Clock:
+    def __init__(self):
+        self.t = T0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+class FakeGithub:
+    """scheduler.GitHub.job: the flat record of a job, or None for a 404."""
+
+    def __init__(self):
+        self.records, self.reads = {}, []
+
+    def job(self, job_id):
+        self.reads.append(job_id)
+        return self.records.get(job_id)
+
+
+def settings(url, **over):
+    return {
+        "region": "us-east-1", "deployment": DEPLOYMENT, "controller_url": "http://192.0.2.5:8788",
+        "endpoint_url": url, "credentials": "env", "aws_retry_s": 0, "launch_template_id": "lt-0abc",
+        "subnets": ["subnet-a", "subnet-b"], "image_id": "ami-0123", "tags": {"cost-center": "ci"},
+        "classes": {KIND: {"max_instances": 2, "instance_types": ["m7i.large", "m6i.large"]},
+                    OTHER: {"max_instances": 1, "vcpus": 4, "memory_mib": 16384}},
+        **over,
+    }
+
+
+def job(job_id, kind=KIND, status="queued", trusted=True, **extra):
+    return scheduler.Job(id=job_id, kind=kind, seen_at=T0, status=status, trusted=trusted, queued_at=T0 + job_id,
+                         run_id=70, run_attempt=1, name=f"build {job_id}", **extra)
+
+
+class FleetCase(unittest.IsolatedAsyncioTestCase):
+    fleet_class = provider.Ec2SpotFleet
+
+    async def asyncSetUp(self):
+        self.clock = Clock()
+        self.ec2 = fake_ec2.FakeEc2(self.clock)
+        self.addCleanup(self.ec2.close)
+        self.gh = FakeGithub()
+        self.jobs = {}
+        self.gone, self.logs = [], []
+        self.providers = {}
+        self.ctx = self.context()
+        self.fleet = self.make()
+
+    def context(self, **over):
+        values = dict(cfg=types.SimpleNamespace(polling=False), settings=settings(self.ec2.url), provider=PROVIDER,
+                      classes=REGISTRY, providers=self.providers, loop=asyncio.get_running_loop(), clock=self.clock,
+                      vm_gone=lambda *args: self.gone.append(args), runner_prefix="ci-",
+                      log=lambda event, **fields: self.logs.append((event, fields)),
+                      jobs=lambda: list(self.jobs.values()), github=self.gh)
+        values.update(over)
+        return providers.Context(**values)
+
+    def make(self, cls=None, ctx=None):
+        fleet = (cls or self.fleet_class)(ctx or self.ctx, env=fake_ec2.ENV)
+        self.addCleanup(fleet.executor.shutdown)
+        return fleet
+
+    def queue(self, *job_ids, kind=KIND, labels=LABELS):
+        for job_id in job_ids:
+            self.jobs[job_id] = job(job_id, kind)
+            self.gh.records[job_id] = {"id": job_id, "status": "queued", "labels": labels}
+
+    async def plan(self, wanted, fleet=None):
+        fleet = fleet or self.fleet
+        creates = fleet.plan(wanted, {}, {})
+        await fleet.settle()
+        return creates
+
+    async def tick(self, fleet=None):
+        fleet = fleet or self.fleet
+        fleet.tick(self.clock())
+        await fleet.settle()
+
+    def tokens(self):
+        """token hash -> token, from the user data of every launch the fake saw."""
+        out = {}
+        for params in self.ec2.params("CreateLaunchTemplateVersion"):
+            data = json.loads(base64.b64decode(params["LaunchTemplateData.UserData"]))
+            out[provider.digest(data["token"])] = data["token"]
+        return out
+
+    def token(self, instance_id):
+        return self.tokens()[self.ec2.instances[instance_id]["tags"][TAG_TOKEN]]
+
+    async def call(self, path, instance_id, token, fleet=None, **payload):
+        route = (fleet or self.fleet).routes()[path]
+        return await asyncio.to_thread(route, {"instance": instance_id, **payload}, f"Bearer {token}")
+
+    async def hand_over(self, name, jit="jit-config"):
+        """What the scheduler does with a slot plan() handed it: create the VM, then assign its runner config."""
+        machine = self.providers[name]
+        reply = await machine.create(KIND)
+        vm = types.SimpleNamespace(id=reply["vm"], runner_name=reply["runner_name"])
+        await machine.assign(vm, jit)
+        return vm
+
+    def fleet_tags(self, params):
+        return {params[key]: params[key[:-3] + "Value"] for key in params
+                if key.startswith("TagSpecification.1.Tag.") and key.endswith(".Key")}
+
+
+class LaunchTests(FleetCase):
+    async def test_each_queued_job_gets_one_single_instance_spot_launch_up_to_max_instances(self):
+        self.queue(1, 2, 3)
+        self.assertEqual(await self.plan({KIND: 3}), [])  # launches start; nothing to hand over yet
+        fleets = self.ec2.params("CreateFleet")
+        self.assertEqual(len(fleets), 2)  # max_instances 2
+        for params in fleets:
+            self.assertEqual(params["Type"], "instant")
+            self.assertRegex(params["ClientToken"], r"^[0-9a-f]{48}-sp$")
+            self.assertEqual(params["TargetCapacitySpecification.TotalTargetCapacity"], "1")
+            self.assertEqual(params["TargetCapacitySpecification.DefaultTargetCapacityType"], "spot")
+            self.assertEqual(params["SpotOptions.AllocationStrategy"], "price-capacity-optimized")
+            self.assertEqual(params["LaunchTemplateConfigs.1.LaunchTemplateSpecification.LaunchTemplateId"], "lt-0abc")
+            overrides = fake_ec2.indexed(params, "LaunchTemplateConfigs.1.Overrides")
+            self.assertEqual({(o["InstanceType"], o["SubnetId"], o["ImageId"]) for o in overrides},
+                             {(t, s, "ami-0123") for t in ("m7i.large", "m6i.large") for s in ("subnet-a", "subnet-b")})
+        self.assertEqual(sorted(self.fleet_tags(p)[TAG_JOB] for p in fleets), ["1", "2"])  # the oldest jobs first
+        for params in self.ec2.params("CreateLaunchTemplateVersion"):
+            self.assertEqual(params["LaunchTemplateData.InstanceInitiatedShutdownBehavior"], "terminate")
+            self.assertEqual(params["SourceVersion"], "$Default")
+            self.assertEqual(params["VersionDescription"], "ci-runners launch " + DEPLOYMENT)
+        self.assertEqual(list(self.ec2.versions["lt-0abc"]), [1])  # each per-launch version is deleted again
+        tags = [item["tags"] for item in self.ec2.instances.values()]
+        self.assertEqual({(t[TAG_DEPLOYMENT], t[TAG_CLASS], t[TAG_MARKET], t["cost-center"]) for t in tags},
+                         {(DEPLOYMENT, KIND, "spot", "ci")})
+        self.assertEqual(len({t[TAG_TOKEN] for t in tags}), 2)  # a token per instance
+        # The next pass hands the two instances to the scheduler and launches nothing more (at max_instances).
+        creates = await self.plan({KIND: 3})
+        self.assertEqual(sorted(creates), sorted((KIND, f"{PROVIDER}:{i}") for i in self.ec2.instances))
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 2)
+        self.assertEqual(self.fleet.headroom(KIND), 0)
+        self.assertEqual(self.fleet.counters["at_max_instances"], 1)
+
+    async def test_a_class_by_vcpus_and_memory_asks_for_instance_requirements(self):
+        self.queue(1, kind=OTHER, labels=OTHER_LABELS)
+        await self.plan({OTHER: 1})
+        [params] = self.ec2.params("CreateFleet")
+        self.assertEqual(params["LaunchTemplateConfigs.1.Overrides.1.InstanceRequirements.VCpuCount.Min"], "4")
+        self.assertEqual(params["LaunchTemplateConfigs.1.Overrides.1.InstanceRequirements.MemoryMiB.Min"], "16384")
+
+    async def test_no_spot_capacity_in_any_pool_falls_back_to_on_demand(self):
+        self.ec2.spot_capacity = False
+        self.queue(1)
+        await self.plan({KIND: 1})
+        markets = [p["TargetCapacitySpecification.DefaultTargetCapacityType"] for p in self.ec2.params("CreateFleet")]
+        self.assertEqual(markets, ["spot", "on-demand"])
+        [instance] = self.ec2.instances.values()
+        self.assertEqual((instance["lifecycle"], instance["tags"][TAG_MARKET]), ("on-demand", "on-demand"))
+        self.assertEqual(self.fleet.counters["launched_on-demand"], 1)
+        # With no on-demand capacity either, nothing launches: a capacity miss, and the class backs off.
+        self.ec2.on_demand_capacity = False
+        self.queue(2)
+        await self.plan({KIND: 2})  # hands over job 1's instance, launches for job 2
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 4)
+        self.assertEqual(self.fleet.counters["capacity_misses"], 1)
+        self.assertFalse(self.fleet.live(KIND))
+        await self.plan({KIND: 1})
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 4)  # backing off
+        self.clock.advance(61)
+        self.assertTrue(self.fleet.live(KIND))
+
+    async def test_a_job_the_scheduler_marks_as_a_retry_launches_on_demand(self):
+        self.jobs[1] = job(1)
+        self.jobs[1].retry = True  # the reclaim retry's mark
+        self.gh.records[1] = {"status": "queued", "labels": LABELS}
+        await self.plan({KIND: 1})
+        [params] = self.ec2.params("CreateFleet")
+        self.assertEqual(params["TargetCapacitySpecification.DefaultTargetCapacityType"], "on-demand")
+
+    async def test_a_job_with_a_launch_on_the_way_gets_no_second_launch(self):
+        self.queue(1)
+        self.fleet.plan({KIND: 1}, {}, {})
+        self.fleet.plan({KIND: 1}, {}, {})  # before the first answer arrives
+        await self.fleet.settle()
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+        await self.plan({KIND: 1})
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)  # handed over; still one
+
+    async def test_untrusted_or_unqueued_jobs_launch_nothing(self):
+        self.jobs[1] = job(1, trusted=None)
+        self.jobs[2] = job(2, status="in_progress")
+        await self.plan({KIND: 2})
+        self.assertEqual(self.ec2.calls, [])
+
+
+class ConfirmTests(FleetCase):
+    async def test_a_job_github_does_not_confirm_launches_nothing(self):
+        cases = {
+            "not_found": None,
+            "not_queued": {"status": "in_progress", "labels": LABELS},
+            "labels": {"status": "queued", "labels": OTHER_LABELS},
+        }
+        for index, (reason, record) in enumerate(cases.items(), 1):
+            with self.subTest(reason=reason):
+                self.jobs[index] = job(index)
+                if record is not None:
+                    self.gh.records[index] = {"id": index, **record}
+                await self.plan({KIND: 1})
+                self.assertIn(index, self.gh.reads)
+                self.assertEqual(self.ec2.actions(), [])
+                self.assertIn(("ec2_confirm_refused", {"job": index, "reason": reason, "kind": KIND}), self.logs)
+                del self.jobs[index]
+        self.assertEqual(self.fleet.counters["confirm_refused"], 3)
+        # A refused job is not asked about again until launch_backoff_s has passed.
+        self.jobs[1] = job(1)
+        await self.plan({KIND: 1})
+        self.assertEqual(self.gh.reads.count(1), 1)
+
+    async def test_a_confirmed_job_launches_and_is_not_read_again_and_polling_mode_reads_nothing(self):
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual((self.gh.reads, len(self.ec2.params("CreateFleet"))), ([1], 1))
+        self.assertEqual(self.fleet.confirmed, {1})
+        self.jobs[1].status = "completed"
+        await self.tick()
+        self.assertEqual(self.fleet.confirmed, set())  # forgotten once the job is no longer queued
+        polling = self.make(ctx=self.context(cfg=types.SimpleNamespace(polling=True)))
+        self.queue(2)
+        await self.plan({KIND: 1}, polling)
+        self.assertEqual(self.gh.reads, [1])
+        off = self.make(ctx=self.context(settings={**settings(self.ec2.url), "confirm_webhook_jobs": False}))
+        self.queue(3)
+        await self.plan({KIND: 1}, off)
+        self.assertEqual(self.gh.reads, [1])
+
+
+class HelloTests(FleetCase):
+    async def launch_one(self):
+        self.queue(1)
+        await self.plan({KIND: 1})
+        [instance_id] = self.ec2.instances
+        return instance_id
+
+    async def test_the_runner_config_goes_once_to_the_right_token_only(self):
+        instance_id = await self.launch_one()
+        token = self.token(instance_id)
+        self.assertEqual(await self.call("/host/hello", instance_id, token), (202, {"retry_after_s": 3}))
+        [(_, name)] = await self.plan({KIND: 1})
+        await self.hand_over(name, "jit-1")
+        self.assertEqual(await self.call("/host/hello", instance_id, "wrong-token"), (403, {"error": "forbidden"}))
+        self.assertEqual(await self.call("/host/hello", "i-unknown", token), (403, {"error": "forbidden"}))
+        code, body = await self.call("/host/hello", instance_id, token)
+        self.assertEqual((code, body), (200, {"jitconfig": "jit-1", "runner_name": "ci-" + instance_id}))
+        self.assertEqual(await self.call("/host/hello", instance_id, token), (403, {"error": "already_configured"}))
+        await self.fleet.settle()
+        self.assertIn(TAG_CONFIGURED, self.ec2.instances[instance_id]["tags"])
+        # Configured in time: the reaper leaves it.
+        self.clock.advance(601)
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+
+    async def test_a_hello_whose_caller_gave_up_never_hands_out_the_config(self):
+        instance_id = await self.launch_one()
+        [(_, name)] = await self.plan({KIND: 1})
+        await self.hand_over(name, "jit-1")
+        self.fleet.request_timeout_s = 0  # the caller gives up at once: the loop is blocked below
+        route = self.fleet.routes()["/host/hello"]
+        answers = []
+        caller = threading.Thread(target=lambda: answers.append(
+            route({"instance": instance_id}, f"Bearer {self.token(instance_id)}")))
+        caller.start()
+        caller.join()  # on the loop's own thread, so the hello cannot run until the caller has its answer
+        self.assertEqual(answers, [(503, {"error": "busy", "retry_after_s": 5})])
+        for _ in range(5):  # let the loop run what the caller scheduled
+            await asyncio.sleep(0)
+        self.assertIsNone(self.fleet.instances[instance_id].configured_at)
+        self.fleet.request_timeout_s = 30
+        code, body = await self.call("/host/hello", instance_id, self.token(instance_id))
+        self.assertEqual((code, body["jitconfig"]), (200, "jit-1"))  # the retry still gets the config
+
+    async def test_two_launches_for_one_job_leave_one_runner(self):
+        self.queue(1)
+        self.fleet.start_launch(self.jobs[1], KIND)
+        self.fleet.start_launch(self.jobs[1], KIND)
+        await self.fleet.settle()
+        self.assertEqual(len(self.ec2.instances), 2)
+        first, extra = sorted(self.fleet.instances.values(), key=lambda i: i.surplus)
+        self.assertEqual((first.surplus, extra.surplus), (False, True))
+        creates = await self.plan({KIND: 2})
+        self.assertEqual(creates, [(KIND, f"{PROVIDER}:{first.id}")])  # the extra one is never handed over
+        await self.hand_over(creates[0][1], "jit-1")
+        self.assertEqual(await self.call("/host/hello", extra.id, self.token(extra.id)), (403, {"error": "no_runner"}))
+        self.assertEqual((await self.call("/host/hello", first.id, self.token(first.id)))[0], 200)
+        self.clock.advance(599)
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.clock.advance(1)  # hello_timeout_s after launch
+        await self.tick()
+        self.assertEqual(self.ec2.params("TerminateInstances"), [{"InstanceId.1": extra.id}])
+        self.assertEqual(self.ec2.instances[extra.id]["state"], "terminated")
+        self.assertEqual(self.ec2.instances[first.id]["state"], "pending")
+        self.assertEqual(self.fleet.counters["reaped_hello_timeout"], 1)
+
+    async def test_an_instance_handed_over_but_never_configured_is_reaped_and_the_scheduler_told(self):
+        instance_id = await self.launch_one()
+        [(_, name)] = await self.plan({KIND: 1})
+        await self.hand_over(name)
+        self.clock.advance(600)
+        await self.tick()
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(self.gone, [(name, instance_id, "hello_timeout", None)])
+        self.assertEqual(await self.call("/host/hello", instance_id, self.token(instance_id)),
+                         (403, {"error": "forbidden"}))
+
+    async def test_an_instance_being_terminated_gets_no_runner_config(self):
+        instance_id = await self.launch_one()
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        instance = self.fleet.instances[instance_id]
+        release = threading.Event()
+        terminate = self.fleet.ec2.terminate_instances
+
+        def slow_terminate(ids):
+            release.wait(10)  # held while hello arrives; released below
+            return terminate(ids)
+
+        self.fleet.ec2.terminate_instances = slow_terminate
+        destroying = asyncio.ensure_future(self.providers[name].destroy(vm))
+        while not instance.terminating:
+            await asyncio.sleep(0)
+        self.assertEqual(await self.call("/host/hello", instance_id, self.token(instance_id)),
+                         (403, {"error": "no_runner"}))
+        self.assertIsNone(instance.configured_at)
+        release.set()
+        await destroying
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+
+    async def test_exit_tells_the_scheduler_and_destroy_terminates_and_a_late_one_is_reaped(self):
+        instance_id = await self.launch_one()
+        token = self.token(instance_id)
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        await self.call("/host/hello", instance_id, token)
+        self.assertEqual(await self.call("/host/exit", instance_id, token, exit={"code": 0, "stdout": "x"}),
+                         (200, {"recorded": True}))
+        self.assertEqual(self.gone, [(name, instance_id, "runner_exited", {"code": 0})])
+        self.assertEqual(await self.call("/host/exit", instance_id, token, exit={"code": 0}),
+                         (200, {"recorded": False}))
+        # The scheduler's retire destroys the VM: the instance is terminated, and it lists nothing more.
+        await self.providers[name].destroy(vm)
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(await self.providers[name].list(), set())
+        # The provider forgets it forget_after_s later.
+        self.clock.advance(3600)
+        await self.tick()
+        self.assertNotIn(name, self.providers)
+
+    async def test_an_instance_whose_job_ended_is_terminated_after_exit_grace_s(self):
+        instance_id = await self.launch_one()
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        await self.call("/host/hello", instance_id, self.token(instance_id))
+        self.jobs[1].status, self.jobs[1].vm = "completed", vm  # the scheduler saw its job end; no exit came
+        await self.tick()
+        self.clock.advance(299)
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.clock.advance(1)
+        await self.tick()
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(self.fleet.counters["reaped_exit_grace"], 1)
+
+    async def test_a_spot_notice_is_recorded_once_with_its_job(self):
+        instance_id = await self.launch_one()
+        token = self.token(instance_id)
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        self.jobs[1].status, self.jobs[1].vm = "in_progress", vm
+        notice = {"action": "terminate", "time": "2027-01-15T08:00:00Z"}
+        self.assertEqual(await self.call("/host/interrupt", instance_id, token, **notice), (200, {"recorded": True}))
+        self.assertEqual(await self.call("/host/interrupt", instance_id, token, **notice), (200, {"recorded": False}))
+        self.assertEqual(await self.call("/host/interrupt", instance_id, "wrong", **notice), (403, {"error": "forbidden"}))
+        [record] = self.fleet.interrupts
+        self.assertEqual({k: record[k] for k in ("instance", "job_id", "run_id", "run_attempt", "job_name", "action",
+                                                 "market")},
+                         {"instance": instance_id, "job_id": 1, "run_id": 70, "run_attempt": 1, "job_name": "build 1",
+                          "action": "terminate", "market": "spot"})
+        await self.fleet.settle()
+        self.assertIn(provider.TAG_INTERRUPTED, self.ec2.instances[instance_id]["tags"])
+
+
+class RestartTests(FleetCase):
+    async def test_live_tagged_instances_are_readopted_and_unknown_ones_terminated(self):
+        token = "restart-token"
+        tags = {TAG_DEPLOYMENT: DEPLOYMENT, TAG_CLASS: KIND, TAG_JOB: "5", TAG_MARKET: "spot",
+                TAG_TOKEN: provider.digest(token), TAG_CONFIGURED: str(int(T0 - 100))}
+        kept = self.ec2.add_instance(tags, launch_time=T0 - 900)
+        unknown = self.ec2.add_instance({**tags, TAG_TOKEN: provider.digest("other")}, launch_time=T0 - 900)
+        other_deployment = self.ec2.add_instance({**tags, TAG_DEPLOYMENT: "another-ci"}, launch_time=T0 - 900)
+        untagged = self.ec2.add_instance({k: v for k, v in tags.items() if k != TAG_CONFIGURED},
+                                         launch_time=T0 - 900)  # its configured tag was lost before the restart
+        lost = "i-0000000000000dead"  # saved by the scheduler, gone from EC2 while it was away
+        for instance_id in (kept, untagged, lost):
+            self.fleet.restore(scheduler.Vm(kind=KIND, created_t=T0 - 900, id=instance_id, provider=f"{PROVIDER}:{instance_id}",
+                                            state="assigned", job_id=5))
+        self.assertEqual(await self.providers[f"{PROVIDER}:{kept}"].list(), {kept})  # adopt() lists it before a sweep
+        # Before the first sweep reads its tags back, its token cannot be checked yet, and the reaper waits.
+        self.assertEqual(await self.call("/host/exit", kept, token, exit={"code": 0}),
+                         (503, {"error": "not_ready", "retry_after_s": 5}))
+        await self.tick()  # the sweep
+        await self.tick()  # the reaper
+        self.assertEqual(self.ec2.instances[unknown]["state"], "terminated")
+        self.assertEqual(self.ec2.instances[kept]["state"], "running")
+        self.assertEqual(self.ec2.instances[untagged]["state"], "running")  # never reaped for hello_timeout
+        self.assertEqual(self.ec2.instances[other_deployment]["state"], "running")
+        self.assertEqual(self.fleet.counters["reaped_unknown"], 1)
+        self.assertIn((f"{PROVIDER}:{lost}", lost, "instance_missing", None), self.gone)
+        readopted = self.fleet.instances[kept]
+        self.assertEqual((readopted.job_id, readopted.market, readopted.configured_at), (5, "spot", T0 - 100))
+        self.assertEqual(await self.call("/host/hello", kept, token), (403, {"error": "already_configured"}))
+        self.assertEqual(await self.call("/host/exit", kept, token, exit={"code": 1}), (200, {"recorded": True}))
+        self.assertIn((f"{PROVIDER}:{kept}", kept, "runner_exited", {"code": 1}), self.gone)
+        # One that stopped (a spot stop, say) is terminated, not left costing its disks.
+        self.ec2.instances[kept]["state"] = "stopped"
+        self.clock.advance(30)
+        await self.tick()
+        self.assertEqual(self.ec2.instances[kept]["state"], "terminated")
+        self.assertIn((f"{PROVIDER}:{kept}", kept, "instance_stopped", {"code": 1}), self.gone)
+        # A launch whose answer has not arrived is never taken for a stray.
+        self.fleet.pending[provider.digest("in-flight")] = {"class_": KIND, "job_id": 9, "at": T0}
+        racing = self.ec2.add_instance({**tags, TAG_TOKEN: provider.digest("in-flight")})
+        self.clock.advance(30)
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.ec2.instances[racing]["state"], "running")
+
+
+class TemplateVersionTests(FleetCase):
+    async def test_a_version_left_by_a_failed_delete_or_a_crash_is_removed_by_a_later_sweep(self):
+        self.queue(1)
+        self.ec2.fail_actions["DeleteLaunchTemplateVersions"] = [(500, "InternalError")] * 5  # every retry fails
+        await self.plan({KIND: 1})
+        [left] = [n for n in self.ec2.versions["lt-0abc"] if n != 1]
+        self.assertEqual(self.fleet.counters["template_version_delete_failed"], 1)
+        # A crash between create and delete: the version is made, and no delete ever comes.
+        crashed = self.fleet.ec2.create_launch_template_version("lt-0abc", "$Default", {"UserData": "dG9rZW4="},
+                                                                 self.fleet.version_description())
+        # Neither another deployment's version nor one a person made is ever touched; nor is the default.
+        foreign = self.ec2.CreateLaunchTemplateVersion({"LaunchTemplateId": "lt-0abc",
+                                                        "VersionDescription": "ci-runners launch another-ci"})
+        manual = self.ec2.CreateLaunchTemplateVersion({"LaunchTemplateId": "lt-0abc"})
+        self.assertEqual(len(self.ec2.versions["lt-0abc"]), 5)
+        # A restarted controller: a new fleet, after the versions are older than template_version_max_age_s.
+        fleet = self.make()
+        await self.tick(fleet)
+        self.assertEqual(len(self.ec2.versions["lt-0abc"]), 5)  # too young: a launch may still be using it
+        self.clock.advance(900)
+        fleet.next_template_sweep = 0
+        await self.tick(fleet)
+        self.assertNotIn(left, self.ec2.versions["lt-0abc"])
+        self.assertNotIn(crashed, self.ec2.versions["lt-0abc"])
+        self.assertEqual(len(self.ec2.versions["lt-0abc"]), 3)  # the default, the other deployment's, the manual one
+        self.assertTrue(self.ec2.versions["lt-0abc"][1]["default"])
+        self.assertEqual(fleet.counters["template_versions_swept"], 2)
+        self.assertEqual(foreign[0], 200)
+        self.assertEqual(manual[0], 200)
+        # The sweep runs every template_sweep_s, not every tick.
+        describes = len(self.ec2.params("DescribeLaunchTemplateVersions"))
+        await self.tick(fleet)
+        self.assertEqual(len(self.ec2.params("DescribeLaunchTemplateVersions")), describes)
+
+
+    async def test_one_template_that_fails_does_not_stop_the_others_being_swept(self):
+        fleet = self.make()
+        fleet.used_templates.add("lt-0zzz")  # a hook launched from another template
+        self.ec2.CreateLaunchTemplateVersion({"LaunchTemplateId": "lt-0zzz",
+                                              "VersionDescription": fleet.version_description()})
+        # lt-0abc sorts first, and every describe of it is refused.
+        self.ec2.fail_actions["DescribeLaunchTemplateVersions"] = [(403, "UnauthorizedOperation")]
+        self.clock.advance(900)
+        await self.tick(fleet)
+        self.assertEqual(list(self.ec2.versions["lt-0zzz"]), [1])
+        self.assertEqual(fleet.counters["template_versions_swept"], 1)
+        self.assertEqual(fleet.health()["last_error"]["code"], "UnauthorizedOperation")
+
+
+class HealthTests(FleetCase):
+    async def test_healthy_true_then_false_with_a_reason_when_aws_fails(self):
+        self.assertEqual({k: v for k, v in self.fleet.health().items() if k in ("healthy", "reason")},
+                         {"healthy": True})
+        await self.tick()
+        self.assertEqual(self.fleet.health()["healthy"], True)
+        self.ec2.fail_actions["DescribeInstances"] = [(403, "UnauthorizedOperation")] * 3
+        for _ in range(3):
+            self.clock.advance(120)
+            await self.tick()
+        health = self.fleet.health()
+        self.assertEqual((health["healthy"], health["reason"]), (False, "aws_api_error"))
+        self.assertEqual(health["last_error"]["code"], "UnauthorizedOperation")
+        self.assertFalse(self.fleet.live(KIND))
+        self.assertEqual(self.fleet.headroom(KIND), 0)
+        self.clock.advance(30)
+        await self.tick()  # AWS answers again
+        self.assertEqual(self.fleet.health()["healthy"], True)
+        self.assertNotIn("reason", self.fleet.health())
+
+    async def test_launch_failures_in_a_row_make_it_unhealthy_until_one_succeeds(self):
+        self.queue(1)
+        for _ in range(3):
+            self.ec2.fail = [(400, "InvalidLaunchTemplateId.NotFound")]
+            await self.plan({KIND: 1})
+            self.clock.advance(61)
+        self.assertEqual(self.ec2.actions(), ["CreateLaunchTemplateVersion"] * 3)  # 4xx: no retry
+        health = self.fleet.health()
+        self.assertEqual((health["healthy"], health["reason"], health["counters"]["launch_failures"]),
+                         (False, "launch_failures", 3))
+        await self.plan({KIND: 1})
+        self.assertEqual(self.fleet.health()["healthy"], True)
+
+    async def test_the_scheduler_status_carries_healthy_for_the_route_guard(self):
+        # scheduler.remote_view spreads health() into /status.json's `remote`; the route guard reads `healthy`.
+        view = {**self.fleet.health(), "classes": {}}
+        self.assertIs(view["healthy"], True)
+        json.dumps(self.fleet.health())  # a JSON object
+
+
+class SettingsTests(FleetCase):
+    async def test_settings_are_checked_with_named_codes(self):
+        base = settings(self.ec2.url)
+        cases = {
+            "ec2_missing_setting": {**base, "deployment": ""},
+            "ec2_unknown_setting": {**base, "spot_price": 1},
+            "ec2_class_mismatch": {**base, "classes": {KIND: base["classes"][KIND]}},
+            "ec2_invalid_setting": {**base, "hello_timeout_s": -1},
+            # Younger than a launch can take: the sweep could delete a version a launch is about to use.
+            "ec2_invalid_setting ": {**base, "template_version_max_age_s": 60},
+        }
+        for code, raw in cases.items():
+            with self.subTest(code=code):
+                with self.assertRaises(provider.SettingsError) as caught:
+                    provider.parse_settings(raw, REGISTRY.of_provider(PROVIDER))
+                self.assertEqual(caught.exception.code, code.strip())
+
+    async def test_the_schema_documents_every_setting_with_its_default(self):
+        schema = json.loads((Path(provider.__file__).parent / "settings.schema.json").read_text())
+        self.assertEqual(set(schema["properties"]), set(provider.DEFAULTS))
+        for key, value in provider.DEFAULTS.items():
+            with self.subTest(key=key):
+                self.assertTrue(schema["properties"][key].get("description"))
+                if value is not None and key not in ("classes",):
+                    self.assertEqual(schema["properties"][key].get("default"), value)
+        per_class = schema["properties"]["classes"]["additionalProperties"]["properties"]
+        self.assertEqual(set(per_class), set(provider.CLASS_DEFAULTS))
+        for key, value in provider.CLASS_DEFAULTS.items():
+            with self.subTest(key=key):
+                self.assertTrue(per_class[key].get("description"))
+                if value is not None:
+                    self.assertEqual(per_class[key].get("default"), value)
+
+
+SUBCLASS = '''
+from ec2_spot.provider import Ec2SpotFleet, ON_DEMAND
+
+
+class TeamFleet(Ec2SpotFleet):
+    def instance_tags(self, job, class_):
+        return {**super().instance_tags(job, class_), "team": "build-farm"}
+
+    def market_for(self, job):
+        return ON_DEMAND
+
+
+def create(ctx):
+    return TeamFleet(ctx)
+'''
+
+
+class OverrideTests(FleetCase):
+    async def test_a_subclass_loaded_from_another_directory_changes_tags_and_market(self):
+        with tempfile.TemporaryDirectory(prefix="spot-plugin-") as directory:
+            name = "ec2_spot_test_team_fleet"
+            Path(directory, f"{name}.py").write_text(SUBCLASS)
+            self.addCleanup(sys.modules.pop, name, None)
+            self.addCleanup(lambda: directory in sys.path and sys.path.remove(directory))
+            [plugin] = providers.load([{"module": name, "path": directory, "provider": PROVIDER,
+                                        "settings": settings(self.ec2.url)}])
+            patch = mock.patch.dict(os.environ, fake_ec2.ENV)  # its create() reads the standard variables
+            patch.start()
+            self.addCleanup(patch.stop)
+            fleet = providers.create(plugin, self.context(settings=plugin.settings))
+        self.addCleanup(fleet.executor.shutdown)
+        self.assertEqual(type(fleet).__name__, "TeamFleet")
+        self.queue(1)
+        await self.plan({KIND: 1}, fleet)
+        [params] = self.ec2.params("CreateFleet")
+        self.assertEqual(self.fleet_tags(params)["team"], "build-farm")
+        self.assertEqual(self.fleet_tags(params)[TAG_MARKET], "on-demand")  # the provider's own tag follows the hook
+        self.assertEqual(params["TargetCapacitySpecification.DefaultTargetCapacityType"], "on-demand")
+        [instance] = self.ec2.instances.values()
+        self.assertEqual((instance["tags"]["team"], instance["lifecycle"]), ("build-farm", "on-demand"))
+
+    async def test_a_hook_cannot_drop_the_tags_the_reaper_and_a_restart_need(self):
+        class Bare(provider.Ec2SpotFleet):
+            def instance_tags(self, job, class_):
+                return {}
+
+        fleet = self.make(Bare)
+        self.queue(1)
+        await self.plan({KIND: 1}, fleet)
+        [instance] = self.ec2.instances.values()
+        self.assertEqual(set(instance["tags"]), {TAG_DEPLOYMENT, TAG_CLASS, TAG_MARKET, TAG_TOKEN})
+
+    async def test_reap_policy_and_on_interrupt_are_the_only_way_in(self):
+        seen = []
+
+        class Keeper(provider.Ec2SpotFleet):
+            def reap_policy(self, instance, now):
+                return None  # keeps everything, strays included
+
+            def on_interrupt(self, instance, job):
+                seen.append((instance.id, job))
+
+        fleet = self.make(Keeper)
+        self.queue(1)
+        await self.plan({KIND: 1}, fleet)
+        [instance_id] = self.ec2.instances
+        stray = self.ec2.add_instance({TAG_DEPLOYMENT: DEPLOYMENT})
+        self.clock.advance(3000)
+        await self.tick(fleet)
+        await self.tick(fleet)
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.assertIn(stray, fleet.strays)
+        await self.call("/host/interrupt", instance_id, self.token(instance_id), fleet=fleet, action="terminate")
+        self.assertEqual(seen, [(instance_id, None)])
+
+
+class SchedulerTests(providers_test.PluginCase):
+    """The provider inside the real scheduler and its real listener: a webhook's job gets an instance, the
+    instance's hello gets the runner config the scheduler minted, and its exit terminates it."""
+
+    async def asyncSetUp(self):
+        self.ec2 = fake_ec2.FakeEc2(lambda: self.clock())
+        self.addCleanup(self.ec2.close)
+        spot = {**settings(self.ec2.url), "classes": {KIND: {"max_instances": 2, "instance_types": ["m7i.large"]}}}
+        self.raw = {**providers_test.BASE,
+                    "providers": {"plugins": [{"module": "ec2_spot", "provider": PROVIDER, "settings": spot}]},
+                    "classes": [{"name": "small"}, {"name": KIND, "provider": PROVIDER, "labels": LABELS}]}
+        patch = mock.patch.dict(os.environ, fake_ec2.ENV)
+        patch.start()
+        self.addCleanup(patch.stop)
+        await super().asyncSetUp()
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+
+    def load(self, raw=None, **kwargs):
+        return super().load(raw, importer=importlib.import_module)
+
+    async def settle(self, passes=5):
+        for _ in range(passes):
+            await self.sched.idle()
+            await self.fleet.settle()
+            self.sched.step()
+        await self.sched.idle()
+        await self.fleet.settle()
+
+    async def test_a_webhook_job_runs_on_its_own_instance_and_an_unconfirmed_one_launches_nothing(self):
+        self.assertIsInstance(self.fleet, provider.Ec2SpotFleet)
+        self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS}
+        self.sched.on_webhook("workflow_job", payload(1, "queued", labels=LABELS))
+        # A delivery for a job the API answers 404 for launches nothing.
+        self.sched.on_webhook("workflow_job", payload(2, "queued", labels=LABELS, run_id=8))
+        await self.settle()
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+        self.assertEqual(self.fleet.counters["confirm_refused"], 1)
+        [instance_id] = self.ec2.instances
+        [vm] = self.sched.vms
+        self.assertEqual((vm.provider, vm.id, vm.state), (f"{PROVIDER}:{instance_id}", instance_id, "assigned"))
+        self.assertIs(self.sched.status()["remote"]["healthy"], True)
+        data = json.loads(base64.b64decode(
+            self.ec2.params("CreateLaunchTemplateVersion")[0]["LaunchTemplateData.UserData"]))
+        server = self.listen(**self.sched.listener_options())
+        hello = json.dumps({"instance": instance_id}).encode()
+        code, answer = await asyncio.to_thread(providers_test.post, server, "/host/hello", hello,
+                                               f"Bearer {data['token']}")
+        self.assertEqual((code, answer["jitconfig"]), (200, "jit-" + vm.runner_name))
+        self.sched.on_webhook("workflow_job", payload(1, "in_progress", labels=LABELS, runner=vm.runner_name))
+        exit_body = json.dumps({"instance": instance_id, "exit": {"code": 0}}).encode()
+        self.assertEqual(await asyncio.to_thread(providers_test.post, server, "/host/exit", exit_body,
+                                                 f"Bearer {data['token']}"), (200, {"recorded": True}))
+        self.sched.on_webhook("workflow_job", payload(1, "completed", labels=LABELS, runner=vm.runner_name))
+        await self.settle()
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(self.sched.vms, [])
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)  # single use: nothing launched after it
+
+
+if __name__ == "__main__":
+    unittest.main()

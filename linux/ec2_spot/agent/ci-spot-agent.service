@@ -1,0 +1,16 @@
+# The EC2 spot instance agent (agent.py): one job, then poweroff. Installed on the instance image; it starts once
+# at boot. No restart: a second run would find its runner config already handed out and power the instance off.
+[Unit]
+Description=CI spot instance agent (one GitHub Actions job, then poweroff)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/ci-runners/ec2_spot_agent.py
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

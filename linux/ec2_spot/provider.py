@@ -1,0 +1,990 @@
+"""The EC2 spot capacity provider: each GitHub Actions job of its classes runs on its own single-use EC2 instance.
+
+A capacity provider plugin (providers.py). config.json names it, and nothing else in the package uses it:
+
+    "providers": {"plugins": [{"module": "ec2_spot", "provider": "ec2", "settings": {...}}]}
+
+with the classes it serves marked `"provider": "ec2"` in `classes`. settings.schema.json documents every setting;
+docs/ec2-spot.md is the operator's guide (IAM, launch template, networking, security model).
+
+How a job runs:
+
+1. plan() sees a queued, trusted job of one of its classes with no instance on the way, and launches one instance
+   for it (launch(): one CreateFleet of type `instant` for one instance, spot `price-capacity-optimized`, on-demand
+   when no spot pool has capacity). Each instance gets a random token in its user data; only the token's SHA-256 is
+   kept, as an instance tag. The instance becomes one capacity provider, "<provider>:<instance id>", with one VM
+   slot, and the next plan() hands that slot to the scheduler, which mints its JIT runner config (assign()).
+2. The instance's agent (agent/agent.py) posts /host/hello with its token and gets the config, once.
+3. It runs the job, posts /host/exit and powers off (InstanceInitiatedShutdownBehavior=terminate). A spot notice is
+   posted to /host/interrupt first and recorded (`interrupts`, `on_interrupt`).
+4. The scheduler retires the VM (destroy() terminates the instance). The reaper terminates whatever is left: an
+   instance with no config hello_timeout_s after launch (a duplicate launch for a job gets none), one
+   exit_grace_s after its job ended, and one tagged for this deployment that the provider does not know. It also
+   deletes per-launch launch template versions that outlived their launch (sweep_templates).
+
+A deployment changes any of this by subclassing Ec2SpotFleet in its own module and naming that module in config
+(docs/ec2-spot.md, "Override hooks"). The hooks are the methods under "Override hooks" below; every launch and
+every reap goes through them.
+
+Stdlib only. All state lives on the scheduler's event loop; AWS and GitHub calls run on a worker thread, and the
+/host/* routes, called on listener threads, hand their work to the loop.
+"""
+
+import asyncio
+import base64
+import collections
+import concurrent.futures
+import copy
+import dataclasses
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import threading
+
+import capacity
+from ec2_spot import aws
+
+TAG = "ci-runners:"
+TAG_DEPLOYMENT = TAG + "deployment"  # every instance this provider launches; the reaper's scope
+TAG_CLASS = TAG + "class"
+TAG_JOB = TAG + "job"  # the job the instance was launched for (a demand key when the scheduler names no job)
+TAG_MARKET = TAG + "market"  # spot | on-demand, as launched
+TAG_TOKEN = TAG + "token-sha256"  # SHA-256 of the instance's token, so a restarted scheduler can check it
+TAG_CONFIGURED = TAG + "configured"  # set (to the epoch second) once the instance has had its runner config
+TAG_INTERRUPTED = TAG + "interrupted"  # set once the instance posted a spot interruption notice
+SPOT, ON_DEMAND = "spot", "on-demand"
+# CreateFleet error codes that mean "no capacity in this pool", which falls back to on-demand.
+CAPACITY_ERRORS = frozenset({
+    "InsufficientInstanceCapacity", "InsufficientCapacity", "InsufficientHostCapacity", "UnfulfillableCapacity",
+    "MaxSpotInstanceCountExceeded", "SpotMaxPriceTooLow", "InsufficientFreeAddressesInSubnet",
+})
+LIVE_STATES = ("pending", "running")
+GONE_STATES = ("shutting-down", "terminated", "stopping", "stopped")
+
+# Settings and their defaults. settings.schema.json documents each; ec2_spot_test checks the two agree.
+DEFAULTS = {
+    "region": None,  # required
+    "deployment": None,  # required: the TAG_DEPLOYMENT value
+    "controller_url": None,  # required: what instances call for /host/* (the private proxy)
+    "endpoint_url": None,
+    "credentials": "imds",
+    "launch_template_id": None,
+    "launch_template_version": "$Default",
+    "image_id": None,
+    "subnets": [],
+    "hello_timeout_s": 600,
+    "exit_grace_s": 300,
+    "sweep_s": 30,
+    "describe_grace_s": 120,
+    "template_sweep_s": 300,
+    "template_version_max_age_s": 900,
+    "forget_after_s": 3600,
+    "launch_backoff_s": 60,
+    "unhealthy_after_s": 300,
+    "failure_threshold": 3,
+    "confirm_webhook_jobs": True,
+    "on_demand_fallback": True,
+    "aws_attempts": 5,
+    "aws_retry_s": 0.5,
+    "aws_timeout_s": 30,
+    "tags": {},
+    "agent": {},
+    "classes": {},
+}
+CLASS_DEFAULTS = {
+    "max_instances": 10,
+    "instance_types": [],
+    "vcpus": None,
+    "memory_mib": None,
+    "subnets": None,
+    "launch_template_id": None,
+    "launch_template_version": None,
+    "image_id": None,
+    "tools": False,
+    "tags": {},
+}
+NUMBERS = ("hello_timeout_s", "exit_grace_s", "sweep_s", "describe_grace_s", "template_sweep_s",
+           "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "aws_retry_s",
+           "aws_timeout_s")
+VERSION_PREFIX = "ci-runners launch "  # + deployment: the VersionDescription of every per-launch template version
+
+
+class SettingsError(ValueError):
+    """A refused settings object; `code` names the problem (the scheduler refuses to start: plugin_invalid)."""
+
+    def __init__(self, code, detail):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+
+
+def launch_window_s(settings):
+    """Twice the longest one CreateFleet can take with its retries: a per-launch template version younger than
+    this may still be in use, so the sweep must not delete it (the factor covers clock skew with EC2)."""
+    attempts = settings["aws_attempts"]
+    backoff = sum(settings["aws_retry_s"] * 2 ** attempt for attempt in range(attempts))
+    return 2 * (attempts * settings["aws_timeout_s"] + backoff)
+
+
+def parse_settings(raw, class_names):
+    """The plugin's settings with defaults filled in, checked. `class_names`: the registry classes of this provider."""
+    raw = dict(raw or {})
+    unknown = sorted(set(raw) - set(DEFAULTS))
+    if unknown:
+        raise SettingsError("ec2_unknown_setting", f"unknown settings {unknown}")
+    settings = {**copy.deepcopy(DEFAULTS), **copy.deepcopy(raw)}
+    for key in ("region", "deployment", "controller_url"):
+        if not isinstance(settings[key], str) or not settings[key]:
+            raise SettingsError("ec2_missing_setting", f"{key} is required")
+    if settings["credentials"] not in ("imds", "env"):
+        raise SettingsError("ec2_invalid_setting", "credentials must be imds or env")
+    for key in NUMBERS:
+        if isinstance(settings[key], bool) or not isinstance(settings[key], (int, float)) or settings[key] < 0:
+            raise SettingsError("ec2_invalid_setting", f"{key} must be a number >= 0")
+    for key in ("failure_threshold", "aws_attempts"):
+        if isinstance(settings[key], bool) or not isinstance(settings[key], int) or settings[key] < 1:
+            raise SettingsError("ec2_invalid_setting", f"{key} must be an integer >= 1")
+    floor = launch_window_s(settings)
+    if settings["template_version_max_age_s"] < floor:
+        raise SettingsError("ec2_invalid_setting", f"template_version_max_age_s must be >= {floor:g}: the longest "
+                            "a launch can hold its template version (aws_attempts calls of aws_timeout_s, their "
+                            "backoff, and as much again for clock skew)")
+    for key in ("confirm_webhook_jobs", "on_demand_fallback"):
+        if not isinstance(settings[key], bool):
+            raise SettingsError("ec2_invalid_setting", f"{key} must be true or false")
+    for key in ("tags", "agent"):
+        if not isinstance(settings[key], dict):
+            raise SettingsError("ec2_invalid_setting", f"{key} must be an object")
+    classes = settings["classes"]
+    if not isinstance(classes, dict):
+        raise SettingsError("ec2_invalid_setting", "classes must be an object")
+    missing = [name for name in class_names if name not in classes]
+    extra = [name for name in classes if name not in class_names]
+    if missing or extra:
+        raise SettingsError("ec2_class_mismatch", f"settings.classes must name exactly this provider's classes "
+                                                  f"(missing {missing}, not this provider's {extra})")
+    parsed = {}
+    for name, entry in classes.items():
+        entry = dict(entry or {})
+        unknown = sorted(set(entry) - set(CLASS_DEFAULTS))
+        if unknown:
+            raise SettingsError("ec2_unknown_setting", f"classes.{name}: unknown settings {unknown}")
+        entry = {**copy.deepcopy(CLASS_DEFAULTS), **entry}
+        for key in ("launch_template_id", "launch_template_version", "image_id"):
+            if entry[key] is None:
+                entry[key] = settings[key]
+        if entry["subnets"] is None:
+            entry["subnets"] = list(settings["subnets"])
+        if not entry["launch_template_id"]:
+            raise SettingsError("ec2_missing_setting", f"classes.{name}: no launch_template_id")
+        if not entry["subnets"]:
+            raise SettingsError("ec2_missing_setting", f"classes.{name}: no subnets")
+        if not isinstance(entry["max_instances"], int) or isinstance(entry["max_instances"], bool) \
+                or entry["max_instances"] < 0:
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_instances must be an integer >= 0")
+        if not entry["instance_types"] and not entry["vcpus"]:
+            raise SettingsError("ec2_missing_setting", f"classes.{name}: name instance_types or vcpus (and memory_mib)")
+        parsed[name] = entry
+    settings["classes"] = parsed
+    return settings
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+@dataclasses.dataclass(eq=False)
+class Instance:
+    """One EC2 instance of this deployment, as the provider knows it. Hooks read these fields; only the provider
+    writes them."""
+
+    id: str
+    class_: str | None
+    job_id: int | str | None  # the job it was launched for (TAG_JOB)
+    launched_at: float
+    market: str | None = None
+    token_hash: str | None = dataclasses.field(default=None, repr=False)
+    known: bool = True  # False: tagged for this deployment, but neither launched nor restored by this provider
+    synced: bool = True  # a restored instance's tags have been read back (reap_policy waits for it)
+    restored: bool = False
+    handed: bool = False  # its slot went to the scheduler (plan)
+    created: bool = False  # the scheduler created its VM (create)
+    surplus: bool = False  # a second launch for a job that already has one: never handed, never configured
+    hello_at: float | None = None  # the first /host/hello
+    configured_at: float | None = None  # its runner config was handed out
+    exited_at: float | None = None
+    exit: dict | None = None
+    job_done_at: float | None = None  # its runner's job ended (an exit, or the scheduler saw the job complete)
+    interrupted_at: float | None = None
+    state: str = "pending"  # EC2's state as last seen; "gone" once terminated
+    gone_at: float | None = None
+    reason: str | None = None  # why it was terminated
+    terminating: bool = False
+    instance_type: str | None = None
+    private_ip: str | None = None
+    jit: str | None = dataclasses.field(default=None, repr=False)
+
+    @property
+    def gone(self):
+        return self.state == "gone"
+
+
+class Machine(capacity.CapacityProvider):
+    """One instance as a capacity provider, "<provider>:<instance id>", with one VM slot: the VM is the instance."""
+
+    def __init__(self, fleet, instance):
+        self.fleet, self.instance = fleet, instance
+        self.name = fleet.name_of(instance)
+
+    def classes(self):
+        return (self.instance.class_,)
+
+    def supports_tools(self, kind):
+        return bool(self.fleet.settings["classes"].get(kind, {}).get("tools"))
+
+    async def create(self, kind, scratch=None, tools=False):
+        instance = self.instance
+        if instance.gone or instance.terminating or instance.created or kind != instance.class_:
+            raise capacity.ProviderError("capacity", self.name)
+        instance.created = True
+        return {"vm": instance.id, "runner_name": self.fleet.ctx.runner_prefix + instance.id,
+                "tools_ready": bool(tools and self.supports_tools(kind))}
+
+    async def assign(self, vm, jit_config):
+        if self.instance.gone or self.instance.terminating:
+            raise capacity.ProviderError("host_lost", self.name)
+        self.instance.jit = jit_config
+        return {}
+
+    async def destroy(self, vm):
+        await self.fleet.terminate(self.instance, "destroyed")
+        return {"vm": vm.id, "gone": True}
+
+    async def list(self):
+        return set() if self.instance.gone else {self.instance.id}
+
+    async def metrics(self):
+        return {"vms": [], "recent": []}
+
+    def usage(self, vm):
+        return {"rss_peak": None, "disk_written": None}
+
+    def health(self):
+        instance = self.instance
+        return {"class": instance.class_, "state": instance.state, "market": instance.market,
+                "configured": instance.configured_at is not None, "interrupted": instance.interrupted_at is not None}
+
+
+class Ec2SpotFleet:
+    """The fleet providers.py's contract asks for, over single-use EC2 instances. Subclass it to override a hook."""
+
+    request_timeout_s = 30.0
+
+    def __init__(self, ctx, ec2=None, env=None):
+        self.ctx = ctx
+        self.clock = ctx.clock
+        self.settings = parse_settings(ctx.settings, ctx.classes.of_provider(ctx.provider))
+        self.ec2 = ec2 if ec2 is not None else self.make_client(os.environ if env is None else env)
+        self.executor = concurrent.futures.ThreadPoolExecutor(8, thread_name_prefix="ec2")
+        self.instances = {}  # instance id -> Instance this provider launched or restored
+        self.strays = {}  # instance id -> Instance tagged for this deployment and unknown to it
+        self.pending = {}  # token hash -> {"class_", "job_id", "at"}: launches not answered yet
+        self.by_job = {}  # job id -> instance id of the one instance that serves it
+        self.confirmed = set()  # job ids the GitHub API confirmed
+        self.refused = {}  # job id -> when it may be confirmed again
+        self.backoff_until = collections.defaultdict(float)  # class -> no launch before
+        self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (reclaim retry reads them)
+        self.counters = collections.Counter()
+        self.tasks = set()
+        self.next_sweep = 0.0
+        self.sweeping = False
+        self.next_template_sweep = 0.0
+        self.template_sweeping = False
+        self.used_templates = set()  # launch template ids a launch made a version of (a hook may name its own)
+        self.last_sweep_ok = None
+        self.last_sweep_error = None  # (code, at)
+        self.last_error = None  # {"code", "detail", "at", "where"}
+        self.failure_streak = 0  # launches in a row that failed (not for capacity)
+        self.capacity_streak = 0  # launches in a row that found no capacity in any market
+        self.started_at = self.clock()
+
+    def make_client(self, env):
+        s = self.settings
+        credentials = aws.EnvCredentials(env) if s["credentials"] == "env" else aws.ImdsCredentials()
+        return aws.Ec2(s["region"], credentials, endpoint=s["endpoint_url"], attempts=s["aws_attempts"],
+                       retry_s=s["aws_retry_s"], timeout=s["aws_timeout_s"])
+
+    # ------------------------------------------------------------ override hooks
+
+    def market_for(self, job):
+        """"spot" or "on-demand" for a launch for `job` (a scheduler.Job, or None). Default: on-demand for a job the
+        scheduler marks as a retry (`job.retry`, set by the reclaim retry), spot otherwise."""
+        return ON_DEMAND if job is not None and getattr(job, "retry", False) else SPOT
+
+    def instance_tags(self, job, class_):
+        """{key: value} tags for an instance launched for `job` of `class_`. Default: the settings' `tags`, the
+        class's `tags`, a Name, and the deployment, class and job tags. The provider always sets TAG_DEPLOYMENT,
+        TAG_CLASS, TAG_MARKET and TAG_TOKEN itself after this hook: the reaper and a restart depend on them."""
+        s = self.settings
+        return {**s["tags"], **s["classes"][class_]["tags"],
+                "Name": f"{s['deployment']}-{class_}",
+                TAG_DEPLOYMENT: s["deployment"], TAG_CLASS: class_, TAG_JOB: self.job_key(job)}
+
+    def user_data(self, instance_token, class_):
+        """The instance's user data (text; the provider base64-encodes it). Default: the JSON the agent reads
+        (agent/agent.py): controller URL, token, class and the `agent` settings."""
+        return json.dumps({"v": 1, "controller_url": self.settings["controller_url"], "token": instance_token,
+                           "class": class_, **self.settings["agent"]}, sort_keys=True)
+
+    def launch_request(self, job, class_, market):
+        """The launch for `job` of `class_` in `market`: {"template": {LaunchTemplateId, SourceVersion},
+        "template_data": LaunchTemplateData names for the per-launch template version, "fleet": CreateFleet
+        parameters as nested EC2 names}. The provider adds the user data to template_data, and to "fleet" the
+        version's LaunchTemplateSpecification and its own tags (instance_tags' doc)."""
+        cls = self.settings["classes"][class_]
+        base = {"SubnetId": None, **({"ImageId": cls["image_id"]} if cls["image_id"] else {})}
+        if cls["instance_types"]:
+            overrides = [{**base, "SubnetId": subnet, "InstanceType": kind}
+                         for kind in cls["instance_types"] for subnet in cls["subnets"]]
+        else:
+            requirements = {"VCpuCount": {"Min": cls["vcpus"], "Max": cls["vcpus"]},
+                            "MemoryMiB": {"Min": cls["memory_mib"] or cls["vcpus"] * 2048}}
+            overrides = [{**base, "SubnetId": subnet, "InstanceRequirements": requirements}
+                         for subnet in cls["subnets"]]
+        capacity_type = ON_DEMAND if market == ON_DEMAND else SPOT
+        tags = [{"Key": key, "Value": str(value)} for key, value in self.instance_tags(job, class_).items()]
+        return {
+            "template": {"LaunchTemplateId": cls["launch_template_id"],
+                         "SourceVersion": cls["launch_template_version"]},
+            "template_data": {"InstanceInitiatedShutdownBehavior": "terminate"},
+            "fleet": {
+                "Type": "instant",
+                "TargetCapacitySpecification": {
+                    "TotalTargetCapacity": 1, "DefaultTargetCapacityType": capacity_type,
+                    ("SpotTargetCapacity" if capacity_type == SPOT else "OnDemandTargetCapacity"): 1},
+                "SpotOptions": {"AllocationStrategy": "price-capacity-optimized"},
+                "OnDemandOptions": {"AllocationStrategy": "lowest-price"},
+                "LaunchTemplateConfigs": [{"Overrides": overrides}],
+                "TagSpecification": [{"ResourceType": "instance", "Tag": tags},
+                                     {"ResourceType": "volume", "Tag": tags}],
+            },
+        }
+
+    def on_interrupt(self, instance, job):
+        """A spot interruption notice from `instance`, running `job` (a scheduler.Job, or None when the scheduler
+        has bound none). Already recorded in `interrupts` when this is called. Default: nothing more."""
+
+    def reap_policy(self, instance, now):
+        """Why to terminate `instance` now (a short reason code), or None to keep it. Called every tick for every
+        instance the provider holds, and for every stray. Default: a stray at once ("unknown"); one with no
+        runner config hello_timeout_s after launch ("hello_timeout"); one exit_grace_s after its job ended
+        ("exit_grace"). A restored instance waits until its tags have been read back, and is never reaped for
+        hello_timeout: its configured tag may have been lost, so a missing one does not prove it never had its
+        config (the scheduler retires a restored VM whose runner never comes online)."""
+        if not instance.known:
+            return "unknown"
+        if not instance.synced:
+            return None
+        s = self.settings
+        if (instance.configured_at is None and not instance.restored
+                and now - instance.launched_at >= s["hello_timeout_s"]):
+            return "hello_timeout"
+        if instance.job_done_at is not None and now - instance.job_done_at >= s["exit_grace_s"]:
+            return "exit_grace"
+        return None
+
+    # ------------------------------------------------------------- helpers
+
+    def name_of(self, instance):
+        return f"{self.ctx.provider}:{instance.id}"
+
+    @staticmethod
+    def job_key(job):
+        return "demand" if job is None else str(job.id)
+
+    def log(self, event, **fields):
+        self.ctx.log("ec2_" + event, **fields)
+
+    def spawn(self, coro):
+        task = self.ctx.loop.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def settle(self):
+        """Wait for every task the fleet started (tests and shutdown)."""
+        while self.tasks:
+            await asyncio.gather(*list(self.tasks), return_exceptions=True)
+
+    async def blocking(self, fn, *args):
+        return await self.ctx.loop.run_in_executor(self.executor, fn, *args)
+
+    def note_error(self, where, error):
+        code = getattr(error, "code", None) or type(error).__name__
+        self.last_error = {"code": code, "detail": str(error)[:300], "at": self.clock(), "where": where}
+        self.counters[f"aws_error_{where}"] += 1
+        self.log("aws_error", where=where, code=code, detail=str(error)[:300])
+
+    def jobs(self):
+        return list(self.ctx.jobs()) if self.ctx.jobs is not None else None
+
+    def bound(self, jobs):
+        """instance id -> the scheduler job its runner took."""
+        return {job.vm.id: job for job in jobs or () if getattr(job, "vm", None) is not None}
+
+    def active(self, class_):
+        return [i for i in self.instances.values() if i.class_ == class_ and not i.gone]
+
+    def inflight(self, class_):
+        return sum(1 for launch in self.pending.values() if launch["class_"] == class_)
+
+    # ---------------------------------------------------------------- the contract
+
+    def tick(self, now):
+        jobs = self.jobs()
+        bound = self.bound(jobs)
+        for instance in self.instances.values():
+            job = bound.get(instance.id)
+            if instance.job_done_at is None and job is not None and job.status == "completed":
+                instance.job_done_at = now
+        for instance in [*self.instances.values(), *self.strays.values()]:
+            if instance.gone or instance.terminating:
+                continue
+            reason = self.reap_policy(instance, now)
+            if reason:
+                self.counters[f"reaped_{reason}"] += 1
+                self.log("reap", instance=instance.id, reason=reason, job=instance.job_id)
+                self.spawn(self.terminate_quietly(instance, reason))
+        for table in (self.instances, self.strays):
+            for instance_id, instance in list(table.items()):
+                if instance.gone and now - instance.gone_at >= self.settings["forget_after_s"]:
+                    del table[instance_id]
+                    self.ctx.providers.pop(self.name_of(instance), None)
+        if jobs is not None:
+            queued = {job.id for job in jobs if job.status == "queued"}
+            self.confirmed &= queued
+        for job_id, until in list(self.refused.items()):
+            if now >= until:
+                del self.refused[job_id]
+        if not self.sweeping and now >= self.next_sweep:
+            self.sweeping = True
+            self.spawn(self.sweep())
+        if not self.template_sweeping and now >= self.next_template_sweep:
+            self.template_sweeping = True
+            self.spawn(self.sweep_templates())
+
+    def plan(self, wanted, oldest, tools_wanted=None):
+        now = self.clock()
+        creates = []
+        jobs = self.jobs()
+        bound = self.bound(jobs)
+        queued = collections.defaultdict(list)
+        for job in jobs or ():
+            if job.status == "queued" and job.trusted and job.kind in self.settings["classes"]:
+                queued[job.kind].append(job)
+        for class_, count in wanted.items():
+            if class_ not in self.settings["classes"] or count <= 0:
+                continue
+            ready = sorted((i for i in self.active(class_)
+                            if not i.handed and not i.surplus and not i.terminating and i.known),
+                           key=lambda i: i.launched_at)
+            for instance in ready[:count]:
+                instance.handed = True
+                creates.append((class_, self.name_of(instance)))
+            need = count - min(count, len(ready)) - self.inflight(class_)
+            room = self.settings["classes"][class_]["max_instances"] - len(self.active(class_)) - self.inflight(class_)
+            if need <= 0 or room <= 0 or now < self.backoff_until[class_]:
+                if need > 0 and room <= 0:
+                    self.counters["at_max_instances"] += 1
+                continue
+            if jobs is None:
+                for _ in range(min(need, room)):
+                    self.start_launch(None, class_)
+                continue
+            covered = {launch["job_id"] for launch in self.pending.values()}
+            for job_id, instance_id in self.by_job.items():
+                instance = self.instances.get(instance_id)
+                serving = bound.get(instance_id)
+                if instance is not None and not instance.gone and (serving is None or serving.id == job_id):
+                    covered.add(job_id)
+            candidates = sorted((job for job in queued[class_] if job.id not in covered and job.id not in self.refused),
+                                key=lambda job: (job.queued_at or job.seen_at, job.id))
+            for job in candidates[:min(need, room)]:
+                self.start_launch(job, class_)
+        return creates
+
+    def live(self, kind):
+        return (kind in self.settings["classes"] and self.healthy(self.clock())[0]
+                and self.clock() >= self.backoff_until[kind] and self.settings["classes"][kind]["max_instances"] > 0)
+
+    def headroom(self, kind, tools=False):
+        if not self.live(kind) or (tools and not self.settings["classes"][kind]["tools"]):
+            return 0
+        return max(0, self.settings["classes"][kind]["max_instances"] - len(self.active(kind)) - self.inflight(kind))
+
+    def remaining_headroom(self, kind, reserved, oldest):
+        return max(0, self.headroom(kind) - sum(reserved.values()))
+
+    def restore(self, vm):
+        """A VM row the scheduler saved before it restarted: the instance is re-adopted, its tags read back by
+        the next sweep (until then it is not reaped, and its routes answer 503)."""
+        if vm.id in self.instances:
+            return
+        instance = Instance(id=vm.id, class_=vm.kind, job_id=vm.job_id, launched_at=vm.created_t, restored=True,
+                            synced=False, handed=True, created=True, state="pending")
+        self.instances[vm.id] = instance
+        self.ctx.providers[self.name_of(instance)] = Machine(self, instance)
+        self.next_sweep = 0.0
+        self.counters["restored"] += 1
+
+    def healthy(self, now):
+        """(healthy, reason): what the route guard reads in /status.json's `remote`."""
+        s = self.settings
+        if self.last_sweep_error is not None:
+            code, at = self.last_sweep_error
+            since = self.last_sweep_ok if self.last_sweep_ok is not None else self.started_at
+            if at >= since and now - since >= s["unhealthy_after_s"]:
+                return False, "aws_credentials" if code == "credentials" else "aws_api_error"
+        if self.failure_streak >= s["failure_threshold"]:
+            return False, "launch_failures"
+        if self.capacity_streak >= s["failure_threshold"]:
+            return False, "capacity_miss"
+        return True, None
+
+    def health(self):
+        now = self.clock()
+        healthy, reason = self.healthy(now)
+        classes = {}
+        for class_ in self.settings["classes"]:
+            classes[class_] = {"instances": len(self.active(class_)), "launching": self.inflight(class_),
+                               "max_instances": self.settings["classes"][class_]["max_instances"],
+                               **({"backoff_s": round(self.backoff_until[class_] - now, 1)}
+                                  if self.backoff_until[class_] > now else {})}
+        return {
+            "healthy": healthy, **({"reason": reason} if reason else {}),
+            "provider": "ec2_spot", "deployment": self.settings["deployment"], "region": self.settings["region"],
+            "classes": classes, "strays": sum(1 for i in self.strays.values() if not i.gone),
+            "interrupts": len(self.interrupts), "launch_failure_streak": self.failure_streak,
+            "capacity_miss_streak": self.capacity_streak,
+            "last_sweep_age_s": None if self.last_sweep_ok is None else round(now - self.last_sweep_ok, 1),
+            "last_error": self.last_error, "counters": dict(self.counters),
+        }
+
+    def routes(self):
+        return {"/host/hello": self.route(self.hello), "/host/interrupt": self.route(self.interrupt),
+                "/host/exit": self.route(self.exit)}
+
+    # ------------------------------------------------------------------ launch
+
+    def start_launch(self, job, class_):
+        token = secrets.token_urlsafe(32)
+        token_hash = digest(token)
+        self.pending[token_hash] = {"class_": class_, "job_id": None if job is None else job.id, "at": self.clock()}
+        self.spawn(self.launch(job, class_, token, token_hash))
+
+    async def confirm(self, job, class_):
+        """Whether `job` may have an instance: in webhook mode with confirm_webhook_jobs (the default), GitHub's
+        API must say it exists, is queued and asks for the class's labels. A refusal holds the job for
+        launch_backoff_s; an API error holds it too, without counting it refused."""
+        if (job is None or not self.settings["confirm_webhook_jobs"] or getattr(self.ctx.cfg, "polling", False)
+                or job.id in self.confirmed):
+            return True
+        github = self.ctx.github
+        if github is None:
+            return True
+        hold = self.clock() + self.settings["launch_backoff_s"]
+        try:
+            record = await self.blocking(github.job, job.id)
+        except Exception as error:  # noqa: BLE001 - any failure to read the job back: no launch now
+            self.refused[job.id] = hold
+            self.counters["confirm_failed"] += 1
+            self.log("confirm_failed", job=job.id, error=f"{type(error).__name__}: {str(error)[:200]}")
+            return False
+        why = None
+        if record is None:
+            why = "not_found"
+        elif record.get("status") != "queued":
+            why = "not_queued"
+        elif self.ctx.classes.class_of(record.get("labels") or []) != class_:
+            why = "labels"
+        if why is not None:
+            self.refused[job.id] = hold
+            self.counters["confirm_refused"] += 1
+            self.log("confirm_refused", job=job.id, reason=why, kind=class_)
+            return False
+        self.confirmed.add(job.id)
+        return True
+
+    async def launch(self, job, class_, token, token_hash):
+        """One instance for `job` of `class_`. Every request is built by the hooks on the loop, then sent."""
+        try:
+            if not await self.confirm(job, class_):
+                return
+            market = self.market_for(job)
+            requests = [(market, self.launch_request(job, class_, market))]
+            if market == SPOT and self.settings["on_demand_fallback"]:
+                requests.append((ON_DEMAND, self.launch_request(job, class_, ON_DEMAND)))
+            user_data = base64.b64encode(self.user_data(token, class_).encode()).decode()
+            try:
+                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash)
+            except aws.AwsError as error:
+                self.launch_failed(class_, error)
+                return
+            if result is None:
+                self.capacity_streak += 1
+                self.counters["capacity_misses"] += 1
+                self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
+                self.last_error = {"code": "capacity", "detail": f"no capacity for {class_} in any market",
+                                   "at": self.clock(), "where": "launch"}
+                self.log("capacity_miss", kind=class_, job=self.job_key(job))
+                return
+            self.launched(job, class_, token_hash, *result)
+        finally:
+            self.pending.pop(token_hash, None)
+
+    def send_launch(self, requests, user_data, class_, token_hash):
+        """On the worker thread: each (market, request) in turn until one gives an instance. (instance id,
+        market, instance type), or None when every market answered only capacity errors."""
+        for market, request in requests:
+            result = self.create_fleet(request, user_data, class_, market, token_hash)
+            if result["instances"]:
+                first, *extra = result["instances"]
+                if extra:  # one instance was asked for; never keep more
+                    self.ec2.terminate_instances([item["id"] for item in extra])
+                return first["id"], market, first.get("type")
+            codes = {error["code"] for error in result["errors"]}
+            if not codes or not codes <= CAPACITY_ERRORS:
+                raise aws.AwsError(sorted(codes)[0] if codes else "no_instance",
+                                   "; ".join(error["message"] for error in result["errors"])[:300], 200)
+        return None
+
+    def create_fleet(self, request, user_data, class_, market, token_hash):
+        template = request["template"]
+        data = {**request.get("template_data", {}), "UserData": user_data}
+        self.used_templates.add(template["LaunchTemplateId"])
+        version = self.ec2.create_launch_template_version(template["LaunchTemplateId"], template.get("SourceVersion"),
+                                                          data, self.version_description())
+        try:
+            fleet = copy.deepcopy(request["fleet"])
+            # A retried CreateFleet (a lost answer) must not launch a second instance.
+            fleet["ClientToken"] = f"{token_hash[:48]}-{'od' if market == ON_DEMAND else 'sp'}"
+            spec = {"LaunchTemplateId": template["LaunchTemplateId"], "Version": str(version)}
+            for config in fleet.get("LaunchTemplateConfigs") or []:
+                config["LaunchTemplateSpecification"] = spec
+            required = {TAG_DEPLOYMENT: self.settings["deployment"], TAG_CLASS: class_, TAG_MARKET: market,
+                        TAG_TOKEN: token_hash}
+            specs = fleet.setdefault("TagSpecification", [])
+            if not any(item.get("ResourceType") == "instance" for item in specs):
+                specs.append({"ResourceType": "instance", "Tag": []})
+            for item in specs:
+                if item.get("ResourceType") == "instance":
+                    tags = {tag["Key"]: tag["Value"] for tag in item.get("Tag") or []}
+                    tags.update(required)
+                    item["Tag"] = [{"Key": key, "Value": value} for key, value in tags.items()]
+            return self.ec2.create_fleet(fleet)
+        finally:
+            # The version holds this instance's token in its user data. A delete that fails here, or a controller
+            # that stops before it, leaves the version for sweep_templates.
+            try:
+                failed = self.ec2.delete_launch_template_versions(template["LaunchTemplateId"], [version])
+                code = failed[0][1] if failed else None
+            except aws.AwsError as error:
+                code = error.code
+            if code is not None:
+                self.counters["template_version_delete_failed"] += 1
+                self.log("template_version_delete_failed", template=template["LaunchTemplateId"], version=version,
+                         code=code)
+
+    def launch_failed(self, class_, error):
+        self.failure_streak += 1
+        self.counters["launch_failures"] += 1
+        self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
+        self.note_error("launch", error)
+
+    def launched(self, job, class_, token_hash, instance_id, market, instance_type):
+        self.failure_streak = self.capacity_streak = 0
+        self.counters[f"launched_{market}"] += 1
+        job_id = None if job is None else job.id
+        instance = Instance(id=instance_id, class_=class_, job_id=job_id, launched_at=self.clock(), market=market,
+                            token_hash=token_hash, instance_type=instance_type)
+        current = self.instances.get(self.by_job.get(job_id)) if job_id is not None else None
+        if current is not None and not current.gone:
+            # Two launches for one job: the first keeps the job; this one gets no config and the reaper takes it.
+            instance.surplus = True
+            self.counters["surplus_launches"] += 1
+        elif job_id is not None:
+            self.by_job[job_id] = instance_id
+        self.instances[instance_id] = instance
+        self.ctx.providers[self.name_of(instance)] = Machine(self, instance)
+        self.log("launched", instance=instance_id, kind=class_, job=self.job_key(job), market=market,
+                 type=instance_type, surplus=instance.surplus)
+
+    # -------------------------------------------------------------- terminate
+
+    async def terminate(self, instance, reason):
+        """Terminate `instance` (again, if asked again: TerminateInstances is idempotent). The scheduler is told
+        when the instance leaves without it asking."""
+        if instance.gone:
+            return
+        instance.terminating = True
+        try:
+            await self.blocking(self.ec2.terminate_instances, [instance.id])
+        except aws.AwsError as error:
+            instance.terminating = False  # the next tick's reaper, or the scheduler's destroy retry, tries again
+            self.note_error("terminate", error)
+            raise capacity.ProviderError("aws_error", f"{error.code}: {error.message}") from None
+        self.gone(instance, reason)
+
+    async def terminate_quietly(self, instance, reason):
+        try:
+            await self.terminate(instance, reason)
+        except capacity.ProviderError:
+            pass  # noted; the next sweep tries again
+
+    def gone(self, instance, reason):
+        if instance.gone:
+            return
+        instance.state, instance.gone_at, instance.terminating = "gone", self.clock(), False
+        instance.reason = instance.reason or reason
+        instance.jit = None
+        if self.by_job.get(instance.job_id) == instance.id:
+            del self.by_job[instance.job_id]
+        self.counters["terminated"] += 1
+        if instance.known and reason != "destroyed":
+            self.ctx.vm_gone(self.name_of(instance), instance.id, reason, instance.exit)
+
+    # ------------------------------------------------------------------ sweep
+
+    async def sweep(self):
+        """Read every instance tagged for this deployment: fill in restored instances, notice instances that are
+        gone, and take strays in for the reaper. One at a time, every sweep_s."""
+        started = self.clock()
+        try:
+            described = await self.blocking(self.ec2.describe_instances, {
+                f"tag:{TAG_DEPLOYMENT}": [self.settings["deployment"]],
+                "instance-state-name": [*LIVE_STATES, "shutting-down", "stopping", "stopped"],
+            })
+        except Exception as error:  # noqa: BLE001 - any failure: health says so; the next sweep tries again
+            self.last_sweep_error = (getattr(error, "code", type(error).__name__), self.clock())
+            self.note_error("sweep", error)
+            return
+        finally:
+            self.sweeping = False
+            self.next_sweep = self.clock() + self.settings["sweep_s"]
+        self.last_sweep_ok = started
+        pending = set(self.pending)
+        seen = set()
+        for item in described:
+            seen.add(item["id"])
+            tags = item["tags"]
+            instance = self.instances.get(item["id"])
+            if instance is None:
+                if tags.get(TAG_TOKEN) in pending:
+                    continue  # a launch whose answer has not arrived yet
+                instance = self.strays.get(item["id"])
+                if instance is None:
+                    instance = self.strays[item["id"]] = Instance(
+                        id=item["id"], class_=tags.get(TAG_CLASS), job_id=tags.get(TAG_JOB),
+                        launched_at=item["launch_time"] or started, market=tags.get(TAG_MARKET), known=False)
+                    self.counters["strays"] += 1
+            if not instance.gone:
+                instance.state = item["state"]
+            instance.instance_type = item["type"] or instance.instance_type
+            instance.private_ip = item["private_ip"] or instance.private_ip
+            if not instance.synced:
+                self.sync(instance, item)
+            if instance.known and item["state"] in GONE_STATES and not instance.terminating and not instance.gone:
+                if item["state"] in ("stopping", "stopped"):
+                    self.spawn(self.terminate_quietly(instance, "instance_stopped"))  # a stopped one still costs
+                else:
+                    self.gone(instance, "instance_" + item["state"])
+        for instance in list(self.instances.values()):
+            if (instance.id not in seen and not instance.gone and not instance.terminating
+                    and instance.launched_at < started - self.settings["describe_grace_s"]):
+                self.gone(instance, "instance_missing")
+
+    def sync(self, instance, item):
+        """A restored instance's state, read back from its tags."""
+        tags = item["tags"]
+        instance.token_hash = tags.get(TAG_TOKEN)
+        instance.market = tags.get(TAG_MARKET)
+        instance.launched_at = item["launch_time"] or instance.launched_at
+        if tags.get(TAG_JOB, "").isdigit():
+            instance.job_id = int(tags[TAG_JOB])
+        for tag, field in ((TAG_CONFIGURED, "configured_at"), (TAG_INTERRUPTED, "interrupted_at")):
+            if tags.get(tag):
+                try:
+                    setattr(instance, field, float(tags[tag]))
+                except ValueError:
+                    setattr(instance, field, instance.launched_at)
+        if instance.job_id is not None and not isinstance(instance.job_id, str):
+            self.by_job.setdefault(instance.job_id, instance.id)
+        instance.synced = True
+
+    def version_description(self):
+        return VERSION_PREFIX + self.settings["deployment"]
+
+    def templates(self):
+        return {cls["launch_template_id"] for cls in self.settings["classes"].values()} | self.used_templates
+
+    async def sweep_templates(self):
+        """Delete this deployment's per-launch template versions older than template_version_max_age_s: those a
+        failed delete or a stopped controller left behind, each holding an instance token in its user data, and
+        each counting towards EC2's limit of versions per template. Only versions whose VersionDescription names
+        this deployment are touched, never the template's default version. Every template_sweep_s."""
+        try:
+            cutoff = self.clock() - self.settings["template_version_max_age_s"]
+            mark = self.version_description()
+            for template in sorted(self.templates()):
+                try:
+                    await self.sweep_template(template, mark, cutoff)
+                except Exception as error:  # noqa: BLE001 - one template's failure leaves the others swept
+                    self.note_error("template_sweep", error)
+                    self.log("template_sweep_failed", template=template, error=str(error))
+        finally:
+            self.template_sweeping = False
+            self.next_template_sweep = self.clock() + self.settings["template_sweep_s"]
+
+    async def sweep_template(self, template, mark, cutoff):
+        versions = await self.blocking(self.ec2.describe_launch_template_versions, template)
+        stale = sorted(v["version"] for v in versions
+                       if v["description"] == mark and not v["default"]
+                       and v["create_time"] is not None and v["create_time"] <= cutoff)
+        for start in range(0, len(stale), 200):
+            chunk = stale[start:start + 200]
+            failed = await self.blocking(self.ec2.delete_launch_template_versions, template, chunk)
+            self.counters["template_versions_swept"] += len(chunk) - len(failed)
+            if failed:
+                self.counters["template_version_delete_failed"] += len(failed)
+            self.log("template_versions_swept", template=template, versions=chunk, failed=failed)
+
+    def tag(self, instance, tags):
+        async def send():
+            try:
+                await self.blocking(self.ec2.create_tags, [instance.id], tags)
+            except aws.AwsError as error:
+                self.note_error("tag", error)
+
+        self.spawn(send())
+
+    # ------------------------------------------------------------------ routes
+
+    def route(self, handler):
+        """A /host/* route: fn(payload, authorization) on a listener thread, running `handler` on the loop."""
+
+        def call(payload, authorization):
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self.ctx.loop:
+                return handler(payload, authorization)
+
+            # A caller that gives up must never leave a handler to run unseen (a hello that hands out the config
+            # with nobody to read it). So the handler starts only if the caller has not given up, and a caller
+            # that times out after it started waits for its answer: the handler does not await, so that is short.
+            lock = threading.Lock()
+            state = {"started": False, "abandoned": False}
+
+            async def on_loop():
+                with lock:
+                    if state["abandoned"]:
+                        return None
+                    state["started"] = True
+                return handler(payload, authorization)
+
+            future = asyncio.run_coroutine_threadsafe(on_loop(), self.ctx.loop)
+            try:
+                return future.result(self.request_timeout_s)
+            except concurrent.futures.TimeoutError:
+                with lock:
+                    if not state["started"]:
+                        state["abandoned"] = True
+                        future.cancel()
+                        return 503, {"error": "busy", "retry_after_s": 5}
+                return future.result()
+
+        return call
+
+    def authenticate(self, payload, authorization):
+        """(instance, None) for a request carrying the instance's own token, else (None, (status, body)). An
+        unknown instance and a wrong token get the same 403."""
+        instance_id = payload.get("instance") if isinstance(payload, dict) else None
+        scheme, _, token = (authorization or "").partition(" ")
+        instance = self.instances.get(instance_id) if isinstance(instance_id, str) else None
+        if instance is None or scheme != "Bearer" or not token or instance.gone:
+            self.counters["host_forbidden"] += 1
+            return None, (403, {"error": "forbidden"})
+        if instance.token_hash is None:
+            return None, (503, {"error": "not_ready", "retry_after_s": 5})  # restored, tags not read back yet
+        if not hmac.compare_digest(digest(token), instance.token_hash):
+            self.counters["host_forbidden"] += 1
+            return None, (403, {"error": "forbidden"})
+        return instance, None
+
+    def hello(self, payload, authorization):
+        """The instance asks for its runner config: 200 {jitconfig, runner_name} once, 202 while the scheduler
+        has not minted it yet, 403 for a wrong token, a second hello, or an instance that will never have one."""
+        instance, refusal = self.authenticate(payload, authorization)
+        if refusal:
+            return refusal
+        now = self.clock()
+        instance.hello_at = instance.hello_at or now
+        if instance.configured_at is not None:
+            self.counters["hello_repeated"] += 1
+            self.log("hello_refused", instance=instance.id, reason="already_configured")
+            return 403, {"error": "already_configured"}
+        if instance.surplus or instance.terminating or (instance.jit is None and instance.restored):
+            self.counters["hello_no_runner"] += 1
+            return 403, {"error": "no_runner"}
+        if instance.jit is None:
+            return 202, {"retry_after_s": 3}
+        jit, instance.jit, instance.configured_at = instance.jit, None, now
+        self.tag(instance, {TAG_CONFIGURED: str(int(now))})
+        self.log("configured", instance=instance.id, wait_s=round(now - instance.launched_at, 1))
+        return 200, {"jitconfig": jit, "runner_name": self.ctx.runner_prefix + instance.id}
+
+    def interrupt(self, payload, authorization):
+        """A spot interruption notice: recorded once per instance, with its job, then on_interrupt."""
+        instance, refusal = self.authenticate(payload, authorization)
+        if refusal:
+            return refusal
+        if instance.interrupted_at is not None:
+            return 200, {"recorded": False}
+        now = self.clock()
+        instance.interrupted_at = now
+        job = self.bound(self.jobs()).get(instance.id)
+        record = {"instance": instance.id, "class": instance.class_, "market": instance.market,
+                  "job_id": job.id if job is not None else instance.job_id,
+                  "run_id": getattr(job, "run_id", None), "run_attempt": getattr(job, "run_attempt", None),
+                  "job_name": getattr(job, "name", None), "action": payload.get("action"),
+                  "action_time": payload.get("time"), "at": now}
+        self.interrupts.append(record)
+        self.counters["interrupts"] += 1
+        self.log("interrupt", **record)
+        self.tag(instance, {TAG_INTERRUPTED: str(int(now))})
+        try:
+            self.on_interrupt(instance, job)
+        except Exception as error:  # noqa: BLE001 - a hook's failure never loses the record
+            self.note_error("on_interrupt", error)
+        return 200, {"recorded": True}
+
+    def exit(self, payload, authorization):
+        """The runner exited: the scheduler retires the VM, which terminates the instance."""
+        instance, refusal = self.authenticate(payload, authorization)
+        if refusal:
+            return refusal
+        if instance.exited_at is not None:
+            return 200, {"recorded": False}
+        now = self.clock()
+        exit_info = payload.get("exit") if isinstance(payload.get("exit"), dict) else {}
+        instance.exited_at = instance.job_done_at = now
+        instance.exit = {key: exit_info[key] for key in ("code", "signal") if key in exit_info}
+        self.log("exit", instance=instance.id, **instance.exit)
+        self.ctx.vm_gone(self.name_of(instance), instance.id, "runner_exited", instance.exit)
+        return 200, {"recorded": True}
+
+
+def create(ctx):
+    return Ec2SpotFleet(ctx)

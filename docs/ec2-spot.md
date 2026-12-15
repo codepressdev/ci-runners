@@ -1,0 +1,330 @@
+# EC2 spot instances
+
+The `ec2_spot` provider runs each GitHub Actions job of its classes on its own single-use EC2 instance. It launches spot capacity and falls back to on-demand. It is ordinary ci-runners software: it needs no third-party runner service and no license. It is an optional capacity provider plugin (`linux/providers.py`), and nothing uses it until config names it.
+
+- `linux/ec2_spot/provider.py`: the provider, its override hooks and the `/host/*` routes.
+- `linux/ec2_spot/aws.py`: a stdlib AWS client (Signature Version 4 and the EC2 Query API).
+- `linux/ec2_spot/settings.schema.json`: every setting, its default and its meaning.
+- `linux/ec2_spot/agent/agent.py` and `ci-spot-agent.service`: the agent that runs on each instance.
+
+## How a job runs
+
+1. A trusted job of an `ec2_spot` class is queued. The scheduler wants a runner for it.
+2. In webhook mode, the provider first reads the job back from GitHub (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}`). The job must exist, be queued and ask for the class's labels; otherwise nothing is launched (`confirm_webhook_jobs`). This defends against a leaked webhook secret. The webhook's HMAC check is unchanged.
+3. The provider launches one instance for the job: a `CreateFleet` of type `instant` for one instance, spot with `price-capacity-optimized` over every instance type and subnet of the class. When no spot pool has capacity, it repeats the launch on-demand. The instance's user data carries a random per-instance token; the controller keeps only its SHA-256, as an instance tag.
+4. The instance becomes one capacity provider, `<provider>:<instance id>`, with one VM slot. The scheduler mints a just-in-time runner config for it.
+5. The agent on the instance posts `/host/hello` with its token and receives the runner config, once. It runs the runner as an unprivileged user.
+6. If AWS schedules a spot reclaim, the agent posts `/host/interrupt` once. The provider records the notice with the job and instance (`fleet.interrupts`, the `on_interrupt` hook).
+7. When the runner exits, the agent posts `/host/exit` and powers off. The launch sets `InstanceInitiatedShutdownBehavior=terminate`, so powering off terminates the instance. The scheduler retires the VM and terminates the instance too.
+
+On every tick the reaper terminates:
+
+- an instance that has had no runner config `hello_timeout_s` after launch (a boot that hung, or a second launch for one job);
+- an instance still running `exit_grace_s` after its job ended;
+- an instance tagged for this deployment that the provider neither launched nor re-adopted;
+- an instance found stopped.
+
+Every `template_sweep_s` it also deletes this deployment's per-launch launch template versions that are older than `template_version_max_age_s` (see Launch template). Each one holds an instance token in its user data. It is normally deleted as soon as its launch is answered; the sweep catches the ones a failed delete or a controller that stopped between create and delete left behind.
+
+After a scheduler restart, the provider re-adopts the instances the scheduler saved and reads their state back from their tags. It terminates the rest of the deployment's instances. A re-adopted instance is never reaped for `hello_timeout_s`, because a lost "configured" tag would not prove it never got its runner config. The scheduler retires one whose runner never comes online.
+
+A job whose instance dies before its runner takes the job (a crash at boot, say) gets a new instance on a later pass. Each job has at most one live instance at a time, and the scheduler's never-online hold slows launches for a class whose runners keep failing to come online.
+
+## Enabling it
+
+The scheduler runs on a controller: any small Linux instance in the same VPC as the runners. In config.json, add the plugin and mark its classes with its provider name:
+
+```json
+{
+  "providers": {
+    "plugins": [
+      {
+        "module": "ec2_spot",
+        "provider": "ec2",
+        "settings": {
+          "region": "us-east-1",
+          "deployment": "acme-ci",
+          "controller_url": "http://192.0.2.10:8788",
+          "launch_template_id": "lt-0123456789abcdef0",
+          "subnets": ["subnet-0aaa", "subnet-0bbb", "subnet-0ccc"],
+          "image_id": "ami-0123456789abcdef0",
+          "tags": { "cost-center": "ci" },
+          "classes": {
+            "spot-4": {
+              "max_instances": 20,
+              "instance_types": ["m7i.xlarge", "m6i.xlarge", "m7a.xlarge"]
+            },
+            "spot-16": { "max_instances": 5, "vcpus": 16, "memory_mib": 65536 }
+          }
+        }
+      }
+    ]
+  },
+  "classes": [
+    {
+      "name": "spot-4",
+      "provider": "ec2",
+      "labels": ["self-hosted", "linux", "x64", "spot-4"]
+    },
+    {
+      "name": "spot-16",
+      "provider": "ec2",
+      "labels": ["self-hosted", "linux", "x64", "spot-16"]
+    }
+  ]
+}
+```
+
+`ec2_spot` lives in the package's `linux/` folder, which is already on the scheduler's path, so the entry needs no `path`. `settings.schema.json` documents every setting. `settings.classes` must name exactly the classes of this provider. A class names either `instance_types` or `vcpus` (and optionally `memory_mib`) for attribute-based selection. `192.0.2.10` here stands for the controller's private address.
+
+Like every plugin class, these classes serve only trusted jobs of the primary repository, and only while the repository refuses fork pull request workflows (see `untrusted_hold` and `remote_starts_allowed` in `linux/scheduler.py`).
+
+## IAM
+
+### The controller
+
+The controller's instance role needs exactly these EC2 actions:
+
+| Action                                | Why                                                                                       | Scope                                       |
+| ------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `ec2:CreateLaunchTemplateVersion`     | each launch's own version, carrying its user data and `InstanceInitiatedShutdownBehavior` | the deployment's launch templates           |
+| `ec2:DeleteLaunchTemplateVersions`    | deleting that version after the launch, and the sweep of leftovers                        | the deployment's launch templates           |
+| `ec2:DescribeLaunchTemplateVersions`  | the sweep finds leftover versions (their `VersionDescription` names the deployment)       | `*` (no resource-level permissions)         |
+| `ec2:CreateFleet`, `ec2:RunInstances` | launching one instance per job                                                            | instances and volumes tagged for deployment |
+| `ec2:CreateTags`                      | tags at launch, and the configured and interrupted marks afterwards                       | at launch, or on the deployment's instances |
+| `ec2:TerminateInstances`              | single use, and the reaper                                                                | instances tagged for the deployment         |
+| `ec2:DescribeInstances`               | the sweep, the restart re-adoption and the reaper                                         | `*` (no resource-level permissions)         |
+| `iam:PassRole`                        | only when the launch template names an instance profile (it should have no policies)      | the runner role                             |
+| `iam:CreateServiceLinkedRole`         | once per account, for spot                                                                | `spot.amazonaws.com`                        |
+
+Reading images and subnets (`ec2:DescribeImages`, `ec2:DescribeSubnets`) is not called by the provider, but `CreateFleet` validates its overrides with them. A policy that grants these, with launches and terminations scoped to the deployment's tag (replace `acme-ci`, the account, region, template and role names):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Read",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeImages",
+        "ec2:DescribeSubnets"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "LaunchTemplateVersions",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateLaunchTemplateVersion",
+        "ec2:DeleteLaunchTemplateVersions"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:111122223333:launch-template/lt-0123456789abcdef0"
+    },
+    {
+      "Sid": "LaunchTaggedOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateFleet", "ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "arn:aws:ec2:us-east-1:111122223333:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": { "aws:RequestTag/ci-runners:deployment": "acme-ci" }
+      }
+    },
+    {
+      "Sid": "LaunchFrom",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateFleet", "ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:us-east-1:111122223333:fleet/*",
+        "arn:aws:ec2:us-east-1:111122223333:launch-template/lt-0123456789abcdef0",
+        "arn:aws:ec2:us-east-1::image/*",
+        "arn:aws:ec2:us-east-1:111122223333:subnet/*",
+        "arn:aws:ec2:us-east-1:111122223333:network-interface/*",
+        "arn:aws:ec2:us-east-1:111122223333:security-group/*"
+      ]
+    },
+    {
+      "Sid": "TagAtLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:111122223333:instance/*",
+        "arn:aws:ec2:us-east-1:111122223333:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": { "ec2:CreateAction": ["CreateFleet", "RunInstances"] }
+      }
+    },
+    {
+      "Sid": "ManageOwnInstances",
+      "Effect": "Allow",
+      "Action": ["ec2:TerminateInstances", "ec2:CreateTags"],
+      "Resource": "arn:aws:ec2:us-east-1:111122223333:instance/*",
+      "Condition": {
+        "StringEquals": { "aws:ResourceTag/ci-runners:deployment": "acme-ci" }
+      }
+    },
+    {
+      "Sid": "PassRunnerRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::111122223333:role/acme-ci-runner",
+      "Condition": {
+        "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" }
+      }
+    },
+    {
+      "Sid": "SpotServiceLinkedRole",
+      "Effect": "Allow",
+      "Action": "iam:CreateServiceLinkedRole",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": { "iam:AWSServiceName": "spot.amazonaws.com" }
+      }
+    }
+  ]
+}
+```
+
+### The runners
+
+The runner role has no policies. A job must not be able to act on AWS as the instance. Leave `IamInstanceProfile` out of the launch template, or attach a profile whose role has no policies (and drop `PassRunnerRole` above when there is none). The agent needs no AWS permission: it reads only its user data and the spot notice from the instance metadata service.
+
+## Launch template
+
+The launch template carries everything that is the same for every launch. The provider never edits it: for each launch it creates a version based on `launch_template_version` (default `$Default`), adding the user data and `InstanceInitiatedShutdownBehavior=terminate`, then deletes that version after `CreateFleet` answers. The AMI comes from `image_id`, and the instance type and subnet come from the class. An example:
+
+```json
+{
+  "LaunchTemplateName": "acme-ci-runner",
+  "LaunchTemplateData": {
+    "SecurityGroupIds": ["sg-0runners"],
+    "BlockDeviceMappings": [
+      {
+        "DeviceName": "/dev/sda1",
+        "Ebs": {
+          "VolumeSize": 100,
+          "VolumeType": "gp3",
+          "Iops": 6000,
+          "Throughput": 400,
+          "DeleteOnTermination": true
+        }
+      }
+    ],
+    "MetadataOptions": {
+      "HttpEndpoint": "enabled",
+      "HttpTokens": "required",
+      "HttpPutResponseHopLimit": 1,
+      "InstanceMetadataTags": "disabled"
+    },
+    "InstanceInitiatedShutdownBehavior": "terminate"
+  }
+}
+```
+
+Each per-launch version has the `VersionDescription` `ci-runners launch <deployment>`. The sweep deletes only versions with that description that are older than `template_version_max_age_s` (default 900 seconds; the settings are refused below twice the longest a launch can take, so a version still in use is never deleted), and never the template's default version. A template whose versions cannot be read or deleted is noted in health and skipped; the others are still swept. Keep the template's own versions under other descriptions.
+
+`HttpTokens: required` allows only IMDSv2. A hop limit of 1 stops containers on the instance from reaching the metadata service. `InstanceInitiatedShutdownBehavior` is set by every launch anyway; keeping it in the template too means an instance launched by hand from it also cleans up after itself.
+
+The image must have:
+
+- `agent/agent.py` as `/opt/ci-runners/ec2_spot_agent.py`, with `agent/ci-spot-agent.service` installed and enabled;
+- the Actions runner in `/opt/actions-runner`;
+- a job user (`runner`);
+- `python3`, `iptables` and systemd.
+
+The `agent` settings change these paths and names. Building the image from a toolchain profile is a separate step.
+
+## Networking
+
+- The scheduler's listener stays on `127.0.0.1` (port 8787 by default). Nothing else on the controller changes.
+- Runners reach `/host/*` through a private proxy on the controller's VPC address (`controller_url`). The proxy forwards `/host/hello`, `/host/interrupt` and `/host/exit` to the listener and nothing else: no `/status.json`, no `/place`, no webhook path. For example, with Caddy:
+
+  ```
+  http://192.0.2.10:8788 {
+      @host path /host/hello /host/interrupt /host/exit
+      reverse_proxy @host 127.0.0.1:8787
+      respond 404
+  }
+  ```
+
+- The controller's security group allows port 8788 from the runners' security group only. The runners' group allows no inbound traffic.
+- Runners need outbound HTTPS to GitHub (and to whatever the jobs fetch), through a NAT gateway or public addresses.
+- GitHub reaches the scheduler in webhook mode (through a tunnel, see `tunnels-and-polling.md`), or not at all in polling mode. Both work with this provider. In polling mode jobs come from the API already, so `confirm_webhook_jobs` reads nothing.
+
+## Override hooks
+
+A deployment changes the provider's behavior from its own repository by subclassing `Ec2SpotFleet` and naming its own module in config. These methods are a stable, public contract. Every launch and every reap goes through them, and no other code path bypasses them:
+
+| Hook                                  | Called                                                     | Default                                                                                                           |
+| ------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `market_for(job)`                     | once per launch                                            | `"on-demand"` for a job the scheduler marks as a retry (`job.retry`), `"spot"` otherwise                          |
+| `launch_request(job, class_, market)` | per launch, and again with `"on-demand"` for the fallback  | the template, `LaunchTemplateData` additions and `CreateFleet` parameters built from settings (see its docstring) |
+| `instance_tags(job, class_)`          | by the default `launch_request`                            | settings `tags`, the class's `tags`, `Name`, and the deployment, class and job tags                               |
+| `user_data(instance_token, class_)`   | once per launch                                            | the JSON the agent reads: `controller_url`, `token`, `class` and the `agent` settings                             |
+| `on_interrupt(instance, job)`         | on each instance's first spot notice, after it is recorded | nothing                                                                                                           |
+| `reap_policy(instance, now)`          | every tick, for every instance and every stray             | `"unknown"` for a stray, `"hello_timeout"`, `"exit_grace"`, else `None` (keep)                                    |
+
+`job` is the scheduler's `Job` (`id`, `kind`, `run_id`, `run_attempt`, `name`, `status`, ...). `instance` is a `provider.Instance` (`id`, `class_`, `job_id`, `market`, `launched_at`, `configured_at`, `job_done_at`, `interrupted_at`, `known`, ...). The provider always adds its own tags after `instance_tags` (`ci-runners:deployment`, `ci-runners:class`, `ci-runners:market`, `ci-runners:token-sha256`), because the reaper and a restart depend on them. It also always adds the user data and the per-launch template version to the request.
+
+An example, kept in the deployment's own repository as `/opt/acme-ci/acme_spot.py`:
+
+```python
+from ec2_spot.provider import ON_DEMAND, Ec2SpotFleet
+
+
+class AcmeFleet(Ec2SpotFleet):
+    def instance_tags(self, job, class_):
+        return {**super().instance_tags(job, class_), "team": "build"}
+
+    def market_for(self, job):
+        if job is not None and job.name and job.name.startswith("release"):
+            return ON_DEMAND
+        return super().market_for(job)
+
+
+def create(ctx):
+    return AcmeFleet(ctx)
+```
+
+```json
+{
+  "module": "acme_spot",
+  "path": "/opt/acme-ci",
+  "provider": "ec2",
+  "settings": { "...": "as above" }
+}
+```
+
+## Health
+
+`health()` is the `remote` object of `/status.json`. The route guard reads its `healthy` (true or false) and `reason`:
+
+| reason            | when                                                                            |
+| ----------------- | ------------------------------------------------------------------------------- |
+| `aws_api_error`   | every `DescribeInstances` for `unhealthy_after_s` failed                        |
+| `aws_credentials` | the same, because the controller has no usable credentials                      |
+| `launch_failures` | `failure_threshold` launches in a row failed (an AWS error other than capacity) |
+| `capacity_miss`   | `failure_threshold` launches in a row found no capacity in any market           |
+
+It also reports per-class instance counts, strays, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
+
+## Security model
+
+- **Runner config, once, to its own instance.** Each instance has a random 256-bit token in its user data. `/host/hello` answers only that token, compared in constant time against the SHA-256 the controller keeps, and it hands out the runner config only once. A wrong token, a second hello, or an instance with no runner (such as a duplicate launch) gets 403.
+- **Jobs cannot read the token or act as the instance.** The agent rejects the job user's packets to the metadata service (an iptables owner match) before it asks for the runner config. The launch template's hop limit of 1 keeps containers out too. The runner role has no permissions. A job whose user is in the `docker` group is effectively root on its instance: it could read the token, but by then the runner config has already been handed out. The token can then only report its own instance's interrupt or exit early, and the instance is single use.
+- **The controller can touch only its own instances.** Its policy launches only instances carrying the deployment tag, and terminates and tags only instances that carry it. The reaper's scope is the same tag.
+- **Forged demand launches nothing.** In webhook mode every job is read back from GitHub before its launch (`confirm_webhook_jobs`). Untrusted jobs (a fork's) never start an instance; that is the scheduler's rule for every plugin class.
+- **Nothing is exposed.** The listener stays on `127.0.0.1`. The private proxy forwards only the three `/host/*` paths, and only the runners' security group can reach it.
+- **Strays are cleaned up.** An instance with the deployment's tag that the controller does not know (after a crash, say) is terminated, and a hung boot is terminated after `hello_timeout_s`. A per-launch template version, which holds an instance token, is deleted as soon as its launch is answered, and the sweep removes any left behind.
+
+## Limits
+
+- No warm pool: every job waits for an instance to boot.
+- A spot notice is recorded, not acted on. Re-running a job lost to a reclaim is the reclaim retry's work, which reads `fleet.interrupts` and marks the re-run job so that `market_for` launches it on-demand.
+- One provider plugin per scheduler (`providers.MAX_PLUGINS`).
