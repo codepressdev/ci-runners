@@ -6,10 +6,27 @@ the same request). `calls` records (action, params) in order; `fail` queues (sta
 requests, and `fail_actions` {action: [(status, code)]} for the next requests of one action; `spot_capacity`
 False answers every spot pool with InsufficientInstanceCapacity. `versions` is {template id: {number:
 {"description", "create_time", "default"}}}, with version 1 the template's default.
+
+For the image builder (build_ami.py) it also keeps `subnets` {subnet id: vpc id}, `security_groups` {id: {name,
+vpc_id, tags}}, `images` {id: {state, name, architecture, root_device_name, tags, instance_id, snapshot_id}}, `snapshots` {id:
+{state, tags, image_id}} (CreateImage makes one, and DeregisterImage leaves it, as EC2 does), `console` {instance
+id: serial console text} and `parameters` {SSM parameter name: value}. A stopped instance passes through `stopping`
+and a new image through `pending`, each for one describe; `image_outcome` is the state a pending image then takes.
+CreateImage needs a stopped instance and a new name, CreateSecurityGroup a new name, and RunInstances answers a
+repeated ClientToken with the instance it already launched. `drop_reply` {action: n} runs the next n requests of an
+action and then closes the connection without an answer (a reply lost on the way back). `hide_tagged` n makes the
+next n tag-filtered DescribeInstances, DescribeSecurityGroups and DescribeImages answer nothing (EC2's eventual
+consistency), and `slow_terminate` n keeps a terminated instance `shutting-down` for n describes.
+DescribeSnapshots honours `hide_tagged` too. DeleteSnapshot refuses (InvalidSnapshot.InUse) a snapshot a registered
+image uses, and the next `snapshot_in_use` n deletes after its image is gone (EC2 frees it a little later).
+A security group cannot be deleted while an instance that is not terminated uses it (DependencyViolation). SSM calls
+(JSON, with X-Amz-Target) are answered on the same endpoint.
 """
 
+import base64
 import http.server
 import itertools
+import json
 import threading
 import urllib.parse
 from xml.sax.saxutils import escape
@@ -42,6 +59,18 @@ class FakeEc2:
         self.on_demand_capacity = True
         self.instances = {}  # id -> {"state", "tags", "launch_time", "type", "lifecycle"}
         self.versions = {}  # template id -> {version number -> {"description", "create_time", "default"}}
+        self.subnets = {}  # subnet id -> vpc id
+        self.security_groups = {}  # group id -> {"name", "vpc_id", "tags"}
+        self.images = {}  # image id -> {"state", "name", "architecture", "root_device_name", "tags", "instance_id"}
+        self.snapshots = {}  # snapshot id -> {"state", "tags", "image_id"}
+        self.snapshot_in_use = 0  # how many of the next deletes of a freed snapshot still answer InvalidSnapshot.InUse
+        self.console = {}  # instance id -> serial console text
+        self.parameters = {}  # SSM parameter name -> value
+        self.image_outcome = "available"
+        self.drop_reply = {}  # action -> how many of its next replies are lost after the action ran
+        self.hide_tagged = 0  # how many of the next tag-filtered describes show nothing (lag)
+        self.slow_terminate = 0  # how many describes a terminated instance stays shutting-down
+        self.client_tokens = {}  # RunInstances ClientToken -> instance id
         self.ids = itertools.count(1)
         self.version_numbers = itertools.count(2)
         self.lock = threading.Lock()
@@ -51,6 +80,9 @@ class FakeEc2:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 status, xml = fake.handle(self.headers, body, self.path)
+                if status is None:  # a lost reply: the action ran, the connection closes unanswered
+                    self.close_connection = True
+                    return
                 raw = xml.encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "text/xml")
@@ -82,9 +114,17 @@ class FakeEc2:
                                        "launch_time": self.clock() if launch_time is None else launch_time}
         return instance_id
 
+    def add_image(self, image_id, name="ubuntu-noble-24.04-amd64-server", architecture="x86_64",
+                  root_device_name="/dev/sda1", state="available"):
+        self.images[image_id] = {"state": state, "name": name, "architecture": architecture,
+                                 "root_device_name": root_device_name, "tags": {}, "instance_id": None}
+        return image_id
+
     # ---------------------------------------------------------------- serving
 
     def handle(self, headers, body, path):
+        if headers.get("X-Amz-Target"):
+            return self.handle_ssm(headers, body)
         params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
         expected = aws.sign("POST", self.url, {"Content-Type": headers["Content-Type"],
                                                "Host": headers["Host"]}, body, CREDENTIALS, self.region, "ec2",
@@ -100,7 +140,34 @@ class FakeEc2:
             if self.fail or queued:
                 status, code = queued.pop(0) if queued else self.fail.pop(0)
                 return status, self.error(code, "injected")
-            return getattr(self, action)(params)
+            answer = getattr(self, action)(params)
+            if self.drop_reply.get(action, 0) > 0:
+                self.drop_reply[action] -= 1
+                return None, None
+            return answer
+
+    def handle_ssm(self, headers, body):
+        signed = {"Content-Type": headers["Content-Type"], "Host": headers["Host"],
+                  "X-Amz-Target": headers["X-Amz-Target"]}
+        expected = aws.sign("POST", self.url, signed, body, CREDENTIALS, self.region, "ssm",
+                            aws.datetime.datetime.strptime(headers["X-Amz-Date"], "%Y%m%dT%H%M%SZ").replace(
+                                tzinfo=aws.datetime.timezone.utc))
+        if headers.get("Authorization") != expected["Authorization"]:
+            return 403, json.dumps({"__type": "SignatureDoesNotMatch", "message": "bad signature"})
+        action = headers["X-Amz-Target"].removeprefix("AmazonSSM.")
+        payload = json.loads(body or b"{}")
+        with self.lock:
+            self.calls.append(("ssm:" + action, payload))
+            queued = self.fail_actions.get("ssm:" + action)
+            if queued:
+                status, code = queued.pop(0)
+                return status, json.dumps({"__type": "com.amazonaws.ssm#" + code, "message": "injected"})
+            if action != "GetParameter":
+                return 400, json.dumps({"__type": "InvalidAction", "message": action})
+            if payload.get("Name") not in self.parameters:
+                return 400, json.dumps({"__type": "com.amazonaws.ssm#ParameterNotFound", "message": payload.get("Name")})
+            return 200, json.dumps({"Parameter": {"Name": payload["Name"], "Type": "String",
+                                                  "Value": self.parameters[payload["Name"]]}})
 
     @staticmethod
     def error(code, message):
@@ -176,9 +243,13 @@ class FakeEc2:
     def DescribeInstances(self, params):
         filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
         items = []
+        hidden = self.lagging(filters)
         for instance_id, item in self.instances.items():
+            if hidden:
+                break
             if not all(item["tags"].get(name[4:]) in values if name.startswith("tag:")
-                       else item["state"] in values if name == "instance-state-name" else True
+                       else item["state"] in values if name == "instance-state-name"
+                       else instance_id in values if name == "instance-id" else True
                        for name, values in filters.items()):
                 continue
             tags = "".join(f"<item><key>{escape(k)}</key><value>{escape(v)}</value></item>"
@@ -189,6 +260,13 @@ class FakeEc2:
                          f"<instanceType>{item['type']}</instanceType><privateIpAddress>192.0.2.10</privateIpAddress>"
                          f"{'<instanceLifecycle>spot</instanceLifecycle>' if item['lifecycle'] == 'spot' else ''}"
                          f"<tagSet>{tags}</tagSet></item>")
+        for item in self.instances.values():
+            if item["state"] == "stopping":
+                item["state"] = "stopped"
+            elif item["state"] == "shutting-down" and item.get("slow_terminate"):
+                item["slow_terminate"] -= 1
+                if item["slow_terminate"] <= 0:
+                    item["state"] = "terminated"
         body = "".join(f"<item><instancesSet>{item}</instancesSet></item>" for item in items)
         return 200, f"<DescribeInstancesResponse {NS}><reservationSet>{body}</reservationSet></DescribeInstancesResponse>"
 
@@ -198,7 +276,11 @@ class FakeEc2:
         if unknown:
             return 400, self.error("InvalidInstanceID.NotFound", f"{unknown} not found")
         for instance_id in ids:
-            self.instances[instance_id]["state"] = "terminated"
+            item = self.instances[instance_id]
+            if self.slow_terminate and item["state"] != "terminated":
+                item.update(state="shutting-down", slow_terminate=self.slow_terminate)
+            else:
+                item["state"] = "terminated"
         return 200, f"<TerminateInstancesResponse {NS}><instancesSet/></TerminateInstancesResponse>"
 
     def CreateTags(self, params):
@@ -207,3 +289,173 @@ class FakeEc2:
         for instance_id in ids:
             self.instances[instance_id]["tags"].update(tags)
         return 200, f"<CreateTagsResponse {NS}><return>true</return></CreateTagsResponse>"
+
+    # ------------------------------------------------------------ image builder
+
+    def lagging(self, filters):
+        """Whether this tag-filtered describe answers nothing (`hide_tagged`)."""
+        if self.hide_tagged > 0 and any(name.startswith("tag:") for name in filters):
+            self.hide_tagged -= 1
+            return True
+        return False
+
+    @staticmethod
+    def tag_specs(params):
+        """{resource type: {key: value}} of the TagSpecification.N parameters."""
+        out = {}
+        for spec in indexed(params, "TagSpecification"):
+            keys = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Key")}
+            values = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Value")}
+            out[spec.get("ResourceType")] = {keys[i]: values.get(i, "") for i in keys}
+        return out
+
+    def DescribeSubnets(self, params):
+        ids = [value[""] for value in indexed(params, "SubnetId")]
+        unknown = [subnet for subnet in ids if subnet not in self.subnets]
+        if unknown:
+            return 400, self.error("InvalidSubnetID.NotFound", f"{unknown} not found")
+        items = "".join(f"<item><subnetId>{s}</subnetId><vpcId>{self.subnets[s]}</vpcId></item>" for s in ids)
+        return 200, f"<DescribeSubnetsResponse {NS}><subnetSet>{items}</subnetSet></DescribeSubnetsResponse>"
+
+    def CreateSecurityGroup(self, params):
+        if any(group["name"] == params["GroupName"] for group in self.security_groups.values()):
+            return 400, self.error("InvalidGroup.Duplicate", params["GroupName"])
+        group_id = f"sg-{next(self.ids):017x}"
+        self.security_groups[group_id] = {"name": params["GroupName"], "vpc_id": params.get("VpcId"),
+                                          "tags": self.tag_specs(params).get("security-group", {})}
+        return 200, (f"<CreateSecurityGroupResponse {NS}><return>true</return><groupId>{group_id}</groupId>"
+                     f"</CreateSecurityGroupResponse>")
+
+    def DeleteSecurityGroup(self, params):
+        group_id = params["GroupId"]
+        if group_id not in self.security_groups:
+            return 400, self.error("InvalidGroup.NotFound", f"{group_id} not found")
+        if any(group_id in item.get("security_groups", ()) and item["state"] != "terminated"
+               for item in self.instances.values()):
+            return 400, self.error("DependencyViolation", f"{group_id} has a dependent object")
+        del self.security_groups[group_id]
+        return 200, f"<DeleteSecurityGroupResponse {NS}><return>true</return></DeleteSecurityGroupResponse>"
+
+    def RunInstances(self, params):
+        if params.get("ImageId") not in self.images:
+            return 400, self.error("InvalidAMIID.NotFound", f"{params.get('ImageId')} not found")
+        token = params.get("ClientToken")
+        if token in self.client_tokens:
+            return 200, (f"<RunInstancesResponse {NS}><instancesSet><item><instanceId>{self.client_tokens[token]}"
+                         f"</instanceId></item></instancesSet></RunInstancesResponse>")
+        instance_id = self.add_instance(self.tag_specs(params).get("instance", {}), state="running",
+                                        lifecycle="on-demand")
+        self.instances[instance_id].update({
+            "security_groups": [value[""] for value in indexed(params, "SecurityGroupId")],
+            "user_data": base64.b64decode(params.get("UserData", "")),
+            "subnet": params.get("SubnetId"), "image_id": params["ImageId"]})
+        if token:
+            self.client_tokens[token] = instance_id
+        return 200, (f"<RunInstancesResponse {NS}><instancesSet><item><instanceId>{instance_id}</instanceId>"
+                     f"<instanceState><name>pending</name></instanceState></item></instancesSet></RunInstancesResponse>")
+
+    def StopInstances(self, params):
+        ids = [value[""] for value in indexed(params, "InstanceId")]
+        for instance_id in ids:
+            if self.instances[instance_id]["state"] != "stopped":
+                self.instances[instance_id]["state"] = "stopping"
+        return 200, f"<StopInstancesResponse {NS}><instancesSet/></StopInstancesResponse>"
+
+    def GetConsoleOutput(self, params):
+        text = self.console.get(params["InstanceId"], "")
+        output = f"<output>{base64.b64encode(text.encode()).decode()}</output>" if text else ""
+        return 200, (f"<GetConsoleOutputResponse {NS}><instanceId>{params['InstanceId']}</instanceId>{output}"
+                     f"</GetConsoleOutputResponse>")
+
+    def CreateImage(self, params):
+        instance = self.instances.get(params["InstanceId"])
+        if instance is None:
+            return 400, self.error("InvalidInstanceID.NotFound", params["InstanceId"])
+        if instance["state"] != "stopped":
+            return 400, self.error("IncorrectInstanceState", f"{params['InstanceId']} is {instance['state']}")
+        if any(image["name"] == params["Name"] for image in self.images.values()):
+            return 400, self.error("InvalidAMIName.Duplicate", params["Name"])
+        image_id = f"ami-{next(self.ids):017x}"
+        snapshot_id = f"snap-{next(self.ids):017x}"
+        self.images[image_id] = {"state": "pending", "name": params["Name"], "architecture": "x86_64",
+                                 "root_device_name": "/dev/sda1", "tags": self.tag_specs(params).get("image", {}),
+                                 "instance_id": params["InstanceId"],
+                                 "snapshot_tags": self.tag_specs(params).get("snapshot", {}),
+                                 "snapshot_id": snapshot_id}
+        self.snapshots[snapshot_id] = {"state": "pending", "tags": self.tag_specs(params).get("snapshot", {}),
+                                       "image_id": image_id}
+        return 200, f"<CreateImageResponse {NS}><imageId>{image_id}</imageId></CreateImageResponse>"
+
+    def DescribeImages(self, params):
+        ids = [value[""] for value in indexed(params, "ImageId")]
+        filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
+        if not ids:  # by filter (only tag:<key> here); every image counts as owned by "self"
+            if self.lagging(filters):
+                return 200, f"<DescribeImagesResponse {NS}><imagesSet></imagesSet></DescribeImagesResponse>"
+            ids = [image_id for image_id, image in self.images.items()
+                   if all(name.startswith("tag:") and image["tags"].get(name[4:]) in values
+                          for name, values in filters.items())]
+        unknown = [image_id for image_id in ids if image_id not in self.images]
+        if unknown:
+            return 400, self.error("InvalidAMIID.NotFound", f"{unknown} not found")
+        items = []
+        for image_id in ids:
+            image = self.images[image_id]
+            tags = "".join(f"<item><key>{escape(k)}</key><value>{escape(v)}</value></item>"
+                           for k, v in image["tags"].items())
+            reason = "<stateReason><message>injected</message></stateReason>" if image["state"] == "failed" else ""
+            if image.get("snapshot_id"):
+                reason += (f"<blockDeviceMapping><item><deviceName>/dev/sda1</deviceName><ebs><snapshotId>"
+                           f"{image['snapshot_id']}</snapshotId></ebs></item></blockDeviceMapping>")
+            items.append(f"<item><imageId>{image_id}</imageId><imageState>{image['state']}</imageState>"
+                         f"<name>{escape(image['name'])}</name><architecture>{image['architecture']}</architecture>"
+                         f"<rootDeviceName>{image['root_device_name']}</rootDeviceName>{reason}"
+                         f"<tagSet>{tags}</tagSet></item>")
+            if image["state"] == "pending":
+                image["state"] = self.image_outcome
+                if image.get("snapshot_id") in self.snapshots:
+                    self.snapshots[image["snapshot_id"]]["state"] = "completed"
+        return 200, f"<DescribeImagesResponse {NS}><imagesSet>{''.join(items)}</imagesSet></DescribeImagesResponse>"
+
+    def DescribeSecurityGroups(self, params):
+        filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
+        if self.lagging(filters):
+            return 200, f"<DescribeSecurityGroupsResponse {NS}><securityGroupInfo></securityGroupInfo></DescribeSecurityGroupsResponse>"
+        items = "".join(f"<item><groupId>{group_id}</groupId><groupName>{escape(group['name'])}</groupName>"
+                        f"<vpcId>{group['vpc_id']}</vpcId></item>"
+                        for group_id, group in self.security_groups.items()
+                        if all(name.startswith("tag:") and group["tags"].get(name[4:]) in values
+                               for name, values in filters.items()))
+        return 200, (f"<DescribeSecurityGroupsResponse {NS}><securityGroupInfo>{items}</securityGroupInfo>"
+                     f"</DescribeSecurityGroupsResponse>")
+
+    def DescribeSnapshots(self, params):
+        filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
+        if self.lagging(filters):
+            return 200, f"<DescribeSnapshotsResponse {NS}><snapshotSet></snapshotSet></DescribeSnapshotsResponse>"
+        items = "".join(f"<item><snapshotId>{snapshot_id}</snapshotId><status>{snapshot['state']}</status><tagSet>"
+                        + "".join(f"<item><key>{escape(k)}</key><value>{escape(v)}</value></item>"
+                                  for k, v in snapshot["tags"].items())
+                        + "</tagSet></item>"
+                        for snapshot_id, snapshot in self.snapshots.items()
+                        if all(name.startswith("tag:") and snapshot["tags"].get(name[4:]) in values
+                               for name, values in filters.items()))
+        return 200, f"<DescribeSnapshotsResponse {NS}><snapshotSet>{items}</snapshotSet></DescribeSnapshotsResponse>"
+
+    def DeleteSnapshot(self, params):
+        snapshot = self.snapshots.get(params["SnapshotId"])
+        if snapshot is None:
+            return 400, self.error("InvalidSnapshot.NotFound", params["SnapshotId"])
+        if snapshot["image_id"] in self.images:
+            return 400, self.error("InvalidSnapshot.InUse", f"{params['SnapshotId']} is used by {snapshot['image_id']}")
+        if self.snapshot_in_use > 0:
+            self.snapshot_in_use -= 1
+            return 400, self.error("InvalidSnapshot.InUse", f"{params['SnapshotId']} is still in use")
+        del self.snapshots[params["SnapshotId"]]
+        return 200, f"<DeleteSnapshotResponse {NS}><return>true</return></DeleteSnapshotResponse>"
+
+    def DeregisterImage(self, params):
+        if params["ImageId"] not in self.images:
+            return 400, self.error("InvalidAMIID.NotFound", params["ImageId"])
+        del self.images[params["ImageId"]]
+        return 200, f"<DeregisterImageResponse {NS}><return>true</return></DeregisterImageResponse>"

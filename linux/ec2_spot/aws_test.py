@@ -98,6 +98,17 @@ class Ec2ClientTests(unittest.TestCase):
         self.client.terminate_instances(["i-gone"])
         self.assertEqual(self.ec2.actions(), ["TerminateInstances"])
 
+    def test_ssm_get_parameter_reads_the_value_and_names_aws_errors(self):
+        ssm = aws.Ssm("us-east-1", aws.EnvCredentials(fake_ec2.ENV), endpoint=self.ec2.url, now=lambda: self.now,
+                      sleep=self.sleeps.append, attempts=3, retry_s=0.5)
+        self.ec2.parameters["/p"] = "ami-0123"
+        self.ec2.fail_actions["ssm:GetParameter"] = [(400, "ThrottlingException")]
+        self.assertEqual(ssm.get_parameter("/p"), "ami-0123")
+        self.assertEqual((self.ec2.actions("ssm:GetParameter"), self.sleeps), (["ssm:GetParameter"] * 2, [0.5]))
+        with self.assertRaises(aws.AwsError) as caught:
+            ssm.get_parameter("/missing")
+        self.assertEqual((caught.exception.code, caught.exception.status), ("ParameterNotFound", 400))
+
     def test_missing_environment_credentials_fail_by_name(self):
         with self.assertRaises(aws.AwsError) as caught:
             aws.EnvCredentials({}).get()

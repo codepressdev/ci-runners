@@ -17,9 +17,10 @@ file under packages/ci-runners is read (never run) and each way it can load code
 The one dynamic load is the provider plugin seam (providers.py): it imports a module named in config.json, from a
 directory named there. That is listed in DYNAMIC with its reason; everything else must be provable from the source.
 
-The image builder (IMAGE_BUILDER: firecracker_image*.py, build_image.py, image_profile.py) is held to more: it loads
-neither the serving pool's core (firecracker.py) nor its root helper (firecracker_host.py), by any of the ways above. It
-builds its VMs' config itself, and runs the root helper only as a separate process (`--helper`).
+The image builders (IMAGE_BUILDER: firecracker_image*.py, build_image.py, image_profile.py, ec2_spot/build_ami.py)
+are held to more: they load neither the serving pool's core (firecracker.py) nor its root helper (firecracker_host.py),
+by any of the ways above. The Firecracker builder builds its VMs' config itself, and runs the root helper only as a
+separate process (`--helper`).
 
 Each finding names the file, line and what it loads; the planted cases below show each rule fails.
 """
@@ -41,7 +42,8 @@ DYNAMIC = {
     ("linux/providers.py", "sys.path"): "the provider plugin seam: config.json's providers.plugins names the directory",
 }
 # Files of the image builder, by glob under the package, and the modules they must never load.
-IMAGE_BUILDER = ("linux/firecracker_image*.py", "linux/build_image.py", "linux/image_profile.py")
+IMAGE_BUILDER = ("linux/firecracker_image*.py", "linux/build_image.py", "linux/image_profile.py",
+                 "linux/ec2_spot/build_ami.py")
 POOL_ONLY = ("firecracker", "firecracker_host")
 UNKNOWN = object()
 TAIL = "tail:"  # an env key holding the file names a parameter's argument can end in
@@ -407,7 +409,7 @@ class BoundaryTests(unittest.TestCase):
 
     def test_the_image_builder_loads_neither_the_pool_core_nor_its_root_helper(self):
         files = image_builder_files()
-        self.assertTrue({"firecracker_image.py", "firecracker_image_vm.py", "build_image.py"} <= {path.name for path in files})
+        self.assertTrue({"firecracker_image.py", "firecracker_image_vm.py", "build_image.py", "build_ami.py"} <= {path.name for path in files})
         found = []
         for path in files:
             found += pool_loads(path, path.read_text())

@@ -6,6 +6,7 @@ The `ec2_spot` provider runs each GitHub Actions job of its classes on its own s
 - `linux/ec2_spot/aws.py`: a stdlib AWS client (Signature Version 4 and the EC2 Query API).
 - `linux/ec2_spot/settings.schema.json`: every setting, its default and its meaning.
 - `linux/ec2_spot/agent/agent.py` and `ci-spot-agent.service`: the agent that runs on each instance.
+- `linux/ec2_spot/build_ami.py` and `ami-setup.sh`: the image builder, which bakes the image from a toolchain profile (see Building the image).
 
 ## How a job runs
 
@@ -266,7 +267,67 @@ The image must have:
 - a job user (`runner`);
 - `python3`, `iptables` and systemd.
 
-The `agent` settings change these paths and names. Building the image from a toolchain profile is a separate step.
+The `agent` settings change these paths and names. `build_ami.py` builds such an image (see Building the image).
+
+## Building the image
+
+`linux/ec2_spot/build_ami.py` builds the image from a toolchain profile. It uses the same profile directory as the Firecracker image builder (`profile.json` and `bake.sh`, see `linux/image_profile.py`), so a team keeps its toolchain in its own profile directory and uses it for both. It needs only Python 3 and AWS credentials:
+
+```sh
+python3 linux/ec2_spot/build_ami.py --profile linux/profiles/minimal --region us-east-1 --subnet subnet-0aaa
+```
+
+The build runs these steps:
+
+1. **Base image.** It reads Canonical's current Ubuntu 24.04 amd64 image from the public SSM parameter `/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id`, or uses `--base-ami`. The image must be available and x86_64.
+2. **Builder.** It creates a temporary security group with no inbound rule in the subnet's VPC. It then launches one on-demand instance (`--instance-type`, default `m7i.large`, a Nitro type) in `--subnet`, with IMDSv2 only and a gp3 root volume. The volume size is `--volume-gib`, else the profile's `rootfs_size_gib`, else 80 GiB. The subnet needs outbound HTTPS, through a NAT gateway or a public address. The builder has no instance profile and nothing reaches it.
+3. **Bake.** The user data (gzip-compressed, which cloud-init unpacks) carries a checksummed payload: `ami-setup.sh`, the agent and its unit, the profile's files, and the Actions runner pin from `bootstrap.pins.json`. `ami-setup.sh` runs as root and does this, in order:
+   - creates the job user (`--job-user`, default `runner`, with no sudo);
+   - installs the profile's `toolchains.apt` packages, its `toolchains.node` (the official tarball, checksummed), its `toolchains.pnpm` (`--pnpm-version` and `--pnpm-sha256`, as for `build_image.py`) and its `toolchains.docker` (Docker Engine from Docker's apt repository, with the job user in the `docker` group);
+   - sources `bake.sh`, with `staged_inputs` naming the directory of the profile's inputs;
+   - installs the runner into `--runner-dir` (default `/opt/actions-runner`), checksummed;
+   - installs the agent as `/opt/ci-runners/ec2_spot_agent.py` with `ci-spot-agent.service`, enabled but not started;
+   - pulls `prepull_images` (a tag that does not pull is left out, and the build goes on);
+   - checks the profile's `readiness`: `docker`, `pnpm` and `clients`.
+
+   `readiness.kernel_release` describes the Firecracker guest kernel and is not checked here, because EC2 instances run Ubuntu's AWS kernel.
+
+4. **Readiness.** The user data writes `ci-runners-ami <build id> ready`, or `ci-runners-ami <build id> failed <step> <status>`, on the serial console. The builder reads it with `GetConsoleOutput`, so the instance needs no IAM role. On `ready` the builder:
+   - stops the instance;
+   - runs `CreateImage`, tagging the image and its snapshots with `ci-runners:profile`, `ci-runners:package-commit` (the package's git commit, or `--package-commit`), `ci-runners:runner-version`, `ci-runners:ami-build`, `Name` and every `--tag KEY=VALUE`;
+   - waits for the image to be available.
+5. **Cleanup.** It terminates the builder and deletes the security group, on success, on failure, on Ctrl-C and on SIGTERM or SIGHUP (a CI timeout). After a failure it also deregisters an image that never became available and deletes its snapshots, which `DeregisterImage` leaves behind; the new image's own snapshots are never touched. Cleanup repeats until nothing is left (or for `--terminate-timeout-s`), and each pass finds the resources by their ids and again by the build's `ci-runners:ami-build` tag. A resource whose create reply was lost, or one EC2's search does not show yet, is therefore cleaned up too, and a search that fails does not stop the resources already known from being removed. After a create call that got no answer, or once an image was deregistered, cleanup searches three times, a poll apart, before it takes that resource as never created. A snapshot EC2 still reports in use is tried again on the next pass. The launch also sends a client token, so a retried launch does not start a second builder. An interrupt during cleanup ends its waiting and runs one more pass at once; a second interrupt ends it, and whatever is left is named. With `--keep-on-failure`, a failed build keeps the builder, its group and the unfinished image for debugging, and names them.
+
+It prints the image id as JSON (`{"image_id": "ami-...", ...}`) and exits 0. It exits 1 when the build failed, with an error naming the failure (`bake_failed: <step> <status>` with the console's last lines, `bake_timeout`, `image_failed` and so on). It exits 2 when it refused before launching anything, and 3 when the image was built but cleanup left resources (they are named in the output). `--dry-run` prints the plan and calls nothing: base image resolution, builder launch, bake, image and cleanup.
+
+Put the printed id in the provider's `image_id` setting. The runner's launch template volume must be at least as large as the image's.
+
+Limits:
+
+- The payload travels in the user data, which EC2 caps at 16 KiB. After compression, the minimal profile uses about 9 KiB of it. The plan refuses a profile whose inputs do not fit before it launches anything. A profile with large inputs (a whole repository's lockfile) can download them from its `bake.sh` instead.
+- No sharing across accounts and no scheduled rebuilds: run it again for a new image.
+
+### IAM for the image builder
+
+The credentials that run `build_ami.py` (an operator's, or a CI job's role) need these actions. The controller's role does not.
+
+| Action                                        | Why                                                                      | Scope                                                                        |
+| --------------------------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `ssm:GetParameter`                            | Canonical's current Ubuntu image (not needed with `--base-ami`)          | `arn:aws:ssm:<region>::parameter/aws/service/canonical/ubuntu/*`             |
+| `ec2:DescribeImages`                          | the base image, the new one, and cleanup's search for the build's images | `*` (no resource-level permissions)                                          |
+| `ec2:DescribeSubnets`                         | the subnet's VPC, for the security group                                 | `*` (no resource-level permissions)                                          |
+| `ec2:CreateSecurityGroup`                     | the builder's temporary group                                            | the VPC, and the new group tagged `ci-runners:ami-build`                     |
+| `ec2:DeleteSecurityGroup`                     | cleanup                                                                  | groups tagged `ci-runners:ami-build`                                         |
+| `ec2:DescribeSecurityGroups`                  | cleanup finds the build's group by its tag                               | `*` (no resource-level permissions)                                          |
+| `ec2:RunInstances`                            | the builder                                                              | the subnet, image, group, and the instance and volume tagged at launch       |
+| `ec2:CreateTags`                              | tags at launch and at `CreateImage`                                      | with `ec2:CreateAction` `RunInstances`, `CreateSecurityGroup`, `CreateImage` |
+| `ec2:DescribeInstances`                       | the builder's state                                                      | `*` (no resource-level permissions)                                          |
+| `ec2:GetConsoleOutput`                        | the readiness marker                                                     | instances tagged `ci-runners:ami-build`                                      |
+| `ec2:StopInstances`, `ec2:TerminateInstances` | stopping before the image, and cleanup                                   | instances tagged `ci-runners:ami-build`                                      |
+| `ec2:CreateImage`                             | the image and its snapshots                                              | the builder instance, and the new image and snapshots                        |
+| `ec2:DeregisterImage`                         | cleanup of an image that never became available                          | images tagged `ci-runners:ami-build`                                         |
+| `ec2:DescribeSnapshots`                       | cleanup finds the build's snapshots by their tag                         | `*` (no resource-level permissions)                                          |
+| `ec2:DeleteSnapshot`                          | cleanup of a deregistered image's snapshots                              | snapshots tagged `ci-runners:ami-build`                                      |
 
 ## Networking
 

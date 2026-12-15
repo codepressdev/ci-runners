@@ -9,11 +9,15 @@ call it.
   fetches new ones `refresh_before_s` before the old ones expire.
 - `Ec2`: CreateFleet, DescribeInstances, TerminateInstances, CreateTags, and the launch template version calls
   a per-instance user data needs (CreateFleet takes user data only from a launch template): create, describe and
-  delete. A throttled
-  answer, a 5xx or a broken connection is tried again with exponential backoff, up to `attempts` times; any other
-  4xx fails at once as AwsError with AWS's error code.
+  delete. For the image builder (build_ami.py) also RunInstances, StopInstances, GetConsoleOutput, CreateImage,
+  DescribeImages, DeregisterImage, DescribeSubnets and a security group's create, describe and delete.
+- `Ssm`: GetParameter (the JSON protocol), for the public parameter that names Canonical's current Ubuntu image.
+
+A throttled answer, a 5xx or a broken connection is tried again with exponential backoff, up to `attempts` times; any
+other 4xx fails at once as AwsError with AWS's error code.
 """
 
+import base64
 import datetime
 import hashlib
 import hmac
@@ -232,6 +236,18 @@ def _items(element, path):
     return [] if found is None else found.findall("item")
 
 
+def _retrying(send, attempts, retry_s, sleep):
+    """send(), tried again with exponential backoff while it fails with a retryable AwsError."""
+    for attempt in range(attempts):
+        try:
+            return send()
+        except AwsError as error:
+            if not error.retryable or attempt == attempts - 1:
+                raise
+            sleep(retry_s * 2 ** attempt)
+    raise AssertionError("unreachable")
+
+
 class Ec2:
     """The EC2 Query API for one region. `credentials` has get() -> Credentials. `endpoint` overrides
     https://ec2.<region>.amazonaws.com/ (a VPC endpoint, or a test's fake)."""
@@ -246,14 +262,7 @@ class Ec2:
     def call(self, action, params=None):
         """The parsed XML answer of `action` (namespaces stripped). Raises AwsError."""
         body = urllib.parse.urlencode({"Action": action, "Version": EC2_VERSION, **flatten(params or {})}).encode()
-        for attempt in range(self.attempts):
-            try:
-                return self._send(body)
-            except AwsError as error:
-                if not error.retryable or attempt == self.attempts - 1:
-                    raise
-                self.sleep(self.retry_s * 2 ** attempt)
-        raise AssertionError("unreachable")
+        return _retrying(lambda: self._send(body), self.attempts, self.retry_s, self.sleep)
 
     def _send(self, body):
         headers = sign("POST", self.endpoint, {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
@@ -375,3 +384,154 @@ class Ec2:
             if code != "launchTemplateVersionDoesNotExist":
                 failed.append((int(_text(item, "versionNumber", "0")), code))
         return failed
+
+    def run_instances(self, params):
+        """RunInstances of one instance (`params` as nested EC2 names; MinCount and MaxCount are set here). Its id."""
+        root = self.call("RunInstances", {**params, "MinCount": 1, "MaxCount": 1})
+        instance_id = _text(root, "instancesSet/item/instanceId")
+        if instance_id is None:
+            raise AwsError("bad_reply", "RunInstances named no instance", 200)
+        return instance_id
+
+    def stop_instances(self, instance_ids):
+        self.call("StopInstances", {"InstanceId": list(instance_ids)})
+
+    def console_output(self, instance_id):
+        """The instance's serial console text so far (GetConsoleOutput with Latest: Nitro instances only), or ""."""
+        root = self.call("GetConsoleOutput", {"InstanceId": instance_id, "Latest": True})
+        output = _text(root, "output")
+        return base64.b64decode(output).decode("utf-8", "replace") if output else ""
+
+    def create_image(self, instance_id, name, description=None, tags=None):
+        """CreateImage of `instance_id`, with `tags` on the image and its snapshots. The image id."""
+        params = {"InstanceId": instance_id, "Name": name}
+        if description:
+            params["Description"] = description
+        if tags:
+            tag_list = [{"Key": key, "Value": value} for key, value in tags.items()]
+            params["TagSpecification"] = [{"ResourceType": kind, "Tag": tag_list} for kind in ("image", "snapshot")]
+        image_id = _text(self.call("CreateImage", params), "imageId")
+        if image_id is None:
+            raise AwsError("bad_reply", "CreateImage named no image", 200)
+        return image_id
+
+    def describe_images(self, image_ids=(), filters=None, owners=()):
+        """DescribeImages of `image_ids`, or of the images matching {filter name: [values]} owned by `owners` (such
+        as "self"): [{id, state, name, architecture, root_device_name, state_reason, tags, snapshot_ids}]."""
+        params = {"ImageId": list(image_ids), "Owner": list(owners)}
+        if filters:
+            params["Filter"] = [{"Name": name, "Value": list(values)} for name, values in filters.items()]
+        root = self.call("DescribeImages", params)
+        return [{"id": _text(item, "imageId"), "state": _text(item, "imageState"), "name": _text(item, "name"),
+                 "architecture": _text(item, "architecture"), "root_device_name": _text(item, "rootDeviceName"),
+                 "state_reason": _text(item, "stateReason/message"),
+                 "tags": {_text(tag, "key"): _text(tag, "value", "") for tag in _items(item, "tagSet")},
+                 "snapshot_ids": [_text(mapping, "ebs/snapshotId") for mapping in _items(item, "blockDeviceMapping")
+                                  if _text(mapping, "ebs/snapshotId")]}
+                for item in _items(root, "imagesSet")]
+
+    def deregister_image(self, image_id):
+        """DeregisterImage. An image that is already gone counts as deregistered."""
+        try:
+            self.call("DeregisterImage", {"ImageId": image_id})
+        except AwsError as error:
+            if error.code not in ("InvalidAMIID.NotFound", "InvalidAMIID.Unavailable"):
+                raise
+
+    def describe_snapshots(self, filters, owners=("self",)):
+        """DescribeSnapshots matching {filter name: [values]}, owned by `owners`: [{id, state, tags}]."""
+        params = {"Owner": list(owners),
+                  "Filter": [{"Name": name, "Value": list(values)} for name, values in filters.items()]}
+        root = self.call("DescribeSnapshots", params)
+        return [{"id": _text(item, "snapshotId"), "state": _text(item, "status"),
+                 "tags": {_text(tag, "key"): _text(tag, "value", "") for tag in _items(item, "tagSet")}}
+                for item in _items(root, "snapshotSet")]
+
+    def delete_snapshot(self, snapshot_id):
+        """DeleteSnapshot. A snapshot that is already gone counts as deleted."""
+        try:
+            self.call("DeleteSnapshot", {"SnapshotId": snapshot_id})
+        except AwsError as error:
+            if error.code != "InvalidSnapshot.NotFound":
+                raise
+
+    def describe_subnets(self, subnet_ids):
+        """DescribeSubnets of `subnet_ids`: [{id, vpc_id}]."""
+        root = self.call("DescribeSubnets", {"SubnetId": list(subnet_ids)})
+        return [{"id": _text(item, "subnetId"), "vpc_id": _text(item, "vpcId")} for item in _items(root, "subnetSet")]
+
+    def describe_security_groups(self, filters):
+        """DescribeSecurityGroups with {filter name: [values]}: [{id, name, vpc_id}]."""
+        root = self.call("DescribeSecurityGroups",
+                         {"Filter": [{"Name": name, "Value": list(values)} for name, values in filters.items()]})
+        return [{"id": _text(item, "groupId"), "name": _text(item, "groupName"), "vpc_id": _text(item, "vpcId")}
+                for item in _items(root, "securityGroupInfo")]
+
+    def create_security_group(self, name, description, vpc_id, tags=None):
+        """A security group in `vpc_id` (AWS gives it no inbound rule and all outbound). Its id."""
+        params = {"GroupName": name, "GroupDescription": description, "VpcId": vpc_id}
+        if tags:
+            params["TagSpecification"] = [{"ResourceType": "security-group",
+                                           "Tag": [{"Key": key, "Value": value} for key, value in tags.items()]}]
+        group_id = _text(self.call("CreateSecurityGroup", params), "groupId")
+        if group_id is None:
+            raise AwsError("bad_reply", "CreateSecurityGroup named no group", 200)
+        return group_id
+
+    def delete_security_group(self, group_id):
+        """DeleteSecurityGroup. A group that is already gone counts as deleted; one still in use raises
+        AwsError `DependencyViolation`."""
+        try:
+            self.call("DeleteSecurityGroup", {"GroupId": group_id})
+        except AwsError as error:
+            if error.code != "InvalidGroup.NotFound":
+                raise
+
+
+class Ssm:
+    """The SSM API (JSON protocol) for one region: GetParameter only. `endpoint` overrides
+    https://ssm.<region>.amazonaws.com/."""
+
+    def __init__(self, region, credentials, endpoint=None, opener=urllib.request.urlopen, now=time.time,
+                 sleep=time.sleep, attempts=5, retry_s=0.5, timeout=30.0):
+        self.region, self.credentials = region, credentials
+        self.endpoint = endpoint or f"https://ssm.{region}.amazonaws.com/"
+        self.opener, self.now, self.sleep = opener, now, sleep
+        self.attempts, self.retry_s, self.timeout = max(1, attempts), retry_s, timeout
+
+    def call(self, target, payload):
+        """The parsed JSON answer of AmazonSSM.<target>. Raises AwsError."""
+        body = json.dumps(payload).encode()
+        return _retrying(lambda: self._send(target, body), self.attempts, self.retry_s, self.sleep)
+
+    def _send(self, target, body):
+        headers = sign("POST", self.endpoint, {"Content-Type": "application/x-amz-json-1.1",
+                                               "X-Amz-Target": "AmazonSSM." + target},
+                       body, self.credentials.get(), self.region, "ssm", self.now())
+        request = urllib.request.Request(self.endpoint, data=body, method="POST", headers=headers)
+        try:
+            with self.opener(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            raw = error.read()
+            code, message = "http_" + str(error.code), ""
+            try:
+                answer = json.loads(raw)
+                code = str(answer.get("__type") or code).rsplit("#", 1)[-1]
+                message = answer.get("message") or answer.get("Message") or ""
+            except (ValueError, AttributeError):
+                pass
+            raise AwsError(code, message, error.code) from None
+        except (urllib.error.URLError, OSError) as error:
+            raise AwsError("network", f"{type(error).__name__}: {error}") from None
+        try:
+            return json.loads(raw)
+        except ValueError as error:
+            raise AwsError("bad_reply", str(error), 200) from None
+
+    def get_parameter(self, name):
+        """The value of the parameter `name`."""
+        value = (self.call("GetParameter", {"Name": name}).get("Parameter") or {}).get("Value")
+        if not isinstance(value, str) or not value:
+            raise AwsError("bad_reply", f"GetParameter {name} named no value", 200)
+        return value
