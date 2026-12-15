@@ -1014,6 +1014,87 @@ class DynamicEnforcementTests(SchedulerCase):
         self.assertEqual(self.sched.last_decision["refused"], ["memory_start_budget"])
         self.assertEqual(self.sched.dynamic_policy.memory_starts(self.clock()), [(admitted_at, 10)])
 
+    async def test_max_active_vcpus_caps_round_holds_younger_and_fails_closed_on_unknown_shape(self):
+        self.prepare(classes=("medium", "small", "fast"), max_active_vcpus=176, max_creates_per_round=4)
+        now = self.clock()
+        self.sched.shapes = {
+            "small": {"vcpus": 2, "memory_gib": 8},
+            "medium": {"vcpus": 6, "memory_gib": 16},
+            "large": {"vcpus": 8, "memory_gib": 32},
+            "fast": {"vcpus": 2, "memory_gib": 4},
+        }
+        self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
+        for kind in ("small", "medium", "large", "fast"):
+            self.sched.forecasts.note(timeline(memory=1, cpu=100, scratch=0, shape=self.sched.shapes[kind], **{"class": kind}))
+        # 164 active vCPUs (26 busy medium=156 + 4 busy small=8 including secondary repo, plus 1 destroying medium excluded):
+        # two 6-vCPU mediums fit within one round (164 -> 170 -> 176), third medium refused as cpu_vcpu_cap.
+        self.sched.vms = [
+            *[scheduler.Vm("medium", now - 120, id=f"m{i}", state="assigned", job_id=1000 + i,
+                           shape={"vcpus": 6, "memory_gib": 16}, rss=int(1 * GIB))
+              for i in range(26)],
+            *[scheduler.Vm("small", now - 120, id=f"s{i}", state="assigned", job_id=2000 + i,
+                           shape={"vcpus": 2, "memory_gib": 8}, rss=int(1 * GIB), repository="acme/other")
+              for i in range(4)],
+            scheduler.Vm("medium", now - 120, id="d0", state="destroying", shape={"vcpus": 6, "memory_gib": 16}),
+        ]
+        for vm in self.sched.vms:
+            if vm.job_id is not None:
+                self.sched.jobs[vm.job_id] = scheduler.Job(
+                    vm.job_id, vm.kind, now - 120, status="in_progress", first_step_at=now - 100, trusted=True
+                )
+        self.queued("medium", now - 120)
+        self.queued("medium", now - 119)
+        self.queued("medium", now - 118)
+        creates = self.capture_creates()
+        self.sched.plan(now)
+        self.assertEqual([kind for kind, _ in creates], ["medium", "medium"])
+        self.assertEqual(self.sched.last_decision["refused"], ["cpu_vcpu_cap"])
+        self.assert_capacity("cpu_vcpu_cap")
+
+        # Shared fairness hold: at 170 active vCPUs, fast reserve keeps its exemption (+2 -> 172),
+        # older medium (+6 -> 178) refuses cpu_vcpu_cap and holds younger small (which would fit at 174).
+        self.prepare(classes=("medium", "small", "fast"), max_active_vcpus=176, max_creates_per_round=4)
+        now = self.clock()
+        self.sched.shapes = {
+            "small": {"vcpus": 2, "memory_gib": 8},
+            "medium": {"vcpus": 6, "memory_gib": 16},
+            "large": {"vcpus": 8, "memory_gib": 32},
+            "fast": {"vcpus": 2, "memory_gib": 4},
+        }
+        self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
+        for kind in ("small", "medium", "large", "fast"):
+            self.sched.forecasts.note(timeline(memory=1, cpu=100, scratch=0, shape=self.sched.shapes[kind], **{"class": kind}))
+        self.sched.vms = [
+            *[scheduler.Vm("medium", now - 120, id=f"m{i}", state="assigned", job_id=1000 + i,
+                           shape={"vcpus": 6, "memory_gib": 16}, rss=int(1 * GIB))
+              for i in range(27)],
+            *[scheduler.Vm("small", now - 120, id=f"s{i}", state="assigned", job_id=2000 + i,
+                           shape={"vcpus": 2, "memory_gib": 8}, rss=int(1 * GIB), repository="acme/other")
+              for i in range(4)],
+        ]
+        for vm in self.sched.vms:
+            self.sched.jobs[vm.job_id] = scheduler.Job(
+                vm.job_id, vm.kind, now - 120, status="in_progress", first_step_at=now - 100, trusted=True
+            )
+        self.queued("medium", now - 120)
+        self.queued("small", now - 10)
+        self.queued("fast", now - 5)
+        creates = self.capture_creates()
+        self.sched.plan(now)
+        self.assertEqual([kind for kind, _ in creates], ["fast"])
+        self.assertEqual(self.sched.last_decision["refused"], ["cpu_vcpu_cap", "cpu_vcpu_cap"])
+        self.assert_capacity("cpu_vcpu_cap")
+
+        # Unknown candidate shape fails closed with unknown_forecast rather than treating candidate as 0 vCPUs.
+        self.sched.shapes.pop("medium")
+        self.sched.jobs.clear()
+        self.sched.vms = []
+        self.queued("medium", now - 30)
+        creates = self.capture_creates()
+        self.sched.plan(now + 20)
+        self.assertEqual(creates, [])
+        self.assertEqual(self.sched.last_decision["refused"], ["unknown_forecast"])
+
 
 if __name__ == "__main__":
     unittest.main()

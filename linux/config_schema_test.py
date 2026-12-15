@@ -219,6 +219,14 @@ class RefusalTest(unittest.TestCase):
         found = self.refused(lambda d: d["github_app"].update(private_key_path="app.pem"))
         self.assertNames(found, "github_app.private_key_path", "must match")
 
+    def test_invalid_dynamic_vcpu_cap_settings_are_refused(self):
+        for key in ("max_active_vcpus", "vcpu_recover_margin"):
+            with self.subTest(key=key):
+                found = self.refused(lambda d, k=key: d["scheduler"].update(dynamic_admission={k: -1}))
+                self.assertNames(found, f"scheduler.dynamic_admission.{key}", "at least 0")
+                found_str = self.refused(lambda d, k=key: d["scheduler"].update(dynamic_admission={k: "176"}))
+                self.assertNames(found_str, f"scheduler.dynamic_admission.{key}", "number")
+
 
 class PartialConfigTest(unittest.TestCase):
     """bootstrap.config.json and host_settings.live-config.json are partial configs (no github_app, no route guard):

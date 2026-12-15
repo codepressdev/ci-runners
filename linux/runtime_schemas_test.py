@@ -104,11 +104,13 @@ class SchedulerDocumentTests(scheduler_test.SchedulerCase, SchemaCase):
         self.assertValid("timelines", row)
         # A planning pass under dynamic admission, so the status carries its round and a per-class decision too.
         self.sched.cfg.dynamic_classes = ["small"]
+        self.sched.dynamic_policy.cfg["max_active_vcpus"] = 176
         self.sched.jobs[2] = scheduler_test.scheduler.Job(2, "small", self.clock(), queued_at=self.clock(), trusted=True)
         self.sched.plan(self.clock())
         status = wire(self.sched.status())
         self.assertEqual(len(status["recent"]), 1)
         self.assertIn("small", status["admission"]["decision"]["dynamic"]["per_class"])
+        self.assertEqual(status["admission"]["dynamic"]["max_active_vcpus"], 176)
         self.assertValid("status", status)
         self.assertValid(part("status", "admission"), status["admission"])
 

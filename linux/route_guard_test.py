@@ -1067,7 +1067,7 @@ class FullClassTests(CapacityCase):
         for reason, is_room in (
             ("slice_growth", True), ("slice_high", True), ("available_memory", True),
             ("memory_pressure", True), ("cpu_pressure", True),
-            ("slice_max", True), ("cpu_idle", True), ("io_pressure", True), ("disk_write", True),
+            ("slice_max", True), ("cpu_idle", True), ("cpu_vcpu_cap", True), ("io_pressure", True), ("disk_write", True),
             ("memory_start_budget", True), ("settle", True),
             ("starting_limit", False), ("unknown_metrics", False), ("stale_metrics", False),
             ("unknown_forecast", False), ("disk_capacity_unknown", False), ("dynamic_error", False),

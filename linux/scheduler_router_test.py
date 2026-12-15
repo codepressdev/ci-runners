@@ -1014,3 +1014,68 @@ class RouterCapacityTests(SchedulerCase):
         inputs = self.sched.router.decisions["505:1"]["inputs"]["medium"]
         self.assertEqual((route["route"], route["reason"]), ("hosted", "max_wait_exceeded"))
         self.assertEqual((inputs["capacity"], inputs["peak_running"]), (0, None))
+
+    async def test_router_capacity_accounts_for_max_active_vcpus_without_latch_false_zero(self):
+        # max_active_vcpus=176 with 6-vCPU medium and ample memory/idle CPU.
+        self.prepare_dynamic(mem_available_gib=300.0, cpu_idle_cores=120.0,
+                             dynamic_overrides={"max_active_vcpus": 176, "vcpu_recover_margin": 6.0})
+        self.sched.shapes = {
+            "small": {"vcpus": 2, "memory_gib": 8},
+            "medium": {"vcpus": 6, "memory_gib": 16},
+            "large": {"vcpus": 8, "memory_gib": 32},
+            "fast": {"vcpus": 2, "memory_gib": 4},
+        }
+        now = self.clock()
+        self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
+        for kind, mem, cpu in (("small", 2.0, 1.0), ("medium", 4.0, 2.0), ("large", 6.0, 3.0), ("fast", 1.0, 0.5)):
+            for idx in range(20):
+                self.sched.forecasts.note({
+                    "class": kind, "shape": self.sched.shapes[kind],
+                    "t": {"first_step": 0, "done": 100},
+                    "resources": {"peak_rss_bytes": int(mem * GIB), "cpu_seconds": cpu * 100,
+                                  "disk_written_bytes": 1000, "scratch_bytes": 0},
+                })
+        # 26 busy medium (156) + 2 busy small (4) = 160 active vCPUs (+ 1 destroying medium excluded).
+        # Mark them ramped (first_step_at < now - ramp_s) with full RSS so active_vcpus is the binding cap.
+        self.sched.vms = [
+            *[scheduler.Vm("medium", now - 120, id=f"m{i}", state="assigned", job_id=1000 + i,
+                           shape={"vcpus": 6, "memory_gib": 16}, rss=int(4 * GIB))
+              for i in range(26)],
+            *[scheduler.Vm("small", now - 120, id=f"s{i}", state="assigned", job_id=2000 + i,
+                           shape={"vcpus": 2, "memory_gib": 8}, rss=int(2 * GIB))
+              for i in range(2)],
+            scheduler.Vm("medium", now - 120, id="d0", state="destroying", shape={"vcpus": 6, "memory_gib": 16}),
+        ]
+        for vm in self.sched.vms:
+            if vm.job_id is not None:
+                self.sched.jobs[vm.job_id] = scheduler.Job(
+                    vm.job_id, vm.kind, now - 120, status="in_progress", first_step_at=now - 100, trusted=True
+                )
+        # room = 176 - 160 - 6 = 10 -> 1 + floor(10/6) = 2 slots.
+        self.assertEqual(self.sched.router_capacity({})["medium"], 2)
+        # 3 older unserved small jobs ahead consume 6 vCPUs -> room = 176 - 166 - 6 = 4 -> 1 slot.
+        self.add_queued("small", 3, now - 60)
+        self.assertEqual(self.sched.router_capacity({"small": 3})["medium"], 1)
+        self.sched.jobs = {jid: job for jid, job in self.sched.jobs.items() if job.status != "queued"}
+        # Add 2 more busy medium VMs -> 172 active vCPUs -> room = -2 -> 0 slots.
+        for i in range(2):
+            jid = 3000 + i
+            self.sched.jobs[jid] = scheduler.Job(
+                jid, "medium", now - 120, status="in_progress", first_step_at=now - 100, trusted=True
+            )
+            self.sched.vms.append(
+                scheduler.Vm("medium", now - 120, id=f"m_extra_{i}", state="assigned", job_id=jid,
+                             shape={"vcpus": 6, "memory_gib": 16}, rss=int(4 * GIB))
+            )
+        self.assertEqual(self.sched.router_capacity({})["medium"], 0)
+        # Trigger live cpu_vcpu_cap latch, then free 1 medium (166 active -> room=4, inside margin=6):
+        # router_capacity must still see 1 slot (not zeroed by stale latch) without mutating live policy.
+        refused = self.sched.dynamic_policy.decide(
+            "medium", self.sched.candidate_forecast("medium"), self.sched.host_sample, [], now,
+            active_vcpus=172, candidate_vcpus=6,
+        )
+        self.assertEqual((refused["allowed"], refused["signal"]), (False, "cpu_vcpu_cap"))
+        self.sched.vms.pop()  # 166 active vCPUs
+        before = deepcopy(self.sched.dynamic_policy.__dict__)
+        self.assertEqual(self.sched.router_capacity({})["medium"], 1)
+        self.assertEqual(self.sched.dynamic_policy.__dict__, before)

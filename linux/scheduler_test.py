@@ -700,21 +700,25 @@ class GuestInUseEstimateTests(unittest.TestCase):
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps({"repositories": [REPO], "github_app": {"app_id": 1, "private_key_path": "/k"},
                                         "webhook": {"secret_path": "/s"}}))
-            for env, reserve, unknown in (
-                    ({}, 0, None),
-                    ({"SCHED_DYNAMIC_ADMISSION": '{"cpu_reserve_cores": 24}'}, 24, None),
-                    ({"SCHED_DYNAMIC_ADMISSION": '{"cpu_reserv_cores": 24}'}, 0, ["cpu_reserv_cores"])):
+            for env, reserve, cap, unknown in (
+                    ({}, 0, 0, None),
+                    ({"SCHED_DYNAMIC_ADMISSION": '{"cpu_reserve_cores": 24, "max_active_vcpus": 176}'}, 24, 176, None),
+                    ({"SCHED_DYNAMIC_ADMISSION": '{"cpu_reserv_cores": 24}'}, 0, 0, ["cpu_reserv_cores"])):
                 with self.subTest(env=env), patch.object(scheduler, "log") as logged:
                     cfg = scheduler.load_config(path, env=env, root=tmp)
                     self.assertEqual(cfg.dynamic_admission["cpu_reserve_cores"], reserve)
+                    self.assertEqual(cfg.dynamic_admission["max_active_vcpus"], cap)
                     self.assertEqual(logged.call_args_list, [])  # load_config itself stays quiet
                     scheduler.log_dynamic_admission(cfg)
                     calls = [(call.args[0], call.kwargs) for call in logged.call_args_list
                              if call.args[0].startswith("dynamic_admission_")]
                     self.assertEqual(calls, ([("dynamic_admission_unknown_keys", {"keys": unknown})] if unknown else [])
-                                     + [("dynamic_admission_settings", {"cpu_reserve_cores": reserve})])
-            with self.assertRaisesRegex(ValueError, "cpu_reserve_cores"):
-                scheduler.load_config(path, env={"SCHED_DYNAMIC_ADMISSION": '{"cpu_reserve_cores": -1}'}, root=tmp)
+                                     + [("dynamic_admission_settings",
+                                         {"cpu_reserve_cores": reserve, "max_active_vcpus": cap})])
+            for key in ("cpu_reserve_cores", "max_active_vcpus", "vcpu_recover_margin"):
+                for bad in (-1, "176", True, None):
+                    with self.subTest(key=key, bad=bad), self.assertRaisesRegex(ValueError, key):
+                        scheduler.load_config(path, env={"SCHED_DYNAMIC_ADMISSION": json.dumps({key: bad})}, root=tmp)
             # serve_forever logs it before anything else (its event loop is not run here).
             with patch.object(scheduler, "log") as logged, \
                     patch.object(scheduler.asyncio, "run", side_effect=lambda coroutine: coroutine.close()):
@@ -1379,7 +1383,8 @@ class AdmissionPlanTests(SchedulerCase):
         self.sched.jobs[1] = scheduler.Job(1, "small", self.clock(), queued_at=self.clock(), trusted=True)
         self.assertIsNone(self.sched.status()["admission"]["last_capacity_refusal"])
         resources = ("slice_growth", "slice_high", "available_memory", "memory_pressure",
-                     "cpu_pressure", "slice_max", "cpu_idle", "io_pressure", "disk_write", "memory_start_budget")
+                     "cpu_pressure", "slice_max", "cpu_idle", "cpu_vcpu_cap", "io_pressure", "disk_write",
+                     "memory_start_budget")
         for resource in resources:
             with self.subTest(resource=resource):
                 self.clock.advance(15)
@@ -1724,11 +1729,43 @@ class GrowthTests(SchedulerCase):
         self.deliver(1, "queued")
         await self.settle()
         self.assertEqual(self.sched.status()["admission"]["dynamic"]["cpu_reserve_cores"], 0)
-        reserved = self.make(dynamic_admission={**dynamic_admission.DEFAULTS, "cpu_reserve_cores": 24})
+        reserved = self.make(dynamic_admission={**dynamic_admission.DEFAULTS, "cpu_reserve_cores": 24,
+                                                "max_active_vcpus": 176})
         self.assertEqual(reserved.status()["admission"]["dynamic"]["cpu_reserve_cores"], 24)
+        self.assertEqual(reserved.status()["admission"]["dynamic"]["max_active_vcpus"], 176)
+        self.assertEqual(reserved.status()["admission"]["dynamic"]["active_vcpus"], 0)
         reserved.plan(self.clock())
         status = json.loads(json.dumps(reserved.status(), default=str))
         self.assertEqual(status["admission"]["dynamic"]["cpu_reserve_cores"], 24)
+        self.assertEqual(status["admission"]["dynamic"]["max_active_vcpus"], 176)
+
+    async def test_active_vcpus_counts_local_pipeline_excludes_destroying_and_publishes_to_status_and_samples(self):
+        sched = self.make(dynamic_admission={**dynamic_admission.DEFAULTS, "max_active_vcpus": 176})
+        sched.shapes = {"small": {"vcpus": 2, "memory_gib": 8}, "medium": {"vcpus": 6, "memory_gib": 16}}
+        sched.vms = [
+            scheduler.Vm("medium", self.clock(), id="v1", state="assigned", shape={"vcpus": 6, "memory_gib": 16}),
+            scheduler.Vm("medium", self.clock(), id="v2", state="creating",
+                         admission_reservation={"shape": {"vcpus": 6, "memory_gib": 16}}),
+            scheduler.Vm("small", self.clock(), id="v3", state="ready", shape={"vcpus": 2, "memory_gib": 8},
+                         repository="acme/other"),
+            scheduler.Vm("medium", self.clock(), id="v4", state="destroying", shape={"vcpus": 6, "memory_gib": 16}),
+            scheduler.Vm("medium", self.clock(), id="v5", state="assigned", provider="remote",
+                         shape={"vcpus": 6, "memory_gib": 16}),
+        ]
+        # 6 (assigned) + 6 (creating reservation) + 2 (other-repo ready) = 14; destroying and remote excluded.
+        self.assertEqual(sched.active_vcpus(), 14)
+        self.assertEqual(sched.status()["admission"]["dynamic"]["active_vcpus"], 14)
+        self.assertEqual(sched.status()["admission"]["dynamic"]["max_active_vcpus"], 176)
+        sched.host_sink = scheduler.host_samples.HostSamples(self.tmp)
+        sched.resource_reader.read = lambda now: {
+            "cpu_idle_cores": 100.0, "disk_device": "259:0", "disk_write_bps": 0.0, "io_full_psi": 0.0,
+        }
+        sched.sample_host(self.clock())
+        sched.record_host(self.clock())
+        [sample_path] = (self.tmp / "sched" / "host-samples").glob("*.jsonl")
+        row = json.loads(sample_path.read_text())
+        self.assertEqual(row["active_vcpus"], 14)
+        self.assertEqual(row["max_active_vcpus"], 176)
 
     async def room_for_a_small_vm_not_a_medium(self, first, second):
         """One small VM runs; 209 GiB are in the slice, so a small VM (8) fits below the ceiling of

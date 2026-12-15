@@ -12,8 +12,8 @@ import unittest
 import dynamic_admission
 from dynamic_admission import GIB
 
-from placement import (CLASSES, DEFAULTS, PlacementRouter, capacity_slots, estimate_wait, job_position,
-                       start_wait, validate_config, validate_request)
+from placement import (CLASSES, DEFAULTS, PRESSURE_SIGNALS, PlacementRouter, capacity_slots, estimate_wait,
+                       job_position, start_wait, validate_config, validate_request)
 
 # One recorded /place decision per (class, route, reason) seen on a live server over two days,
 # with the inputs the scheduler fed the router (state.json router.decisions, run ids kept, job ids dropped).
@@ -556,6 +556,38 @@ class StartTimeTests(unittest.TestCase):
         self.assertEqual((answer["routes"]["medium"]["route"], answer["routes"]["medium"]["reason"]),
                          ("hosted", "max_wait_exceeded"))
         self.assertIsNone(router.decisions["200:1"]["inputs"]["medium"]["peak_running"])
+
+    def test_max_active_vcpus_bounds_capacity_slots_without_pressure_signal(self):
+        self.assertNotIn("cpu_vcpu_cap", PRESSURE_SIGNALS)
+
+        def decide(active_vcpus=0, candidate_vcpus=6, **settings):
+            policy = dynamic_admission.Policy(settings)
+            snap = {"sample_at": 30, "mem_available_gib": 400.0, "mem_psi": 0.0, "cpu_psi": 0.0,
+                    "cpu_idle_cores": 120.0, "io_full_psi": 0.0, "disk_device": "259:0", "disk_write_bps": 100.0,
+                    "slice_current": 0, "slice_raw_current": 0, "slice_high": 400 * GIB, "slice_max": 400 * GIB}
+            for now in (0, 15, 30):
+                policy.observe({**snap, "sample_at": now, "disk_write_bps": 1000.0}, now)
+            demand = {"memory_gib": 1.0, "cpu_cores": 2.0, "disk_write_bps": 0.0, "scratch_gib": 0.0}
+            return policy.decide("medium", {"p90": demand}, snap, [], 30,
+                                 active_vcpus=active_vcpus, candidate_vcpus=candidate_vcpus)
+
+        # Disabled cap (omitted or 0) produces byte-identical capacity_slots.
+        self.assertEqual(capacity_slots(decide(active_vcpus=172)), capacity_slots(decide(active_vcpus=172, max_active_vcpus=0)))
+        # max_active_vcpus=176, active_vcpus=160, 6-vCPU medium -> room=10 -> 1 + floor(10/6) = 2 slots.
+        self.assertEqual(capacity_slots(decide(active_vcpus=160, candidate_vcpus=6, max_active_vcpus=176)), 2)
+        # Exactly at cap (room=0) fits 1 slot; over cap (room=-2) returns 0 slots without error.
+        self.assertEqual(capacity_slots(decide(active_vcpus=170, candidate_vcpus=6, max_active_vcpus=176)), 1)
+        self.assertEqual(capacity_slots(decide(active_vcpus=172, candidate_vcpus=6, max_active_vcpus=176)), 0)
+        # Latch in recovery band (blocked=["cpu_vcpu_cap"], room >= 0) is not in PRESSURE_SIGNALS, so room stays positive.
+        latched = admission_view(signal="cpu_vcpu_cap", blocked=["cpu_vcpu_cap"])
+        latched["headroom"]["active_vcpus"] = 2
+        latched["headroom"]["candidate_vcpus"] = 6
+        self.assertEqual(capacity_slots(latched), 1)
+        # candidate["vcpus"] fallback works if candidate_vcpus is omitted from headroom.
+        fallback = admission_view()
+        fallback["headroom"]["active_vcpus"] = 10
+        fallback["headroom"]["candidate"]["vcpus"] = 6
+        self.assertEqual(capacity_slots(fallback), 2)
 
     def seeded(self, peak, runtime_s=408):
         """A router whose 1,000-timeline history ran `peak` medium jobs at once, then went quiet."""

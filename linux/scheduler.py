@@ -587,7 +587,9 @@ def log_dynamic_admission(cfg):
     unknown = sorted(set(cfg.dynamic_admission) - set(dynamic_admission.DEFAULTS))
     if unknown:
         log("dynamic_admission_unknown_keys", keys=unknown)
-    log("dynamic_admission_settings", cpu_reserve_cores=dynamic_admission.validate_settings(cfg.dynamic_admission)["cpu_reserve_cores"])
+    settings = dynamic_admission.validate_settings(cfg.dynamic_admission)
+    log("dynamic_admission_settings", cpu_reserve_cores=settings["cpu_reserve_cores"],
+        max_active_vcpus=settings["max_active_vcpus"])
 
 
 # ------------------------------------------------------------------- host probes
@@ -808,7 +810,7 @@ def admission(cfg, snap, pending_gib, creating, kind, fleet=None, peaks=None):
 
 RESOURCE_REFUSALS = frozenset((
     "slice_growth", "available_memory", "memory_pressure", "cpu_pressure", "slice_high",
-    "slice_max", "cpu_idle", "io_pressure", "disk_write", "memory_start_budget", "agent_ceiling",
+    "slice_max", "cpu_idle", "cpu_vcpu_cap", "io_pressure", "disk_write", "memory_start_budget", "agent_ceiling",
 ))
 
 
@@ -1762,9 +1764,12 @@ class Scheduler:
         self.resource_reader = live_resources.LiveResources()
         self.host_sample = {}
         self.host_pipeline = []
+        self.host_active_vcpus = 0
         self.shadow_view = {}
-        # The effective reserve the policy charges, before the first round rebuilds this view.
-        self.dynamic_view = {"cpu_reserve_cores": self.dynamic_policy.cfg["cpu_reserve_cores"]}
+        # The effective reserve and vCPU cap the policy charges, before the first round rebuilds this view.
+        self.dynamic_view = {"cpu_reserve_cores": self.dynamic_policy.cfg["cpu_reserve_cores"],
+                             "max_active_vcpus": self.dynamic_policy.cfg["max_active_vcpus"],
+                             "active_vcpus": 0}
         self.host_record_due = False
         self.state_path = None
         self.callers_path = None  # sched/callers.json when serving; None writes nothing (most tests)
@@ -2406,7 +2411,9 @@ class Scheduler:
         self.dynamic_view = {"mode": "enforced" if self.cfg.dynamic_classes else "disabled",
                              "classes": list(self.cfg.dynamic_classes), "at": now, "per_class": {}, "selected": [],
                              "growth_estimate": self.cfg.growth_estimate,
-                             "cpu_reserve_cores": self.dynamic_policy.cfg["cpu_reserve_cores"]}
+                             "cpu_reserve_cores": self.dynamic_policy.cfg["cpu_reserve_cores"],
+                             "max_active_vcpus": self.dynamic_policy.cfg["max_active_vcpus"],
+                             "active_vcpus": self.active_vcpus()}
         if self.cfg.dynamic_classes:
             self.last_decision["dynamic"] = self.dynamic_view
         if wanted:
@@ -2453,6 +2460,7 @@ class Scheduler:
                     self.dynamic_view["selected"].append(kind)
         else:
             self.note_priority_room_hold([])
+        self.dynamic_view["active_vcpus"] = self.active_vcpus()
         self.dynamic_view["policy"] = self.dynamic_policy.status(now)
 
     def priority_room_queues(self, kinds, now):
@@ -2783,6 +2791,7 @@ class Scheduler:
         self.host_sampled_at = now
         self.host_record_due = True
         self.host_pipeline = []
+        self.host_active_vcpus = None
         try:
             self.host_pipeline = [
                 {"vm": vm.id, "class": vm.kind, "state": vm.state,
@@ -2791,6 +2800,7 @@ class Scheduler:
                  "first_step": self.jobs[vm.job_id].first_step_at if vm.job_id in self.jobs else None}
                 for vm in self.vms if vm.state in PIPELINE and vm.provider == "local"
             ]
+            self.host_active_vcpus = self.active_vcpus()
             self.host_sample = {**self.local.snapshot(), **self.resource_reader.read(now), "sample_at": now}
             self.shadow_policy.observe(self.host_sample, now)
             self.dynamic_policy.observe(self.host_sample, now)
@@ -2906,6 +2916,33 @@ class Scheduler:
         job = self.candidate_job(kind, creates)
         return self.forecasts.forecast(kind, (job.workflow, job.name) if job else None, self.shapes.get(kind))
 
+    @staticmethod
+    def _shape_vcpus(shape):
+        if not isinstance(shape, dict):
+            return None
+        vcpus = shape.get("vcpus")
+        return vcpus if dynamic_admission._number(vcpus) and vcpus > 0 else None
+
+    def candidate_vcpus(self, kind):
+        """Allocated vCPUs of one new local VM of `kind`, from fcd's reported shape, or None if unknown."""
+        return self._shape_vcpus(self.shapes.get(kind))
+
+    def active_vcpus(self):
+        """Total allocated vCPUs across all local non-destroying pipeline VMs, or None if any VM's shape is unknown."""
+        total = 0
+        for vm in self.vms:
+            if vm.state not in PIPELINE or vm.provider != "local":
+                continue
+            vcpus = self._shape_vcpus(vm.shape)
+            if vcpus is None and vm.shape is None and isinstance(vm.admission_reservation, dict):
+                vcpus = self._shape_vcpus(vm.admission_reservation.get("shape"))
+            if vcpus is None and vm.shape is None:
+                vcpus = self._shape_vcpus(self.shapes.get(vm.kind))
+            if vcpus is None:
+                return None
+            total += vcpus
+        return total
+
     def start_memory_charge(self, kind, forecast=None, creates=()):
         try:
             forecast = forecast if forecast is not None else self.candidate_forecast(kind, creates)
@@ -2933,17 +2970,22 @@ class Scheduler:
                     pending = self.shadow_pending(now)
                 planned = []
                 planned_start_gib = 0
+                active = self.active_vcpus()
                 prefix = []
                 for previous in creates:
                     previous_forecast = self.candidate_forecast(previous, prefix)
                     planned.append(previous_forecast.get("p90"))
                     if policy.cfg["memory_start_limit_gib"]:
                         planned_start_gib += self.start_memory_charge(previous, previous_forecast)
+                    if active is not None:
+                        previous_vcpus = self.candidate_vcpus(previous)
+                        active = active + previous_vcpus if previous_vcpus is not None else None
                     prefix.append(previous)
                 forecast = self.candidate_forecast(kind, creates)
                 decision = policy.decide(kind, forecast, self.host_sample, [*pending, *planned], now,
                                          hard_reason=hard or ("settle" if selected >= max_creates else None),
-                                         planned_start_gib=planned_start_gib)
+                                         planned_start_gib=planned_start_gib,
+                                         active_vcpus=active, candidate_vcpus=self.candidate_vcpus(kind))
             except Exception as error:
                 decision = {"allowed": False, "signal": hard or "dynamic_error", "error": type(error).__name__}
             if kind not in considered:
@@ -2968,11 +3010,13 @@ class Scheduler:
         snap = self.host_sample
         pending = self.shadow_pending(now)
         booting = self.booting()
+        active = self.active_vcpus()
         decisions = {}
         for kind in self.local_classes:
             forecast = self.candidate_forecast(kind)
             hard = admission(self.cfg, snap, sum(self.cfg.charge_gib[k] for k in booting), len(booting), kind)
-            decisions[kind] = self.shadow_policy.decide(kind, forecast, snap, pending, now, hard_reason=hard)
+            decisions[kind] = self.shadow_policy.decide(kind, forecast, snap, pending, now, hard_reason=hard,
+                                                        active_vcpus=active, candidate_vcpus=self.candidate_vcpus(kind))
         creates, _ = self.local.plan(self.cfg, snap, wanted, self.oldest_unserved(wanted), self.fleet_now(), booting, self.peaks,
                                      candidate=self.dynamic_candidate(self.shadow_policy, now, decisions, self.local_classes))
         selected = creates[0] if creates else None
@@ -2993,6 +3037,8 @@ class Scheduler:
         log("admission_shadow", at=now, enforced=self.last_decision, dynamic=self.shadow_view)
         row = {"v": 1, "at": now, **self.host_sample,
                "vms": {kind: sum(vm["class"] == kind for vm in self.host_pipeline) for kind in self.local_classes},
+               "active_vcpus": self.host_active_vcpus,
+               "max_active_vcpus": self.dynamic_policy.cfg["max_active_vcpus"],
                "pipeline_vms": self.host_pipeline,
                "decision": self.last_decision, "shadow": self.shadow_view, "refusals": dict(self.refusals)}
         if self.host_sink is not None:
@@ -4347,6 +4393,7 @@ class Scheduler:
         now = self.clock()
         repo = repository or self.cfg.repo
         pending = self.shadow_pending(now, update=False)
+        base_active = self.active_vcpus()
         policy = deepcopy(self.dynamic_policy)
         try:
             forecasts = {kind: self.candidate_forecast(kind) for kind in self.local_classes}
@@ -4388,8 +4435,17 @@ class Scheduler:
                 forecasts[other].get("p50") or forecasts[other].get("p90")
                 for _rank_time, _order, other in competing[:max_competing]
             ]
+            active = base_active
+            if active is not None:
+                for _rank_time, _order, other in competing[:max_competing]:
+                    other_vcpus = self.candidate_vcpus(other)
+                    if other_vcpus is None:
+                        active = None
+                        break
+                    active += other_vcpus
             try:
-                decision = policy.decide(kind, forecasts[kind], self.host_sample, [*pending, *others], now)
+                decision = policy.decide(kind, forecasts[kind], self.host_sample, [*pending, *others], now,
+                                         active_vcpus=active, candidate_vcpus=self.candidate_vcpus(kind))
             except Exception:
                 continue  # no view: the class keeps its paced headroom alone
             slots = placement.capacity_slots(decision)
@@ -4813,7 +4869,7 @@ class Scheduler:
                    if self.cfg.agent_ceiling_cgroup else {}),
                 "growth": self.growth_view(),
                 "shadow": self.shadow_view,
-                "dynamic": self.dynamic_view,
+                "dynamic": {**self.dynamic_view, "active_vcpus": self.active_vcpus()},
                 "decision": self.last_decision,
                 "blocked_until": self.blocked_until,
                 "no_create_until": self.no_create_until,

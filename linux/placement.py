@@ -190,9 +190,13 @@ def capacity_slots(decision):
     room = decision.get("headroom") or {}
     candidate = room.get("candidate") or {}
     memory = sum(candidate.get(key) or 0 for key in ("memory_gib", "scratch_gib"))
+    candidate_vcpus = room.get("candidate_vcpus")
+    if candidate_vcpus is None:
+        candidate_vcpus = candidate.get("vcpus")
     shares = []
     for key, need in (("memory_gib", memory), ("slice_high_gib", memory), ("slice_max_gib", memory),
-                      ("cpu_cores", candidate.get("cpu_cores") or 0)):
+                      ("cpu_cores", candidate.get("cpu_cores") or 0),
+                      ("active_vcpus", candidate_vcpus)):
         value = room.get(key)
         if not _finite(value):
             continue

@@ -146,7 +146,7 @@ FLIP_ERRORS_SHOWN = 8  # reasons kept on a flip record
 # The reasons admission() gives for a host with no room for the next VM. Not here: `unknown_metrics`
 # (the scheduler is blind, which says nothing about room) and `starting_limit` (VMs are slow to
 # boot, which is the slow_start check's business).
-DYNAMIC_CAPACITY_REFUSALS = ("slice_max", "cpu_idle", "io_pressure", "disk_write", "memory_start_budget", "settle")
+DYNAMIC_CAPACITY_REFUSALS = ("slice_max", "cpu_idle", "cpu_vcpu_cap", "io_pressure", "disk_write", "memory_start_budget", "settle")
 CAPACITY_REFUSALS = ("slice_growth", "slice_high", "available_memory", "agent_ceiling", "memory_pressure", "cpu_pressure",
                      *DYNAMIC_CAPACITY_REFUSALS)
 # Older scheduler status classified pacing as capacity; preserve that reader contract only.

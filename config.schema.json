@@ -1425,6 +1425,18 @@
           "minimum": 0,
           "default": 0.0
         },
+        "max_active_vcpus": {
+          "description": "Ceiling on allocated local pipeline VM vCPUs; 0 for no cap.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0
+        },
+        "vcpu_recover_margin": {
+          "description": "Extra vCPU room needed before starts resume after a vCPU cap refusal.",
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        },
         "io_full_max": {
           "description": "IO pressure (PSI full) above which starts stop.",
           "type": "number",

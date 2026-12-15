@@ -1422,5 +1422,90 @@ class CpuReserveTests(unittest.TestCase):
                     validate_settings({"cpu_reserve_cores": value})
 
 
+class MaxActiveVcpusTests(unittest.TestCase):
+    """max_active_vcpus: instantaneous ceiling on allocated local pipeline VM vCPUs."""
+
+    SNAPSHOTS = (snapshot(), snapshot(cpu_idle_cores=40.0), snapshot(cpu_idle_cores=3.0), snapshot(cpu_psi=60.0))
+
+    def test_absent_or_zero_cap_matches_default_byte_for_byte(self):
+        self.assertEqual(DEFAULTS["max_active_vcpus"], 0)
+        self.assertEqual(DEFAULTS["vcpu_recover_margin"], 0.0)
+        for snap in self.SNAPSHOTS:
+            with self.subTest(idle=snap["cpu_idle_cores"], psi=snap["cpu_psi"]):
+                absent = trained().decide("medium", forecast(), snap, [], 30)
+                zero = trained(max_active_vcpus=0).decide("medium", forecast(), snap, [], 30)
+                with_args = trained(max_active_vcpus=0).decide(
+                    "medium", forecast(), snap, [], 30, active_vcpus=240, candidate_vcpus=6
+                )
+                self.assertEqual(absent, zero)
+                self.assertEqual(absent, with_args)
+                self.assertNotIn("active_vcpus", absent["headroom"])
+                self.assertNotIn("candidate_vcpus", absent["headroom"])
+
+    def test_cap_boundary_admits_at_zero_room_and_refuses_above_cap(self):
+        policy = trained(max_active_vcpus=176)
+        snap = snapshot(cpu_idle_cores=100.0)
+        at_cap = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=170, candidate_vcpus=6)
+        self.assertEqual((at_cap["allowed"], at_cap["signal"], at_cap["blocked"]), (True, "headroom", []))
+        self.assertEqual(at_cap["headroom"]["active_vcpus"], 0)
+        self.assertEqual(at_cap["headroom"]["candidate_vcpus"], 6)
+
+        over_cap = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=172, candidate_vcpus=6)
+        self.assertEqual((over_cap["allowed"], over_cap["signal"], over_cap["blocked"]),
+                         (False, "cpu_vcpu_cap", ["cpu_vcpu_cap"]))
+        self.assertEqual(over_cap["headroom"]["active_vcpus"], -2)
+        self.assertEqual(over_cap["headroom"]["candidate_vcpus"], 6)
+
+        # With default vcpu_recover_margin=0.0, dropping back to room=0 recovers immediately.
+        recovered = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=170, candidate_vcpus=6)
+        self.assertEqual((recovered["allowed"], recovered["signal"], recovered["blocked"]), (True, "headroom", []))
+
+    def test_hysteresis_with_vcpu_recover_margin_and_per_class_latches(self):
+        policy = trained(max_active_vcpus=176, vcpu_recover_margin=6.0)
+        snap = snapshot(cpu_idle_cores=100.0)
+
+        # Before latching, room=0 admits.
+        self.assertTrue(policy.decide("medium", forecast(), snap, [], 30, active_vcpus=170, candidate_vcpus=6)["allowed"])
+        # Crossing the cap latches medium.
+        refused = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=172, candidate_vcpus=6)
+        self.assertEqual((refused["allowed"], refused["signal"]), (False, "cpu_vcpu_cap"))
+        # Inside the recovery band (0 <= room < 6), medium stays refused.
+        for active in (170, 166):
+            with self.subTest(active=active):
+                held = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=active, candidate_vcpus=6)
+                self.assertEqual((held["allowed"], held["signal"], held["blocked"]),
+                                 (False, "cpu_vcpu_cap", ["cpu_vcpu_cap"]))
+        # Small has its own latch and is not poisoned by medium's latch.
+        small = policy.decide("small", forecast(), snap, [], 30, active_vcpus=166, candidate_vcpus=2)
+        self.assertEqual((small["allowed"], small["signal"]), (True, "headroom"))
+        # Once medium's room reaches vcpu_recover_margin (6), medium recovers.
+        recovered = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=164, candidate_vcpus=6)
+        self.assertEqual((recovered["allowed"], recovered["signal"], recovered["blocked"]), (True, "headroom", []))
+
+    def test_missing_or_invalid_vcpu_inputs_fail_closed(self):
+        policy = trained(max_active_vcpus=176)
+        snap = snapshot(cpu_idle_cores=100.0)
+        for bad_active in (None, -1, float("nan"), float("inf"), "100", True):
+            with self.subTest(active_vcpus=bad_active):
+                res = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=bad_active, candidate_vcpus=6)
+                self.assertEqual((res["allowed"], res["signal"]), (False, "unknown_metrics"))
+                self.assertIn("active_vcpus", res["missing"])
+                self.assertIsNone(res["headroom"]["active_vcpus"])
+        for bad_candidate in (None, 0, -2, float("nan"), float("inf"), "6", True):
+            with self.subTest(candidate_vcpus=bad_candidate):
+                res = policy.decide("medium", forecast(), snap, [], 30, active_vcpus=100, candidate_vcpus=bad_candidate)
+                self.assertEqual((res["allowed"], res["signal"]), (False, "unknown_forecast"))
+                self.assertIsNone(res["headroom"]["active_vcpus"])
+                self.assertIsNone(res["headroom"]["candidate_vcpus"])
+
+    def test_invalid_cap_and_recover_margin_settings_rejected(self):
+        self.assertEqual(validate_settings({"max_active_vcpus": 176, "vcpu_recover_margin": 6})["max_active_vcpus"], 176)
+        for key in ("max_active_vcpus", "vcpu_recover_margin"):
+            for value in (-1, float("nan"), float("inf"), "176", None, True):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, key):
+                        validate_settings({key: value})
+
+
 if __name__ == "__main__":
     unittest.main()

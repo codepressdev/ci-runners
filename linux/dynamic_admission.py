@@ -45,6 +45,9 @@ DEFAULTS = {
     # Host threads kept idle: the cpu_cores room is idle threads less demand less this reserve,
     # as reserve_gib is for memory. 0 (the default) admits down to the last idle thread, as before.
     "cpu_reserve_cores": 0.0,
+    # Instantaneous ceiling on allocated local pipeline VM vCPUs. 0 (the default) disables the cap.
+    "max_active_vcpus": 0,
+    "vcpu_recover_margin": 0.0,
     "io_full_max": 10.0,
     "io_full_recover": 5.0,
     "disk_margin": 0.8,
@@ -659,18 +662,21 @@ class Policy:
         self._capacity_at = at
         self._capacity_source = "learned"
 
-    def _blocked(self, latches, signal, value, enter, recover, pressure=False):
+    def _blocked(self, latches, signal, value, enter, recover, pressure=False, allow_zero=False):
         if value is None:
             return False
         blocked = latches.get(signal, False)
         if pressure:
             blocked = value >= enter or (blocked and value >= recover)
+        elif allow_zero:
+            blocked = value < enter or (blocked and value < recover)
         else:
             blocked = value <= enter or (blocked and value <= recover)
         latches[signal] = blocked
         return blocked
 
-    def decide(self, kind, forecast, snap, pending, now, hard_reason=None, planned_start_gib=0):
+    def decide(self, kind, forecast, snap, pending, now, hard_reason=None, planned_start_gib=0,
+               active_vcpus=None, candidate_vcpus=None):
         """Evaluate one candidate using current signals and pending demand.
 
         The caller supplies each pipeline VM's ``pending_demand`` (remaining memory growth for
@@ -743,6 +749,24 @@ class Policy:
             headroom["memory_start_gib"] = (self.cfg["memory_start_limit_gib"]
                                            - sum(previous for _, previous in self._memory_starts)
                                            - planned_start_gib - charge if charge is not None else None)
+        vcpu_known = True
+        if self.cfg["max_active_vcpus"]:
+            active_ok = _number(active_vcpus)
+            if not active_ok:
+                missing.append("active_vcpus")
+            cand_ok = _number(candidate_vcpus) and candidate_vcpus > 0
+            if not cand_ok:
+                vcpu_known = False
+            headroom["candidate_vcpus"] = candidate_vcpus if cand_ok else None
+            if active_ok and cand_ok:
+                vcpu_room = self.cfg["max_active_vcpus"] - active_vcpus - candidate_vcpus
+                if _finite(vcpu_room):
+                    headroom["active_vcpus"] = vcpu_room
+                else:
+                    missing.append("active_vcpus")
+                    headroom["active_vcpus"] = None
+            else:
+                headroom["active_vcpus"] = None
         slice_high_room = headroom["slice_high_gib"]
         if self.cfg["slice_high_basis"] == "raw":
             slice_high_room = (min(slice_high_room, headroom["slice_raw_high_gib"])
@@ -759,18 +783,19 @@ class Policy:
                            if _number(snap.get("slice_current")) else 0)
             headroom["slice_max_gib"] = headroom["slice_raw_max_gib"] + reclaimable
         tests = (
-            ("slice_high", slice_high_room, 0, self.cfg["slice_recover_gib"], False),
-            ("slice_max", headroom["slice_max_gib"], 0, self.cfg["slice_recover_gib"], False),
-            ("available_memory", headroom["memory_gib"], 0, self.cfg["memory_recover_gib"], False),
-            ("agent_ceiling", headroom.get("agent_ceiling_gib"), 0, self.cfg["memory_recover_gib"], False),
-            ("memory_pressure", snap.get("mem_psi"), self.cfg["memory_psi_max"], self.cfg["memory_psi_recover"], True),
-            ("cpu_pressure", snap.get("cpu_psi"), self.cfg["cpu_psi_max"], self.cfg["cpu_psi_recover"], True),
-            ("cpu_idle", headroom["cpu_cores"], 0, self.cfg["cpu_recover_cores"], False),
-            ("io_pressure", snap.get("io_full_psi"), self.cfg["io_full_max"], self.cfg["io_full_recover"], True),
-            ("disk_write", ratio, self.cfg["disk_margin"], self.cfg["disk_recover_margin"], True),
+            ("slice_high", slice_high_room, 0, self.cfg["slice_recover_gib"], False, False),
+            ("slice_max", headroom["slice_max_gib"], 0, self.cfg["slice_recover_gib"], False, False),
+            ("available_memory", headroom["memory_gib"], 0, self.cfg["memory_recover_gib"], False, False),
+            ("agent_ceiling", headroom.get("agent_ceiling_gib"), 0, self.cfg["memory_recover_gib"], False, False),
+            ("memory_pressure", snap.get("mem_psi"), self.cfg["memory_psi_max"], self.cfg["memory_psi_recover"], True, False),
+            ("cpu_pressure", snap.get("cpu_psi"), self.cfg["cpu_psi_max"], self.cfg["cpu_psi_recover"], True, False),
+            ("cpu_idle", headroom["cpu_cores"], 0, self.cfg["cpu_recover_cores"], False, False),
+            ("cpu_vcpu_cap", headroom.get("active_vcpus"), 0, self.cfg["vcpu_recover_margin"], False, True),
+            ("io_pressure", snap.get("io_full_psi"), self.cfg["io_full_max"], self.cfg["io_full_recover"], True, False),
+            ("disk_write", ratio, self.cfg["disk_margin"], self.cfg["disk_recover_margin"], True, False),
         )
-        blocked = [signal for signal, value, enter, recover, pressure in tests
-                   if _finite(value) and self._blocked(latches, signal, value, enter, recover, pressure)]
+        blocked = [signal for signal, value, enter, recover, pressure, allow_zero in tests
+                   if _finite(value) and self._blocked(latches, signal, value, enter, recover, pressure, allow_zero)]
         if headroom.get("memory_start_gib") is not None and headroom["memory_start_gib"] < 0:
             blocked.append("memory_start_budget")
         signal = hard_reason
@@ -779,7 +804,7 @@ class Policy:
                 signal = "unknown_metrics"
             elif now < snap["sample_at"] or now - snap["sample_at"] > self.cfg["stale_s"]:
                 signal = "stale_metrics"
-            elif not known:
+            elif not known or not vcpu_known:
                 signal = "unknown_forecast"
             elif blocked:
                 # A measured resource refusal outranks an unknown disk ceiling. High IO
