@@ -16,10 +16,12 @@ The module must define `create(context)`, called once on the scheduler's event l
 is a Context: cfg (the scheduler's Config, including the generic host_* listener settings), settings, provider,
 classes (the ci_classes.Registry), providers (the scheduler's provider dict: the fleet adds one
 capacity.CapacityProvider per machine it drives, named "<provider>:<machine id>"), loop, clock, vm_gone (call
-`vm_gone(provider_name, vm_id, reason, exit)` when a VM leaves without being asked to), runner_prefix and log. Two
+`vm_gone(provider_name, vm_id, reason, exit)` when a VM leaves without being asked to), runner_prefix and log. Three
 more are optional, and None from a scheduler that does not give them: jobs (call `jobs()` on the loop for the
-scheduler's scheduler.Job records, every status, to see which job a machine is for) and github (the primary
-repository's scheduler.GitHub client, called off the loop, to read a job back from the API).
+scheduler's scheduler.Job records, every status, to see which job a machine is for), github (the primary
+repository's scheduler.GitHub client, called off the loop, to read a job back from the API) and interrupted (call
+`interrupted(record)` on the loop with a spot interruption notice, {"job_id", "run_id", "run_attempt", "job_name",
+"at", ...}, for the reclaim retry: reclaim_retry.py).
 
 What the scheduler calls on the fleet:
 
@@ -101,6 +103,7 @@ class Context:
     log: Callable
     jobs: Callable | None = None
     github: Any = None
+    interrupted: Callable | None = None
 
 
 def load(entries, importer=importlib.import_module):

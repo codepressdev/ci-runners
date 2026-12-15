@@ -14,7 +14,7 @@ The `ec2_spot` provider runs each GitHub Actions job of its classes on its own s
 3. The provider launches one instance for the job: a `CreateFleet` of type `instant` for one instance, spot with `price-capacity-optimized` over every instance type and subnet of the class. When no spot pool has capacity, it repeats the launch on-demand. The instance's user data carries a random per-instance token; the controller keeps only its SHA-256, as an instance tag.
 4. The instance becomes one capacity provider, `<provider>:<instance id>`, with one VM slot. The scheduler mints a just-in-time runner config for it.
 5. The agent on the instance posts `/host/hello` with its token and receives the runner config, once. It runs the runner as an unprivileged user.
-6. If AWS schedules a spot reclaim, the agent posts `/host/interrupt` once. The provider records the notice with the job and instance (`fleet.interrupts`, the `on_interrupt` hook).
+6. If AWS schedules a spot reclaim, the agent posts `/host/interrupt` once. The provider records the notice with the job and instance (`fleet.interrupts`, the `on_interrupt` hook) and hands it to the scheduler, which re-runs the job on-demand if it fails (see Re-running jobs lost to a reclaim).
 7. When the runner exits, the agent posts `/host/exit` and powers off. The launch sets `InstanceInitiatedShutdownBehavior=terminate`, so powering off terminates the instance. The scheduler retires the VM and terminates the instance too.
 
 On every tick the reaper terminates:
@@ -78,6 +78,34 @@ The scheduler runs on a controller: any small Linux instance in the same VPC as 
 `ec2_spot` lives in the package's `linux/` folder, which is already on the scheduler's path, so the entry needs no `path`. `settings.schema.json` documents every setting. `settings.classes` must name exactly the classes of this provider. A class names either `instance_types` or `vcpus` (and optionally `memory_mib`) for attribute-based selection. `192.0.2.10` here stands for the controller's private address.
 
 Like every plugin class, these classes serve only trusted jobs of the primary repository, and only while the repository refuses fork pull request workflows (see `untrusted_hold` and `remote_starts_allowed` in `linux/scheduler.py`).
+
+## Re-running jobs lost to a reclaim
+
+A job whose instance got a spot interruption notice and then failed is re-run automatically, once, on on-demand capacity, so a reclaim does not show up as red CI. This is config.json's `retry` section, on by default whenever `providers.plugins` names the `ec2_spot` module:
+
+```json
+{ "retry": { "enabled": true, "max_per_job": 1, "check_s": 30 } }
+```
+
+1. The scheduler keeps each notice (`linux/reclaim_retry.py`): run id, run attempt, job id, job name and time. It survives a scheduler restart in `state.json`.
+2. It reads the job's run (`GET /repos/{owner}/{repo}/actions/runs/{run_id}`) every `check_s` until that attempt completes, and at once when the job completes failed. A run that someone re-ran first is left alone.
+3. When the attempt has completed, it reads the attempt's jobs (`GET …/actions/runs/{run_id}/attempts/{attempt}/jobs`). Only a job that failed (`failure`, `cancelled` or `timed_out`) and has a notice on record is re-run:
+   - when every failed job of the attempt is such a job, with `POST …/actions/runs/{run_id}/rerun-failed-jobs`;
+   - otherwise each of them on its own, with `POST …/actions/jobs/{job_id}/rerun`. The scheduler never asks GitHub to re-run a job without a notice.
+
+   GitHub itself also re-runs the dependents of every job it re-runs (the jobs that `needs:` it), whatever their own conclusion, with either call. That is GitHub's rule, and those dependents' re-runs are not counted against `max_per_job`.
+
+4. Each attempt of a run is decided once, and one job (run and job name) is re-run at most `max_per_job` times (default 1): a second reclaim of the re-run does not start a third attempt. The count is kept for 31 days, longer than GitHub lets a run be re-run. A run that has not completed two days after its notice, or that no longer exists, is not re-run.
+5. The scheduler records each re-run before it sends the call, so the re-run job is marked even if GitHub's webhook for it arrives before the call's answer. A refused call (4xx) is undone. When the answer never arrives (no reply, or a 5xx), the record is kept, because GitHub may still apply the call later. A kept record can only hold back a re-run, never allow an extra one. The scheduler reads the run again and logs whether the call was taken.
+6. When the re-run job (the next attempt, same job name) is queued, the scheduler marks it `job.retry`, so `market_for` launches it on-demand. Its row in `timelines.jsonl` carries `reclaim_retry`: the interrupted job, its attempt, the call and when it was made. The journal logs `reclaim_rerun` (or `reclaim_rerun_failed`, `reclaim_retry_skipped` with a reason).
+
+`/status.json` carries the counts under `retry` (`reruns`, `rerun_calls`, `rerun_failed`, `limit_reached`, `not_failed`, ...).
+
+What it needs:
+
+- **The GitHub App's Actions permission at Read and write** (it was Read). See [github-app.md](github-app.md) for changing it on an App that already exists; the installation's owner must approve the new permission. While `retry` is on, `doctor` fails `retry_permission` until the installation has it, and every re-run is refused with 403 (counted in `rerun_failed`).
+- **No new IAM permission.** The on-demand launch is the same `CreateFleet` the spot fallback already makes, under the same policy.
+- A deployment that names its own subclass module instead of `ec2_spot` turns it on with `"retry": {"enabled": true}`. `"enabled": false` turns it off.
 
 ## IAM
 
@@ -326,5 +354,5 @@ It also reports per-class instance counts, strays, interrupts, the last AWS erro
 ## Limits
 
 - No warm pool: every job waits for an instance to boot.
-- A spot notice is recorded, not acted on. Re-running a job lost to a reclaim is the reclaim retry's work, which reads `fleet.interrupts` and marks the re-run job so that `market_for` launches it on-demand.
+- A job lost to a reclaim is re-run, not moved: the new attempt starts from the beginning on a new instance.
 - One provider plugin per scheduler (`providers.MAX_PLUGINS`).

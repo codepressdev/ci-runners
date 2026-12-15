@@ -31,6 +31,7 @@ class FakeSystem(doctor.System):
         self.memory = 15.6
         self.addrs = ["192.0.2.10"]
         self.installed = {"acme/widgets": 200}
+        self.permissions = {"actions": "read", "administration": "write", "actions_variables": "write"}
         self.key_ok = True
         self.health = 200
         self.listening = ""
@@ -77,6 +78,10 @@ class FakeSystem(doctor.System):
 
     def github_status(self, path, bearer):
         return self.installed.get(path.split("/repos/")[1].rsplit("/installation")[0], 404)
+
+    def github_get(self, path, bearer):
+        status = self.github_status(path, bearer)
+        return status, ({"permissions": dict(self.permissions)} if status == 200 else None)
 
     def http_status(self, url):
         return self.health
@@ -150,6 +155,28 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("OK    app_installed: the App is installed on acme/widgets", out)
         self.assertRegex(out, r"FAIL  app_installed: the App is not installed on acme/gadgets\. Fix: open the App's "
                               r"settings, Install App, and add acme/gadgets")
+
+    def test_retry_on_needs_actions_write_and_retry_off_checks_nothing(self):
+        ec2 = {**EXAMPLE, "providers": {"plugins": [{"module": "ec2_spot", "provider": "ec2"}]}}
+        system = FakeSystem()
+        check, report = self.check(system, "retry_permission", ec2)  # retry on by default with ec2_spot
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("Actions: read on acme/widgets", check["detail"])
+        self.assertIn("Read and write", check["fix"])
+        self.assertTrue(report.failed)
+        system.permissions["actions"] = "write"
+        self.assertEqual(self.check(system, "retry_permission", ec2)[0]["status"], "ok")
+        system.permissions.pop("actions")
+        self.assertIn("no access", self.check(system, "retry_permission", ec2)[0]["detail"])
+        for raw in (EXAMPLE, {**ec2, "retry": {"enabled": False}}):
+            self.assertNotIn("retry_permission", statuses(doctor.doctor(raw, FakeSystem())))
+        self.assertEqual(self.check(FakeSystem(), "retry_permission", {**EXAMPLE, "retry": {"enabled": True}})[0]["status"],
+                         "fail")
+        # A controller-only host (how an EC2 spot deployment runs) checks it the same way.
+        controller = {**controller_config(), "providers": {"plugins": [{"module": "ec2_spot", "provider": "spot"}]}}
+        self.assertEqual(self.check(FakeSystem(), "retry_permission", controller)[0]["status"], "fail")
+        system.permissions["actions"] = "write"
+        self.assertEqual(self.check(system, "retry_permission", controller)[0]["status"], "ok")
 
     def test_an_unusable_app_key_fails_both_app_checks(self):
         system = FakeSystem()

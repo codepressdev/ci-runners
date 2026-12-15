@@ -8,7 +8,7 @@
   "redirect_url": "http://localhost:8000/",
   "public": false,
   "default_permissions": {
-    "actions": "read",
+    "actions": "write",
     "actions_variables": "write",
     "administration": "write",
     "contents": "read",

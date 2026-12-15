@@ -84,6 +84,29 @@
         },
         "resources": {
           "$ref": "#/$defs/timeline_resources"
+        },
+        "reclaim_retry": {
+          "type": "object",
+          "description": "only on a job the scheduler re-ran because its previous attempt was lost to a spot reclaim (reclaim_retry.py): the call that started it",
+          "properties": {
+            "rerun_of_job": {
+              "type": "integer",
+              "description": "the interrupted job's id"
+            },
+            "rerun_of_attempt": {
+              "type": "integer",
+              "description": "the run attempt it failed in"
+            },
+            "call": {
+              "enum": ["rerun-failed-jobs", "rerun-job"],
+              "description": "POST …/actions/runs/{run_id}/rerun-failed-jobs, or POST …/actions/jobs/{job_id}/rerun"
+            },
+            "at": {
+              "type": "number",
+              "description": "when the call was made (epoch seconds)"
+            }
+          },
+          "required": ["rerun_of_job", "rerun_of_attempt", "call", "at"]
         }
       },
       "required": [

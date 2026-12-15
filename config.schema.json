@@ -402,6 +402,29 @@
         }
       }
     },
+    "retry": {
+      "description": "The automatic re-run of a job lost to a spot reclaim (reclaim_retry.py). Needs the GitHub App's Actions permission at read and write.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "On by default only when providers.plugins names the ec2_spot module; a deployment that names its own subclass module sets true.",
+          "type": "boolean"
+        },
+        "max_per_job": {
+          "description": "Most re-runs of one job of a run.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 1
+        },
+        "check_s": {
+          "description": "Seconds between reads of an interrupted job's run until it completes.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 30
+        }
+      }
+    },
     "scorecard": {
       "description": "A hosted-runner comparison file the status page reads.",
       "type": "object",

@@ -167,6 +167,113 @@
     "remote": {
       "$ref": "#/$defs/remote"
     },
+    "retry": {
+      "description": "only while config.json `retry` is on and a provider plugin is configured: the automatic re-run of jobs lost to a spot reclaim (reclaim_retry.py)",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "const": true
+        },
+        "max_per_job": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "interrupts_recorded": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "notices kept (forgotten after two days)"
+        },
+        "runs_waiting": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "runs of interrupted jobs read until they complete"
+        },
+        "runs_decided": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "run attempts decided and remembered (30 days, as long as GitHub lets a run be re-run)"
+        },
+        "reruns_remembered": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "jobs (run and name) whose re-run count is remembered for max_per_job"
+        },
+        "interrupts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "spot notices recorded since the counters began (they survive a restart)"
+        },
+        "interrupts_unbound": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "notices with no run or job to re-run"
+        },
+        "runs_checked": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "reads of an interrupted job's run"
+        },
+        "reruns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "jobs re-run"
+        },
+        "rerun_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "re-run calls GitHub accepted"
+        },
+        "rerun_failed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "re-run calls GitHub refused (a 403 usually means the App lacks Actions write)"
+        },
+        "limit_reached": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "interrupted, failed jobs not re-run because of max_per_job"
+        },
+        "not_failed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "completed runs whose interrupted jobs had not failed"
+        },
+        "superseded": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "runs someone re-ran before they were decided"
+        },
+        "read_failed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "run or job reads that failed (tried again after check_s)"
+        },
+        "retry_jobs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "re-run jobs seen and marked to launch on-demand"
+        }
+      },
+      "required": [
+        "enabled",
+        "max_per_job",
+        "interrupts_recorded",
+        "runs_waiting",
+        "runs_decided",
+        "reruns_remembered",
+        "interrupts",
+        "interrupts_unbound",
+        "runs_checked",
+        "reruns",
+        "rerun_calls",
+        "rerun_failed",
+        "limit_reached",
+        "not_failed",
+        "superseded",
+        "read_failed",
+        "retry_jobs"
+      ]
+    },
     "repositories": {
       "type": "object",
       "description": "owner/name -> its own view; only with two or more repositories",
@@ -206,7 +313,16 @@
             "enum": ["gitmirror", "actions_cache", "cacheproxy", "turbo"]
           },
           "additionalProperties": {
-            "enum": ["active", "failed", "inactive", "activating", "deactivating", "reloading", "not_installed", "unknown"]
+            "enum": [
+              "active",
+              "failed",
+              "inactive",
+              "activating",
+              "deactivating",
+              "reloading",
+              "not_installed",
+              "unknown"
+            ]
           }
         },
         "config": {
@@ -310,6 +426,29 @@
         },
         "resources": {
           "$ref": "#/$defs/timeline_resources"
+        },
+        "reclaim_retry": {
+          "type": "object",
+          "description": "only on a job the scheduler re-ran because its previous attempt was lost to a spot reclaim (reclaim_retry.py): the call that started it",
+          "properties": {
+            "rerun_of_job": {
+              "type": "integer",
+              "description": "the interrupted job's id"
+            },
+            "rerun_of_attempt": {
+              "type": "integer",
+              "description": "the run attempt it failed in"
+            },
+            "call": {
+              "enum": ["rerun-failed-jobs", "rerun-job"],
+              "description": "POST …/actions/runs/{run_id}/rerun-failed-jobs, or POST …/actions/jobs/{job_id}/rerun"
+            },
+            "at": {
+              "type": "number",
+              "description": "when the call was made (epoch seconds)"
+            }
+          },
+          "required": ["rerun_of_job", "rerun_of_attempt", "call", "at"]
         }
       },
       "required": [

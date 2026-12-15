@@ -18,12 +18,15 @@ Checks, in order:
 - uplink_iface: with an uplink_watch section, its interface exists;
 - app_key: github_app.private_key_path is there and signs an App token;
 - app_installed: the App is installed on each configured repository (GitHub's /repos/OWNER/NAME/installation);
+- retry_permission: with config.json `retry` on (the default with the ec2_spot provider), the App's installation on
+  the primary repository has Actions at read and write, which re-running a job lost to a spot reclaim needs;
 - delivery: webhook mode reaches the public /health through its tunnel, or polling mode, which needs no public URL;
 - ports: the scheduler's listener and the host caches' ports are free or held by those services.
 
 A controller-only config (ci_runtime_config.host_mode: no fcd pool on this host) says so in a `mode` line and runs
-only config, uplink_iface, app_key, app_installed, delivery and ports (the listener's port alone): a controller has
-no /dev/kvm, Firecracker, fcd volume, VM slice, IPv4 forwarding duty, builder VM or host caches to check.
+only config, uplink_iface, app_key, app_installed, retry_permission (while `retry` is on), delivery and ports (the
+listener's port alone): a controller has no /dev/kvm, Firecracker, fcd volume, VM slice, IPv4 forwarding duty, builder
+VM or host caches to check.
 """
 
 import argparse
@@ -39,6 +42,7 @@ import urllib.request
 import bootstrap
 import ci_install
 import ci_names
+import ci_runtime_config
 import github_app
 import host_settings
 
@@ -86,16 +90,23 @@ class System(bootstrap.System):
         return github_app.app_jwt(app_id, key_path)
 
     def github_status(self, path, bearer):
+        return self.github_get(path, bearer)[0]
+
+    def github_get(self, path, bearer):
+        """(HTTP status or the error that stopped it, parsed JSON body or None) of a GET as the App."""
         request = urllib.request.Request(github_app.API + path, headers={
             "Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"})
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
-                return response.status
+                try:
+                    return response.status, json.loads(response.read() or b"null")
+                except ValueError:
+                    return response.status, None
         except urllib.error.HTTPError as error:
-            return error.code
+            return error.code, None
         except (urllib.error.URLError, OSError) as error:
-            return f"unreachable ({getattr(error, 'reason', error)})"
+            return f"unreachable ({getattr(error, 'reason', error)})", None
 
 
 class Report:
@@ -266,6 +277,30 @@ def check_app(report, system, raw, repositories):
         else:
             report.fail("app_installed", f"could not ask GitHub about {repository}: {status}",
                         "check this host reaches api.github.com, then run doctor again")
+    if repositories:
+        check_retry_permission(report, system, raw, repositories[0], bearer)
+
+
+def check_retry_permission(report, system, raw, repository, bearer):
+    """With `retry` on, the installation must grant Actions read and write: the re-run calls (reclaim_retry.py)
+    POST …/actions/runs/{run_id}/rerun-failed-jobs and …/actions/jobs/{job_id}/rerun."""
+    try:
+        retry = ci_runtime_config.retry(raw)
+    except ci_runtime_config.RuntimeConfigError:
+        return  # the config check names it
+    if not retry["enabled"]:
+        return
+    status, body = system.github_get(f"/repos/{repository}/installation", bearer)
+    if status != 200:
+        return  # app_installed names it
+    access = ((body or {}).get("permissions") or {}).get("actions")
+    if access == "write":
+        report.ok("retry_permission", f"retry is on and the App has Actions: Read and write on {repository}")
+        return
+    report.fail("retry_permission", f"retry is on but the App has Actions: {access or 'no access'} on {repository}, "
+                "so a job lost to a spot reclaim cannot be re-run",
+                "in the App's settings, Permissions, set Actions to Read and write, then accept the new permission "
+                "on the installation (docs/github-app.md); or set retry.enabled to false")
 
 
 def check_delivery(report, system, raw):

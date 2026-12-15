@@ -44,6 +44,8 @@ There are no built-in deployment values: no repository, public URL, route variab
 - `providers.plugins`: [{"module": name, "path": directory, "provider": name, "settings": {...}}], capacity provider
   plugins loaded from outside the package (providers.py). Default none: the scheduler drives only its local fcd
   pool, and the listener answers every /host/* request 404.
+- `retry`: {"enabled": bool, "max_per_job": int, "check_s": number}, the automatic re-run of a job lost to a spot
+  reclaim (reclaim_retry.py). Default on only when `providers.plugins` names the `ec2_spot` module; off otherwise.
 - `scorecard.path`: a hosted-runner comparison file the status page and the router's start marks read (absolute, or
   under the root). Default none: no such file is read.
 - `name_prefix` and `names`: the names the runtime gives the host (ci_names.py). Default prefix ci-runners.
@@ -467,6 +469,38 @@ def plugin_providers(raw):
         return frozenset(entry["provider"] for entry in plugins(raw))
     except RuntimeConfigError:
         return frozenset()
+
+
+EC2_SPOT_MODULE = "ec2_spot"  # the in-package EC2 spot provider plugin (linux/ec2_spot)
+RETRY_DEFAULTS = {"max_per_job": 1, "check_s": 30}
+
+
+def retry(raw):
+    """`retry`: {"enabled", "max_per_job", "check_s"}, the automatic re-run of jobs lost to a spot reclaim
+    (reclaim_retry.py). `enabled` defaults to true when `providers.plugins` names the EC2 spot provider (module
+    `ec2_spot`), else false; a deployment that names its own subclass module sets it. `max_per_job` (default 1) is
+    the most re-runs of one job of a run, `check_s` (default 30) how often a run is read until it completes."""
+    section = (raw or {}).get("retry")
+    section = {} if section is None else section
+    if not isinstance(section, dict):
+        raise RuntimeConfigError("invalid_retry", "retry must be an object")
+    unknown = sorted(set(section) - {"enabled", *RETRY_DEFAULTS})
+    if unknown:
+        raise RuntimeConfigError("invalid_retry", f"retry has unknown keys {unknown}")
+    try:
+        configured = plugins(raw)
+    except RuntimeConfigError:
+        configured = []
+    ec2 = any(entry["module"].split(".")[0] == EC2_SPOT_MODULE for entry in configured)
+    enabled = section.get("enabled", ec2)
+    if not isinstance(enabled, bool):
+        raise RuntimeConfigError("invalid_retry", f"retry.enabled must be true or false, not {enabled!r}")
+    value = {**RETRY_DEFAULTS, **{key: section[key] for key in RETRY_DEFAULTS if key in section}}
+    if not _is_int(value["max_per_job"]) or value["max_per_job"] < 0:
+        raise RuntimeConfigError("invalid_retry", "retry.max_per_job must be an integer >= 0")
+    if isinstance(value["check_s"], bool) or not isinstance(value["check_s"], (int, float)) or value["check_s"] <= 0:
+        raise RuntimeConfigError("invalid_retry", "retry.check_s must be a number > 0")
+    return {"enabled": enabled, **value}
 
 
 HOST_MODES = ("pool", "controller")

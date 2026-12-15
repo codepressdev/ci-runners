@@ -55,6 +55,7 @@ import live_resources
 import maintenance_hold
 import placement
 import providers
+import reclaim_retry
 import router_oidc
 import status_page
 
@@ -455,6 +456,8 @@ class Config:
     # config.json `public_url` (ci_runtime_config.public_url), read in polling mode only, where /place is served only
     # while it is set. Webhook mode serves /place as it always did.
     public_url: str | None = None
+    # config.json `retry` (ci_runtime_config.retry): the automatic re-run of jobs lost to a spot reclaim. None: off.
+    retry: dict | None = None
 
     @property
     def polling(self):
@@ -531,7 +534,7 @@ def load_config(path, env=None, root=None, importer=None):
     section = raw.get("scheduler") or {}
     for field in dataclasses.fields(Config):
         value = getattr(cfg, field.name)
-        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url", "hostcache_libexec"):
+        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url", "hostcache_libexec", "retry"):
             continue
         value = section.get(field.name, value)
         override = env.get("SCHED_" + field.name.upper())
@@ -558,6 +561,7 @@ def load_config(path, env=None, root=None, importer=None):
     cfg.dynamic_classes = dynamic_config.get("classes", [])
     try:
         cfg.priority_room = ci_runtime_config.priority_room(raw)
+        cfg.retry = ci_runtime_config.retry(raw)
     except ci_runtime_config.RuntimeConfigError as error:
         raise ValueError(str(error)) from None
     if not math.isfinite(cfg.priority_room_max_wait_s) or cfg.priority_room_max_wait_s < 0:
@@ -1414,6 +1418,9 @@ class Job:
     # GitHub's hold, not a wait for the server. `covered_t` is the last observation that saw it covered.
     held_s: float = 0.0
     covered_t: float | None = None
+    # The re-run of a job lost to a spot reclaim (reclaim_retry.py): launched on-demand, and its timeline names the call.
+    retry: bool = False
+    reclaim_retry: dict | None = None
 
 
 @dataclasses.dataclass
@@ -1737,11 +1744,17 @@ class Scheduler:
         self.remote_classes = tuple(kind for kind in self.classes.names if kind not in self.local_classes)
         self.remote = None
         self.remote_provider = None
+        # The re-run of jobs lost to a spot reclaim, for a plugin fleet that reports interrupts (config.json `retry`).
+        self.retry = None
+        if getattr(cfg, "plugins", ()) and (getattr(cfg, "retry", None) or {}).get("enabled"):
+            self.retry = reclaim_retry.ReclaimRetry(cfg.retry, lambda: self.github, lambda *a: self.blocking(*a),
+                                                    self.spawn, clock, log, lambda: setattr(self, "dirty", True))
         for plugin in getattr(cfg, "plugins", ()):  # providers.load allows one
             self.remote = providers.create(plugin, providers.Context(
                 cfg=cfg, settings=plugin.settings, provider=plugin.provider, classes=self.classes,
                 providers=self.providers, loop=self.loop, clock=clock, vm_gone=self.remote_vm_gone,
-                runner_prefix=RUNNER_PREFIX, log=log, jobs=lambda: list(self.jobs.values()), github=self.github))
+                runner_prefix=RUNNER_PREFIX, log=log, jobs=lambda: list(self.jobs.values()), github=self.github,
+                interrupted=self.retry.record if self.retry is not None else None))
             self.remote_provider = plugin.provider
         self.untrusted_jobs = set()  # ids of untrusted jobs that asked for a remote class (counted once)
         self.verify_retry_at = RunKeys(cfg.repo)  # run -> when a remote-bound job's trust may be looked up again
@@ -2136,6 +2149,8 @@ class Scheduler:
         self.guard_remote(job)
         if vm and vm.state == "assigned" and status in ("in_progress", "completed"):
             self.runner_online(vm, self.clock())
+        if self.retry is not None:
+            self.retry.observe(job)
         if status == "completed":
             self.job_completed(job)
         self.kick()
@@ -2342,6 +2357,8 @@ class Scheduler:
             self.remote.tick(now)
         if not limited:
             self.watch_fork_setting(now)
+            if self.retry is not None:
+                self.retry.tick(now)
         self.plan(now)
         self.record_host(now)
         self.reap(now)
@@ -3880,6 +3897,8 @@ class Scheduler:
             # Of its queued -> first_step, the time GitHub held it beside an idle runner (Job.held_s).
             **({"held_s": round(job.held_s, 1)} if job.held_s else {}),
         }
+        # The re-run call that started this job, when it re-runs a job lost to a spot reclaim (reclaim_retry.py).
+        retry = {"reclaim_retry": job.reclaim_retry} if job.reclaim_retry else {}
         spans = span_values(t)
         row = {
             "v": 1,
@@ -3904,6 +3923,7 @@ class Scheduler:
             "span_s": spans,
             "fcd_phases_ms": vm.phases_ms,
             "vm_end": {"reason": vm.reason, "runner": vm.exit},
+            **retry,
             "resources": {
                 "peak_rss_bytes": vm.peak_rss or None,
                 "cpu_seconds": round(vm.cpu_usec / 1e6, 3),
@@ -3998,6 +4018,8 @@ class Scheduler:
         state = {"v": 1, "vms": [vm.dump() for vm in self.vms if vm.id], "last_refusal": self.last_refusal,
                  "last_capacity_refusal": self.last_capacity_refusal}
         state["router"] = self.router.dump_view()  # live entries, serialized below under the router lock
+        if self.retry is not None:
+            state["reclaim_retry"] = self.retry.dump()
         if self.cfg.dynamic_admission["memory_start_limit_gib"]:
             state["memory_starts"] = self.dynamic_policy.memory_starts(self.clock())
         self.runner_health_windows(self.clock())  # do not carry expired events across a restart
@@ -4025,6 +4047,8 @@ class Scheduler:
         if not isinstance(state, dict):
             return
         self.router.load(state.get("router"))
+        if self.retry is not None:
+            self.retry.load(state.get("reclaim_retry"))
         self.dynamic_policy.restore_memory_starts(state.get("memory_starts"), self.clock())
         for name in ("last_refusal", "last_capacity_refusal"):
             try:
@@ -4917,6 +4941,7 @@ class Scheduler:
             "size_fallbacks": self.size_fallbacks,
             "providers": {name: self.provider_health(name, provider) for name, provider in self.providers.items()},
             **({"remote": self.remote_view()} if self.remote is not None else {}),
+            **({"retry": self.retry.view()} if self.retry is not None else {}),
             **({"repositories": self.repositories_view(now, views)} if len(self.repositories) > 1 else {}),
             "counters": dict(self.counters),
             "resources": summarize(self.window),

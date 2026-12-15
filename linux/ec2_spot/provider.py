@@ -16,7 +16,8 @@ How a job runs:
    slot, and the next plan() hands that slot to the scheduler, which mints its JIT runner config (assign()).
 2. The instance's agent (agent/agent.py) posts /host/hello with its token and gets the config, once.
 3. It runs the job, posts /host/exit and powers off (InstanceInitiatedShutdownBehavior=terminate). A spot notice is
-   posted to /host/interrupt first and recorded (`interrupts`, `on_interrupt`).
+   posted to /host/interrupt first, recorded (`interrupts`) and handed to the scheduler (`ctx.interrupted`), whose
+   reclaim retry (reclaim_retry.py) re-runs the job on-demand if it failed; then `on_interrupt`.
 4. The scheduler retires the VM (destroy() terminates the instance). The reaper terminates whatever is left: an
    instance with no config hello_timeout_s after launch (a duplicate launch for a job gets none), one
    exit_grace_s after its job ended, and one tagged for this deployment that the provider does not know. It also
@@ -294,7 +295,7 @@ class Ec2SpotFleet:
         self.confirmed = set()  # job ids the GitHub API confirmed
         self.refused = {}  # job id -> when it may be confirmed again
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
-        self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (reclaim retry reads them)
+        self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
         self.counters = collections.Counter()
         self.tasks = set()
         self.next_sweep = 0.0
@@ -416,6 +417,8 @@ class Ec2SpotFleet:
         """Wait for every task the fleet started (tests and shutdown)."""
         while self.tasks:
             await asyncio.gather(*list(self.tasks), return_exceptions=True)
+            # A gather of tasks that are all done completes without yielding, so let their discard callbacks run.
+            await asyncio.sleep(0)
 
     async def blocking(self, fn, *args):
         return await self.ctx.loop.run_in_executor(self.executor, fn, *args)
@@ -964,6 +967,11 @@ class Ec2SpotFleet:
         self.counters["interrupts"] += 1
         self.log("interrupt", **record)
         self.tag(instance, {TAG_INTERRUPTED: str(int(now))})
+        if self.ctx.interrupted is not None:
+            try:
+                self.ctx.interrupted(dict(record))  # the scheduler's reclaim retry (reclaim_retry.py)
+            except Exception as error:  # noqa: BLE001 - the notice is recorded here whatever the scheduler does
+                self.note_error("interrupted", error)
         try:
             self.on_interrupt(instance, job)
         except Exception as error:  # noqa: BLE001 - a hook's failure never loses the record
