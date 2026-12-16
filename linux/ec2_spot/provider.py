@@ -23,6 +23,14 @@ How a job runs:
    exit_grace_s after its job ended, and one tagged for this deployment that the provider does not know. It also
    deletes per-launch launch template versions that outlived their launch (sweep_templates).
 
+The warm pool (a class's `min_idle`, 0 by default: off). tick() keeps that many of the class's instances launched
+ahead of demand, for no job (`warm`, tagged TAG_WARM), each with the class's own image and instance types. Such an
+instance boots and polls /host/hello, answered 202, until plan() hands it to a queued job of its class that GitHub
+confirmed (the same check a launch makes), which takes it in place of a launch of its own; the next tick launches
+its replacement. An idle warm instance is recycled max_idle_s after its launch ("warm_expired"), and terminated at
+once on a spot notice ("warm_interrupted"). It counts towards max_instances, and towards headroom as a start the
+class can make now.
+
 A controller that starts with no saved VM rows (a replacement controller, which has no state.json) finds the
 previous controller's instances in its sweep. One that had its runner config (TAG_CONFIGURED), or whose runner
 GitHub lists as busy, is running a job: it is adopted (counter `adopted`, log ec2_adopted) and left to finish, then
@@ -61,6 +69,7 @@ TAG_MARKET = TAG + "market"  # spot | on-demand, as launched
 TAG_TOKEN = TAG + "token-sha256"  # SHA-256 of the instance's token, so a restarted scheduler can check it
 TAG_CONFIGURED = TAG + "configured"  # set (to the epoch second) once the instance has had its runner config
 TAG_INTERRUPTED = TAG + "interrupted"  # set once the instance posted a spot interruption notice
+TAG_WARM = TAG + "warm"  # "true" on a warm pool instance, launched for no job (a class's min_idle)
 SPOT, ON_DEMAND = "spot", "on-demand"
 # CreateFleet error codes that mean "no capacity in this pool", which falls back to on-demand.
 CAPACITY_ERRORS = frozenset({
@@ -113,6 +122,8 @@ CLASS_DEFAULTS = {
     "arch": None,
     "tools": False,
     "tags": {},
+    "min_idle": 0,
+    "max_idle_s": 1800,
 }
 NUMBERS = ("hello_timeout_s", "exit_grace_s", "sweep_s", "describe_grace_s", "template_sweep_s",
            "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "aws_retry_s",
@@ -125,6 +136,8 @@ CONFIRM_RECHECK_S = (1, 2, 4, 8)
 # The most surplus launches (a second launch for a job that already has an instance) one job may cause while it is
 # queued, whatever the reason: past it, no launch is started for that job again until it leaves the queue.
 SURPLUS_CAP_PER_JOB = 2
+# The agent's own hello_deadline_s when the `agent` settings name none (agent/agent.py's DEFAULTS).
+AGENT_HELLO_DEADLINE_S = 900
 
 
 class SettingsError(ValueError):
@@ -204,6 +217,14 @@ def parse_settings(raw, class_names):
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_instances must be an integer >= 0")
         if not entry["instance_types"] and not entry["vcpus"]:
             raise SettingsError("ec2_missing_setting", f"classes.{name}: name instance_types or vcpus (and memory_mib)")
+        if not isinstance(entry["min_idle"], int) or isinstance(entry["min_idle"], bool) or entry["min_idle"] < 0:
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}.min_idle must be an integer >= 0")
+        if entry["min_idle"] > entry["max_instances"]:
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}.min_idle ({entry['min_idle']}) must be at "
+                                                       f"most its max_instances ({entry['max_instances']})")
+        if (isinstance(entry["max_idle_s"], bool) or not isinstance(entry["max_idle_s"], (int, float))
+                or entry["max_idle_s"] <= 0):
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_idle_s must be a number > 0")
         entry["arch"] = class_arch(name, entry, settings, own_image)
         parsed[name] = entry
     settings["classes"] = parsed
@@ -269,6 +290,8 @@ class Instance:
     handed: bool = False  # its slot went to the scheduler (plan)
     created: bool = False  # the scheduler created its VM (create)
     surplus: bool = False  # a second launch for a job that already has one: never handed, never configured
+    warm: bool = False  # launched for no job, to wait for one (the class's min_idle)
+    handed_at: float | None = None  # when plan() handed its slot to the scheduler
     hello_at: float | None = None  # the first /host/hello
     configured_at: float | None = None  # its runner config was handed out
     exited_at: float | None = None
@@ -355,6 +378,7 @@ class Ec2SpotFleet:
         self.refused = {}  # job id -> when it may be confirmed again
         self.not_found = collections.Counter()  # job id -> GitHub reads in a row that found no such job
         self.surplus_by_job = collections.Counter()  # job id -> surplus launches while it is queued
+        self.confirming = set()  # job ids read back from GitHub for a warm instance (start_confirm), not answered yet
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
         self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
         self.counters = collections.Counter()
@@ -396,9 +420,15 @@ class Ec2SpotFleet:
 
     def user_data(self, instance_token, class_):
         """The instance's user data (text; the provider base64-encodes it). Default: the JSON the agent reads
-        (agent/agent.py): controller URL, token, class and the `agent` settings."""
+        (agent/agent.py): controller URL, token, class and the `agent` settings. A class with a warm pool
+        (min_idle) also gets a hello_deadline_s long enough for an idle wait of max_idle_s, then hello_timeout_s."""
+        agent = dict(self.settings["agent"])
+        cls = self.settings["classes"].get(class_) or {}
+        if cls.get("min_idle"):
+            agent["hello_deadline_s"] = max(agent.get("hello_deadline_s", AGENT_HELLO_DEADLINE_S),
+                                            cls["max_idle_s"] + self.settings["hello_timeout_s"])
         return json.dumps({"v": 1, "controller_url": self.settings["controller_url"], "token": instance_token,
-                           "class": class_, **self.settings["agent"]}, sort_keys=True)
+                           "class": class_, **agent}, sort_keys=True)
 
     def launch_request(self, job, class_, market):
         """The launch for `job` of `class_` in `market`: {"template": {LaunchTemplateId, SourceVersion},
@@ -445,17 +475,30 @@ class Ec2SpotFleet:
         ("exit_grace"); an adopted one whose runner GitHub has listed as not busy for hello_timeout_s
         ("adopted_idle"). A restored instance waits until its tags have been read back, and is never reaped for
         hello_timeout: its configured tag may have been lost, so a missing one does not prove it never had its
-        config (the scheduler retires a restored VM whose runner never comes online)."""
+        config (the scheduler retires a restored VM whose runner never comes online). An idle warm instance (not
+        handed yet): at once after a spot notice ("warm_interrupted"); hello_timeout_s after launch with no hello
+        ("hello_timeout"); its class's max_idle_s after launch ("warm_expired"). A handed warm instance's
+        hello_timeout_s counts from when it was handed."""
         if not instance.known:
             return "unknown"
         if not instance.synced:
             return None
         s = self.settings
+        if instance.warm and not instance.handed:
+            if instance.interrupted_at is not None:
+                return "warm_interrupted"
+            if instance.hello_at is None and now - instance.launched_at >= s["hello_timeout_s"]:
+                return "hello_timeout"
+            cls = s["classes"].get(instance.class_)
+            if cls is not None and now - instance.launched_at >= cls["max_idle_s"]:
+                return "warm_expired"
+            return None
         if (instance.adopted and instance.runner_idle_since is not None
                 and now - instance.runner_idle_since >= s["hello_timeout_s"]):
             return "adopted_idle"
+        since = instance.handed_at if instance.warm and instance.handed_at is not None else instance.launched_at
         if (instance.configured_at is None and not instance.restored
-                and now - instance.launched_at >= s["hello_timeout_s"]):
+                and now - since >= s["hello_timeout_s"]):
             return "hello_timeout"
         if instance.job_done_at is not None and now - instance.job_done_at >= s["exit_grace_s"]:
             return "exit_grace"
@@ -521,8 +564,20 @@ class Ec2SpotFleet:
     def active(self, class_):
         return [i for i in self.instances.values() if i.class_ == class_ and not i.gone]
 
-    def inflight(self, class_):
-        return sum(1 for launch in self.pending.values() if launch["class_"] == class_)
+    def inflight(self, class_, warm=None):
+        """Launches of `class_` not answered yet (only the warm ones, or only the others, when `warm` says)."""
+        return sum(1 for launch in self.pending.values()
+                   if launch["class_"] == class_ and (warm is None or launch["warm"] == warm))
+
+    def idle(self, class_):
+        """The class's warm instances that wait for a job: not handed, and no spot notice."""
+        return [i for i in self.active(class_)
+                if i.warm and not i.handed and not i.terminating and i.interrupted_at is None]
+
+    def needs_confirm(self, job):
+        """Whether `job` must be read back from GitHub (confirm) before an instance is launched or handed for it."""
+        return not (job is None or not self.settings["confirm_webhook_jobs"]
+                    or getattr(self.ctx.cfg, "polling", False) or job.id in self.confirmed or self.ctx.github is None)
 
     # ---------------------------------------------------------------- the contract
 
@@ -540,6 +595,7 @@ class Ec2SpotFleet:
             if reason:
                 self.counters[f"reaped_{reason}"] += 1
                 self.log("reap", instance=instance.id, reason=reason, job=instance.job_id)
+                instance.terminating = True  # now, so that this pass's plan() never hands it over
                 self.spawn(self.terminate_quietly(instance, reason))
         for table in (self.instances, self.strays):
             for instance_id, instance in list(table.items()):
@@ -561,6 +617,18 @@ class Ec2SpotFleet:
         if not self.template_sweeping and now >= self.next_template_sweep:
             self.template_sweeping = True
             self.spawn(self.sweep_templates())
+        self.top_up(now)
+
+    def top_up(self, now):
+        """Launch warm instances (for no job) until each class with a min_idle has that many idle or on the way,
+        within max_instances and outside the class's launch backoff."""
+        for class_, cls in self.settings["classes"].items():
+            if cls["min_idle"] <= 0 or now < self.backoff_until[class_]:
+                continue
+            short = cls["min_idle"] - len(self.idle(class_)) - self.inflight(class_, warm=True)
+            room = cls["max_instances"] - len(self.active(class_)) - self.inflight(class_)
+            for _ in range(min(short, room)):
+                self.start_launch(None, class_, warm=True)
 
     def release_moved(self, bound):
         """Forget an instance as the one serving the job it was launched for once its runner took another job:
@@ -591,12 +659,13 @@ class Ec2SpotFleet:
             if class_ not in self.settings["classes"] or count <= 0:
                 continue
             ready = sorted((i for i in self.active(class_)
-                            if not i.handed and not i.surplus and not i.terminating and i.known),
+                            if not i.handed and not i.surplus and not i.terminating and i.known and not i.warm),
                            key=lambda i: i.launched_at)
             for instance in ready[:count]:
-                instance.handed = True
-                creates.append((class_, self.name_of(instance)))
-            need = count - min(count, len(ready)) - self.inflight(class_)
+                self.hand(instance, creates)
+            remaining = count - min(count, len(ready))
+            remaining -= self.hand_warm(class_, remaining, jobs, queued[class_], now, creates)
+            need = remaining - self.inflight(class_)
             room = self.settings["classes"][class_]["max_instances"] - len(self.active(class_)) - self.inflight(class_)
             if need <= 0 or room <= 0 or now < self.backoff_until[class_]:
                 if need > 0 and room <= 0:
@@ -606,23 +675,80 @@ class Ec2SpotFleet:
                 for _ in range(min(need, room)):
                     self.start_launch(None, class_)
                 continue
-            covered = {launch["job_id"] for launch in self.pending.values()}
-            covered.update(job_id for job_id in self.by_job if self.serving(job_id) is not None)
-            candidates = sorted((job for job in queued[class_] if job.id not in covered and job.id not in self.refused
-                                 and self.surplus_by_job[job.id] < self.surplus_cap_per_job),
-                                key=lambda job: (job.queued_at or job.seen_at, job.id))
+            candidates = [job for job in self.unserved(queued[class_])
+                          if job.id not in self.confirming and self.surplus_by_job[job.id] < self.surplus_cap_per_job]
             for job in candidates[:min(need, room)]:
                 self.start_launch(job, class_)
         return creates
+
+    def hand(self, instance, creates, job=None):
+        instance.handed, instance.handed_at = True, self.clock()
+        if job is not None:
+            instance.job_id = job.id
+            self.by_job[job.id] = instance.id
+        creates.append((instance.class_, self.name_of(instance)))
+
+    def unserved(self, queued):
+        """`queued` jobs with no launch on the way, no instance serving them and no hold, oldest first."""
+        covered = {launch["job_id"] for launch in self.pending.values()}
+        covered.update(job_id for job_id in self.by_job if self.serving(job_id) is not None)
+        return sorted((job for job in queued if job.id not in covered and job.id not in self.refused),
+                      key=lambda job: (job.queued_at or job.seen_at, job.id))
+
+    def hand_warm(self, class_, wanted, jobs, queued, now, creates):
+        """Give up to `wanted` of the class's idle warm instances to its queued jobs, oldest job first, those that
+        have said hello first. Each goes to one job GitHub has confirmed, and then serves it as a launch for it
+        would; a job not confirmed yet is read back first (start_confirm), and keeps a warm instance meanwhile. With
+        no job view (jobs is None) they go to the demand as it is. How many slots that covers."""
+        warm = sorted(self.idle(class_), key=lambda i: (i.hello_at is None, i.launched_at))
+        if not warm or wanted <= 0:
+            return 0
+        if jobs is None:
+            for instance in warm[:wanted]:
+                self.hand(instance, creates)
+                self.counters["warm_handed"] += 1
+            return min(wanted, len(warm))
+        covered = 0
+        for job in self.unserved(queued):
+            if covered >= wanted or not warm:
+                break
+            if self.needs_confirm(job):
+                self.start_confirm(job, class_)
+                warm.pop()  # kept for the job until GitHub answers
+            else:
+                instance = warm.pop(0)
+                self.hand(instance, creates, job)
+                self.counters["warm_handed"] += 1
+                self.log("warm_handed", instance=instance.id, kind=class_, job=job.id,
+                         idle_s=round(now - instance.launched_at, 1))
+            covered += 1
+        return covered
+
+    def start_confirm(self, job, class_):
+        """Read `job` back from GitHub (confirm) once, so that a warm instance can be handed to it."""
+        if job.id in self.confirming:
+            return
+        self.confirming.add(job.id)
+
+        async def run():
+            try:
+                await self.confirm(job, class_)
+            finally:
+                self.confirming.discard(job.id)
+
+        self.spawn(run())
 
     def live(self, kind):
         return (kind in self.settings["classes"] and self.healthy(self.clock())[0]
                 and self.clock() >= self.backoff_until[kind] and self.settings["classes"][kind]["max_instances"] > 0)
 
     def headroom(self, kind, tools=False):
+        """Starts the class can make now: room for launches, plus its warm instances, idle or on the way, which
+        wait for a job rather than serve one."""
         if not self.live(kind) or (tools and not self.settings["classes"][kind]["tools"]):
             return 0
-        return max(0, self.settings["classes"][kind]["max_instances"] - len(self.active(kind)) - self.inflight(kind))
+        return max(0, self.settings["classes"][kind]["max_instances"] - len(self.active(kind)) - self.inflight(kind)
+                   + len(self.idle(kind)) + self.inflight(kind, warm=True))
 
     def remaining_headroom(self, kind, reserved, oldest):
         return max(0, self.headroom(kind) - sum(reserved.values()))
@@ -658,8 +784,10 @@ class Ec2SpotFleet:
         healthy, reason = self.healthy(now)
         classes = {}
         for class_ in self.settings["classes"]:
+            min_idle = self.settings["classes"][class_]["min_idle"]
             classes[class_] = {"instances": len(self.active(class_)), "launching": self.inflight(class_),
                                "max_instances": self.settings["classes"][class_]["max_instances"],
+                               **({"min_idle": min_idle, "idle": len(self.idle(class_))} if min_idle else {}),
                                **({"backoff_s": round(self.backoff_until[class_] - now, 1)}
                                   if self.backoff_until[class_] > now else {})}
         return {
@@ -680,11 +808,13 @@ class Ec2SpotFleet:
 
     # ------------------------------------------------------------------ launch
 
-    def start_launch(self, job, class_):
+    def start_launch(self, job, class_, warm=False):
+        """Launch one instance for `job` (None: for the demand), or a warm one for no job (`warm`)."""
         token = secrets.token_urlsafe(32)
         token_hash = digest(token)
-        self.pending[token_hash] = {"class_": class_, "job_id": None if job is None else job.id, "at": self.clock()}
-        self.spawn(self.launch(job, class_, token, token_hash))
+        self.pending[token_hash] = {"class_": class_, "job_id": None if job is None else job.id, "at": self.clock(),
+                                    "warm": warm}
+        self.spawn(self.launch(job, class_, token, token_hash, warm=warm))
 
     async def confirm(self, job, class_):
         """Whether `job` may have an instance: in webhook mode with confirm_webhook_jobs (the default), GitHub's
@@ -692,12 +822,9 @@ class Ec2SpotFleet:
         launch_backoff_s; an API error holds it too, without counting it refused. A job GitHub does not know yet
         (its API lags the webhook) is held only for the next delay of confirm_recheck_s and read again; it is
         refused once every one of those reads found nothing."""
-        if (job is None or not self.settings["confirm_webhook_jobs"] or getattr(self.ctx.cfg, "polling", False)
-                or job.id in self.confirmed):
+        if not self.needs_confirm(job):
             return True
         github = self.ctx.github
-        if github is None:
-            return True
         hold = self.clock() + self.settings["launch_backoff_s"]
         try:
             record = await self.blocking(github.job, job.id)
@@ -730,8 +857,9 @@ class Ec2SpotFleet:
         self.confirmed.add(job.id)
         return True
 
-    async def launch(self, job, class_, token, token_hash):
-        """One instance for `job` of `class_`. Every request is built by the hooks on the loop, then sent."""
+    async def launch(self, job, class_, token, token_hash, warm=False):
+        """One instance for `job` of `class_` (a warm one: `job` is None). Every request is built by the hooks on
+        the loop, then sent."""
         try:
             if not await self.confirm(job, class_):
                 return
@@ -741,7 +869,7 @@ class Ec2SpotFleet:
                 requests.append((ON_DEMAND, self.launch_request(job, class_, ON_DEMAND)))
             user_data = base64.b64encode(self.user_data(token, class_).encode()).decode()
             try:
-                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash)
+                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash, warm)
             except aws.AwsError as error:
                 self.launch_failed(class_, error)
                 return
@@ -751,17 +879,17 @@ class Ec2SpotFleet:
                 self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
                 self.last_error = {"code": "capacity", "detail": f"no capacity for {class_} in any market",
                                    "at": self.clock(), "where": "launch"}
-                self.log("capacity_miss", kind=class_, job=self.job_key(job))
+                self.log("capacity_miss", kind=class_, job=self.job_key(job), warm=warm)
                 return
-            self.launched(job, class_, token_hash, *result)
+            self.launched(job, class_, token_hash, *result, warm=warm)
         finally:
             self.pending.pop(token_hash, None)
 
-    def send_launch(self, requests, user_data, class_, token_hash):
+    def send_launch(self, requests, user_data, class_, token_hash, warm=False):
         """On the worker thread: each (market, request) in turn until one gives an instance. (instance id,
         market, instance type), or None when every market answered only capacity errors."""
         for market, request in requests:
-            result = self.create_fleet(request, user_data, class_, market, token_hash)
+            result = self.create_fleet(request, user_data, class_, market, token_hash, warm)
             if result["instances"]:
                 first, *extra = result["instances"]
                 if extra:  # one instance was asked for; never keep more
@@ -773,7 +901,7 @@ class Ec2SpotFleet:
                                    "; ".join(error["message"] for error in result["errors"])[:300], 200)
         return None
 
-    def create_fleet(self, request, user_data, class_, market, token_hash):
+    def create_fleet(self, request, user_data, class_, market, token_hash, warm=False):
         template = request["template"]
         data = {**request.get("template_data", {}), "UserData": user_data}
         self.used_templates.add(template["LaunchTemplateId"])
@@ -787,7 +915,7 @@ class Ec2SpotFleet:
             for config in fleet.get("LaunchTemplateConfigs") or []:
                 config["LaunchTemplateSpecification"] = spec
             required = {TAG_DEPLOYMENT: self.settings["deployment"], TAG_CLASS: class_, TAG_MARKET: market,
-                        TAG_TOKEN: token_hash}
+                        TAG_TOKEN: token_hash, **({TAG_WARM: "true"} if warm else {})}
             specs = fleet.setdefault("TagSpecification", [])
             if not any(item.get("ResourceType") == "instance" for item in specs):
                 specs.append({"ResourceType": "instance", "Tag": []})
@@ -816,12 +944,14 @@ class Ec2SpotFleet:
         self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
         self.note_error("launch", error)
 
-    def launched(self, job, class_, token_hash, instance_id, market, instance_type):
+    def launched(self, job, class_, token_hash, instance_id, market, instance_type, warm=False):
         self.failure_streak = self.capacity_streak = 0
         self.counters[f"launched_{market}"] += 1
+        if warm:
+            self.counters["launched_warm"] += 1
         job_id = None if job is None else job.id
         instance = Instance(id=instance_id, class_=class_, job_id=job_id, launched_at=self.clock(), market=market,
-                            token_hash=token_hash, instance_type=instance_type)
+                            token_hash=token_hash, instance_type=instance_type, warm=warm)
         if job_id is not None:
             self.release_moved(self.bound(self.jobs()))  # the same view of "serves the job" as plan()
         if job_id is not None and self.serving(job_id) is not None:
@@ -837,7 +967,7 @@ class Ec2SpotFleet:
         self.instances[instance_id] = instance
         self.ctx.providers[self.name_of(instance)] = Machine(self, instance)
         self.log("launched", instance=instance_id, kind=class_, job=self.job_key(job), market=market,
-                 type=instance_type, surplus=instance.surplus)
+                 type=instance_type, surplus=instance.surplus, **({"warm": True} if warm else {}))
 
     # -------------------------------------------------------------- terminate
 
@@ -1167,7 +1297,8 @@ class Ec2SpotFleet:
         self.counters["interrupts"] += 1
         self.log("interrupt", **record)
         self.tag(instance, {TAG_INTERRUPTED: str(int(now))})
-        if self.ctx.interrupted is not None:
+        idle_warm = instance.warm and not instance.handed  # no job on it: the reaper takes it, nothing to re-run
+        if self.ctx.interrupted is not None and not idle_warm:
             try:
                 self.ctx.interrupted(dict(record))  # the scheduler's reclaim retry (reclaim_retry.py)
             except Exception as error:  # noqa: BLE001 - the notice is recorded here whatever the scheduler does

@@ -995,6 +995,175 @@ class ArchTests(FleetCase):
         self.assertNotIn("arch", json.dumps(self.fleet.launch_request(job(1), KIND, provider.SPOT)))
 
 
+class WarmPoolTests(FleetCase):
+    """A class's min_idle: instances launched ahead of demand, each with its class's own image and instance types,
+    handed to a queued job GitHub confirmed, refilled, and recycled when idle too long."""
+
+    def warm(self, **classes):
+        raw = settings(self.ec2.url)
+        for name, extra in classes.items():
+            raw["classes"][name] = {**raw["classes"][name], **extra}
+        self.fleet = self.make(ctx=self.context(settings=raw))
+        return self.fleet
+
+    def user_data(self, instance_id):
+        tag = self.ec2.instances[instance_id]["tags"][TAG_TOKEN]
+        for params in self.ec2.params("CreateLaunchTemplateVersion"):
+            data = json.loads(base64.b64decode(params["LaunchTemplateData.UserData"]))
+            if provider.digest(data["token"]) == tag:
+                return data
+        raise AssertionError(instance_id)
+
+    async def test_without_min_idle_nothing_launches_ahead_of_demand(self):
+        for _ in range(3):
+            await self.tick()
+            self.clock.advance(60)
+        self.assertEqual(self.ec2.params("CreateFleet"), [])
+        self.assertNotIn("idle", self.fleet.health()["classes"][KIND])
+        self.assertNotIn("hello_deadline_s", json.loads(self.fleet.user_data("t", KIND)))
+
+    async def test_an_x86_class_and_an_arm64_class_keep_warm_instances_of_their_own_image_and_types(self):
+        x86, arm = ArchTests.X86_IMAGE, ArchTests.ARM_IMAGE
+        self.ec2.add_image(x86)
+        self.ec2.add_image(arm, name="ubuntu-noble-24.04-arm64-server", architecture="arm64")
+        raw = settings(self.ec2.url, image_id=x86, classes={
+            KIND: {"max_instances": 3, "min_idle": 2, "instance_types": ArchTests.X86_TYPES},
+            OTHER: {"max_instances": 2, "min_idle": 1, "instance_types": ArchTests.ARM_TYPES, "image_id": arm,
+                    "arch": "arm64"}})
+        self.fleet = self.make(ctx=self.context(settings=raw))
+        await self.tick()
+        warm = {item["tags"][TAG_CLASS]: [] for item in self.ec2.instances.values()}
+        for instance_id, item in self.ec2.instances.items():
+            self.assertEqual((item["tags"][provider.TAG_WARM], item["tags"][TAG_JOB]), ("true", "demand"))
+            warm[item["tags"][TAG_CLASS]].append((item["image_id"], item["type"]))
+            self.assertEqual(self.user_data(instance_id)["hello_deadline_s"], 1800 + 600)
+        self.assertEqual(warm, {KIND: [(x86, ArchTests.X86_TYPES[0])] * 2, OTHER: [(arm, ArchTests.ARM_TYPES[0])]})
+        self.assertEqual(self.fleet.counters["launched_warm"], 3)
+        self.assertEqual(self.fleet.counters["launch_failures"], 0)
+        # An arm64 job takes the arm64 warm instance, never an x86 one, and the arm64 pool is refilled.
+        [arm_warm] = [i for i in self.fleet.instances.values() if i.class_ == OTHER]
+        self.queue(7, kind=OTHER, labels=OTHER_LABELS)
+        self.assertEqual(await self.plan({OTHER: 1}), [])  # GitHub is asked about the job first
+        self.assertEqual(await self.plan({OTHER: 1}), [(OTHER, f"{PROVIDER}:{arm_warm.id}")])
+        self.assertEqual(self.fleet.by_job, {7: arm_warm.id})
+        await self.tick()
+        refill = [item for item in self.ec2.instances.values() if item["tags"][TAG_CLASS] == OTHER]
+        self.assertEqual([(item["image_id"], item["type"]) for item in refill], [(arm, ArchTests.ARM_TYPES[0])] * 2)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 4)  # the arm64 refill only; the x86 pool is full
+
+    async def test_a_confirmed_job_takes_a_warm_instance_instead_of_a_launch_and_the_pool_refills(self):
+        self.warm(**{KIND: {"min_idle": 1}})
+        await self.tick()
+        [warm_id] = self.ec2.instances
+        token = self.token(warm_id)
+        self.assertEqual(self.fleet.health()["classes"][KIND]["idle"], 1)
+        self.assertEqual(self.fleet.headroom(KIND), 2)  # max_instances 2: the warm one waits for a job
+        self.clock.advance(1000)  # idle, polling: never reaped for hello_timeout_s while it waits
+        self.assertEqual(await self.call("/host/hello", warm_id, token), (202, {"retry_after_s": 3}))
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.queue(1)
+        self.assertEqual(await self.plan({KIND: 1}), [])
+        self.assertEqual((self.gh.reads, len(self.ec2.params("CreateFleet"))), ([1], 1))  # read back, no launch
+        [(_, name)] = await self.plan({KIND: 1})
+        self.assertEqual(name, f"{PROVIDER}:{warm_id}")
+        self.assertEqual((self.fleet.by_job, self.fleet.counters["warm_handed"]), ({1: warm_id}, 1))
+        await self.hand_over(name, "jit-1")
+        self.assertEqual((await self.call("/host/hello", warm_id, token))[0], 200)
+        await self.plan({KIND: 1})  # job 1 is served: nothing launched for it
+        await self.tick()  # the pool's replacement
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 2)
+        [refill] = [i for i in self.ec2.instances if i != warm_id]
+        self.assertTrue(self.fleet.instances[refill].warm)
+        self.assertEqual(self.fleet.headroom(KIND), 1)
+
+    async def test_a_handed_warm_instance_has_hello_timeout_s_from_when_it_was_handed(self):
+        self.warm(**{KIND: {"min_idle": 1}})
+        await self.tick()
+        [warm_id] = self.ec2.instances
+        await self.call("/host/hello", warm_id, self.token(warm_id))
+        self.clock.advance(1000)
+        self.queue(1)
+        await self.plan({KIND: 1})
+        await self.plan({KIND: 1})
+        self.assertTrue(self.fleet.instances[warm_id].handed)
+        self.clock.advance(599)
+        await self.tick()
+        self.assertNotIn({"InstanceId.1": warm_id}, self.ec2.params("TerminateInstances"))
+        self.clock.advance(1)
+        await self.tick()
+        self.assertIn({"InstanceId.1": warm_id}, self.ec2.params("TerminateInstances"))
+        self.assertEqual(self.fleet.counters["reaped_hello_timeout"], 1)
+
+    async def test_a_job_github_does_not_confirm_never_gets_a_warm_instance(self):
+        self.warm(**{KIND: {"min_idle": 1}})
+        await self.tick()
+        [warm_id] = self.ec2.instances
+        self.jobs[9] = job(9)  # a forged webhook: the API answers 404
+        for _ in range(8):  # every recheck (1, 2, 4, 8 s), then refused
+            await self.tick()
+            self.assertEqual(await self.plan({KIND: 1}), [])
+            self.clock.advance(8)
+        self.assertEqual((self.gh.reads, self.fleet.counters["confirm_refused"]), ([9] * 5, 1))
+        self.assertFalse(self.fleet.instances[warm_id].handed)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+
+    async def test_an_idle_warm_instance_is_recycled_after_max_idle_s_or_a_spot_notice_and_replaced(self):
+        notices = []
+        self.fleet = self.make(ctx=self.context(settings=settings(self.ec2.url, classes={
+            **settings("")["classes"], KIND: {**settings("")["classes"][KIND], "min_idle": 1, "max_idle_s": 900}}),
+            interrupted=notices.append))
+        await self.tick()
+        [first] = self.ec2.instances
+        await self.call("/host/hello", first, self.token(first))
+        self.clock.advance(899)
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.clock.advance(1)
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.ec2.params("TerminateInstances"), [{"InstanceId.1": first}])
+        self.assertEqual(self.fleet.counters["reaped_warm_expired"], 1)
+        [second] = [i for i in self.ec2.instances if i != first]
+        # A spot notice on an idle one: no job to re-run, so the scheduler is not told; it is replaced at once.
+        self.assertEqual(await self.call("/host/interrupt", second, self.token(second), action="terminate"),
+                         (200, {"recorded": True}))
+        self.assertEqual(notices, [])
+        await self.tick()
+        await self.tick()
+        self.assertIn({"InstanceId.1": second}, self.ec2.params("TerminateInstances"))
+        self.assertEqual(self.fleet.counters["reaped_warm_interrupted"], 1)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 3)
+        # One that never says hello is a hung boot: hello_timeout_s after launch.
+        [third] = [i for i in self.ec2.instances if i not in (first, second)]
+        self.clock.advance(600)
+        await self.tick()
+        self.assertIn({"InstanceId.1": third}, self.ec2.params("TerminateInstances"))
+
+    async def test_a_warm_instance_reaped_in_a_pass_is_not_handed_over_in_the_same_pass(self):
+        self.warm(**{KIND: {"min_idle": 1}})
+        await self.tick()
+        [first] = self.ec2.instances
+        await self.call("/host/hello", first, self.token(first))
+        self.queue(1)
+        self.fleet.confirmed.add(1)
+        self.clock.advance(1800)
+        self.fleet.tick(self.clock())  # reaps it (warm_expired), as the scheduler's step does before planning
+        self.assertEqual(self.fleet.plan({KIND: 1}, {}, {}), [])
+        await self.fleet.settle()
+        self.assertEqual(self.ec2.params("TerminateInstances"), [{"InstanceId.1": first}])
+        [second] = [i for i in self.ec2.instances if i != first]
+        self.assertEqual(await self.plan({KIND: 1}), [(KIND, f"{PROVIDER}:{second}")])  # the refill takes the job
+
+    async def test_min_idle_and_max_idle_s_are_checked(self):
+        for extra in ({"min_idle": -1}, {"min_idle": 3}, {"min_idle": True}, {"min_idle": 1, "max_idle_s": 0}):
+            with self.subTest(extra), self.assertRaises(provider.SettingsError) as caught:
+                raw = settings(self.ec2.url)
+                raw["classes"][KIND] = {**raw["classes"][KIND], **extra}  # max_instances 2
+                provider.parse_settings(raw, REGISTRY.of_provider(PROVIDER))
+            self.assertEqual(caught.exception.code, "ec2_invalid_setting")
+
+
 class OverrideTests(FleetCase):
     async def test_a_subclass_loaded_from_another_directory_changes_tags_and_market(self):
         with tempfile.TemporaryDirectory(prefix="spot-plugin-") as directory:
@@ -1118,6 +1287,32 @@ class SchedulerTests(providers_test.PluginCase):
             await self.settle(passes=1)
         self.assertEqual(self.fleet.counters["confirm_refused"], 1)
         self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+
+    async def test_a_webhook_job_runs_on_a_warm_instance_launched_before_it(self):
+        self.raw["providers"]["plugins"][0]["settings"]["classes"][KIND]["min_idle"] = 1
+        self.sched = self.make()
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+        await self.settle()
+        [warm_id] = self.ec2.instances
+        self.assertEqual(self.sched.vms, [])  # waiting for a job, not a runner yet
+        self.assertEqual(self.fleet.health()["classes"][KIND]["idle"], 1)
+        self.assertEqual(self.sched.status()["remote"]["classes"][KIND]["headroom"], 2)
+        self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS}
+        self.sched.on_webhook("workflow_job", payload(1, "queued", labels=LABELS))
+        await self.settle()
+        [vm] = self.sched.vms
+        self.assertEqual((vm.provider, vm.id, vm.state), (f"{PROVIDER}:{warm_id}", warm_id, "assigned"))
+        token = json.loads(base64.b64decode(
+            self.ec2.params("CreateLaunchTemplateVersion")[0]["LaunchTemplateData.UserData"]))["token"]
+        server = self.listen(**self.sched.listener_options())
+        hello = json.dumps({"instance": warm_id}).encode()
+        code, answer = await asyncio.to_thread(providers_test.post, server, "/host/hello", hello, f"Bearer {token}")
+        self.assertEqual((code, answer["jitconfig"]), (200, "jit-" + vm.runner_name))
+        # No launch for the job itself; one for the pool's replacement.
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 2)
+        self.assertEqual([item["tags"].get(provider.TAG_WARM) for item in self.ec2.instances.values()],
+                         ["true", "true"])
 
     async def test_a_fresh_controller_with_no_state_leaves_a_running_job_to_finish(self):
         self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS}

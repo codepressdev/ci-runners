@@ -222,6 +222,18 @@
             "additionalProperties": { "type": "string" },
             "default": {},
             "description": "Extra tags on this class's instances."
+          },
+          "min_idle": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "The warm pool: this many of the class's instances are kept launched ahead of demand, booted and waiting for a job, each with the class's own image and instance types. A queued job GitHub has confirmed takes one in place of a launch of its own, and a replacement is launched. They count towards max_instances (min_idle may not exceed it), and cost while they wait. 0: no warm pool."
+          },
+          "max_idle_s": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 1800,
+            "description": "A warm instance that no job has taken this long after its launch is terminated, and replaced while min_idle asks for it. It also lengthens the agent's hello_deadline_s for a class with a warm pool to at least max_idle_s + hello_timeout_s."
           }
         }
       }

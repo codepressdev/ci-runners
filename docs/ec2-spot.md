@@ -25,7 +25,8 @@ On every tick the reaper terminates:
 - an instance still running `exit_grace_s` after its job ended;
 - an instance tagged for this deployment that the provider neither launched nor re-adopted, unless it is running a job (see Replacing the controller);
 - an adopted instance whose runner GitHub has listed as idle (registered, not busy) for `hello_timeout_s`;
-- an instance found stopped.
+- an instance found stopped;
+- an idle warm instance `max_idle_s` after its launch, or at once after a spot notice (see Warm pool).
 
 Every `template_sweep_s` it also deletes this deployment's per-launch launch template versions that are older than `template_version_max_age_s` (see Launch template). Each one holds an instance token in its user data. It is normally deleted as soon as its launch is answered; the sweep catches the ones a failed delete or a controller that stopped between create and delete left behind.
 
@@ -117,6 +118,29 @@ A class without `image_id` or `arch` uses the top-level ones, and the top-level 
 A config that sets no `arch` loads and launches as before. A class sized by `vcpus` gets instance types of its image's architecture from EC2.
 
 Like every plugin class, these classes serve only trusted jobs of the primary repository, and only while the repository refuses fork pull request workflows (see `untrusted_hold` and `remote_starts_allowed` in `linux/scheduler.py`).
+
+### Warm pool
+
+By default every job waits for its own instance to boot. A class's `min_idle` keeps that many of its instances launched ahead of demand, booted and waiting for a job, so a job starts without waiting for a boot:
+
+```json
+"classes": {
+  "spot-4": {"max_instances": 20, "min_idle": 2, "max_idle_s": 1800, "instance_types": ["m8a.xlarge", "m7a.xlarge"]},
+  "spot-arm-4": {"arch": "arm64", "image_id": "ami-0fedcba9876543210", "min_idle": 1, "instance_types": ["m8g.xlarge", "m7g.xlarge"]}
+}
+```
+
+- **Off by default.** `min_idle` is 0, and a class without it launches only for queued jobs, as before.
+- **Its class's own image and types.** A warm instance is launched like any other of its class, through the same hooks (`launch_request` with `job` None), so an arm64 class's warm instances run its arm64 image on its Graviton types, and an x86_64 class's run its own. It carries the tag `ci-runners:warm` (`true`) and `ci-runners:job` `demand`.
+- **Waiting.** Its agent boots and polls `/host/hello`, which answers 202 until a job takes it. For a class with `min_idle`, the user data raises the agent's `hello_deadline_s` to at least `max_idle_s + hello_timeout_s`, so the agent does not give up while it waits.
+- **Taken by a confirmed job.** When a trusted job of the class is queued, the provider hands it a warm instance in place of a launch of its own: those that have said hello first, then the oldest. In webhook mode the job is read back from GitHub first, as for a launch (`confirm_webhook_jobs`). A job GitHub does not confirm never gets one, and while the read is on its way no instance is launched for the job either. The warm instance then serves that job as an instance launched for it would (it may take another job of the same labels; see How a job runs). Its `hello_timeout_s` counts from when it was handed over.
+- **Refilled.** On every tick the provider launches warm instances until the class has `min_idle` idle or on the way, within `max_instances` and outside the class's launch backoff. Warm instances count towards `max_instances`. `min_idle` may not exceed it. Spot or on-demand is chosen as for any launch (`market_for(None)`: spot, falling back to on-demand).
+- **Recycled.** An idle warm instance is terminated `max_idle_s` (1800) after its launch (`reaped_warm_expired`) and replaced, so the pool never runs an image for long after you change it, and a lost agent costs no more than that. One that has not said hello `hello_timeout_s` after its launch is a hung boot (`reaped_hello_timeout`). On a spot notice an idle one is terminated at once (`reaped_warm_interrupted`); no job ran on it, so the scheduler's reclaim retry is not told.
+- **Headroom.** `headroom()`, which `/place` and `/status.json` read, counts idle warm instances and warm launches on the way as starts the class can make now.
+- **Cost.** Warm instances cost while they wait, whatever the demand: `min_idle` × the instance price, around the clock, while the controller runs. They get a runner only when the scheduler plans for a trusted job, so while the repository may run fork pull request workflows they wait unused. Set `min_idle` back to 0 to stop launching them; those already up are recycled within `max_idle_s`.
+- **Controller replacement.** A new controller takes the previous one's idle warm instances for strays and terminates them (they have no runner config), then launches its own.
+
+`health()` shows `min_idle` and `idle` for each class that has a warm pool, and the counters `launched_warm`, `warm_handed`, `reaped_warm_expired` and `reaped_warm_interrupted`. The journal logs `ec2_warm_handed` (instance, class, job, `idle_s`).
 
 ## Re-running jobs lost to a reclaim
 
@@ -401,16 +425,16 @@ The credentials that run `build_ami.py` (an operator's, or a CI job's role) need
 
 A deployment changes the provider's behavior from its own repository by subclassing `Ec2SpotFleet` and naming its own module in config. These methods are a stable, public contract. Every launch and every reap goes through them, and no other code path bypasses them:
 
-| Hook                                  | Called                                                     | Default                                                                                                           |
-| ------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `market_for(job)`                     | once per launch                                            | `"on-demand"` for a job the scheduler marks as a retry (`job.retry`), `"spot"` otherwise                          |
-| `launch_request(job, class_, market)` | per launch, and again with `"on-demand"` for the fallback  | the template, `LaunchTemplateData` additions and `CreateFleet` parameters built from settings (see its docstring) |
-| `instance_tags(job, class_)`          | by the default `launch_request`                            | settings `tags`, the class's `tags`, `Name`, and the deployment, class and job tags                               |
-| `user_data(instance_token, class_)`   | once per launch                                            | the JSON the agent reads: `controller_url`, `token`, `class` and the `agent` settings                             |
-| `on_interrupt(instance, job)`         | on each instance's first spot notice, after it is recorded | nothing                                                                                                           |
-| `reap_policy(instance, now)`          | every tick, for every instance and every stray             | `"unknown"` for a stray, `"hello_timeout"`, `"exit_grace"`, `"adopted_idle"`, else `None` (keep)                  |
+| Hook                                  | Called                                                     | Default                                                                                                                                  |
+| ------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `market_for(job)`                     | once per launch                                            | `"on-demand"` for a job the scheduler marks as a retry (`job.retry`), `"spot"` otherwise                                                 |
+| `launch_request(job, class_, market)` | per launch, and again with `"on-demand"` for the fallback  | the template, `LaunchTemplateData` additions and `CreateFleet` parameters built from settings (see its docstring)                        |
+| `instance_tags(job, class_)`          | by the default `launch_request`                            | settings `tags`, the class's `tags`, `Name`, and the deployment, class and job tags                                                      |
+| `user_data(instance_token, class_)`   | once per launch                                            | the JSON the agent reads: `controller_url`, `token`, `class` and the `agent` settings (see Warm pool)                                    |
+| `on_interrupt(instance, job)`         | on each instance's first spot notice, after it is recorded | nothing                                                                                                                                  |
+| `reap_policy(instance, now)`          | every tick, for every instance and every stray             | `"unknown"` for a stray, `"hello_timeout"`, `"exit_grace"`, `"adopted_idle"`, `"warm_expired"`, `"warm_interrupted"`, else `None` (keep) |
 
-`job` is the scheduler's `Job` (`id`, `kind`, `run_id`, `run_attempt`, `name`, `status`, ...). `instance` is a `provider.Instance` (`id`, `class_`, `job_id`, `market`, `launched_at`, `configured_at`, `job_done_at`, `interrupted_at`, `known`, `adopted`, ...). The provider always adds its own tags after `instance_tags` (`ci-runners:deployment`, `ci-runners:class`, `ci-runners:market`, `ci-runners:token-sha256`), because the reaper and a restart depend on them. It also always adds the user data and the per-launch template version to the request.
+`job` is the scheduler's `Job` (`id`, `kind`, `run_id`, `run_attempt`, `name`, `status`, ...). `instance` is a `provider.Instance` (`id`, `class_`, `job_id`, `market`, `launched_at`, `configured_at`, `job_done_at`, `interrupted_at`, `known`, `adopted`, `warm`, `handed_at`, ...). A warm launch calls `market_for`, `launch_request` and `instance_tags` with `job` None. The provider always adds its own tags after `instance_tags` (`ci-runners:deployment`, `ci-runners:class`, `ci-runners:market`, `ci-runners:token-sha256`), because the reaper and a restart depend on them. It also always adds the user data and the per-launch template version to the request.
 
 An example, kept in the deployment's own repository as `/opt/acme-ci/acme_spot.py`:
 
@@ -452,19 +476,19 @@ def create(ctx):
 | `launch_failures` | `failure_threshold` launches in a row failed (an AWS error other than capacity) |
 | `capacity_miss`   | `failure_threshold` launches in a row found no capacity in any market           |
 
-It also reports per-class instance counts, strays, adopted instances, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `adopted`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
+It also reports per-class instance counts, strays, adopted instances, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `adopted`, `launched_warm`, `warm_handed`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
 
 ## Security model
 
 - **Runner config, once, to its own instance.** Each instance has a random 256-bit token in its user data. `/host/hello` answers only that token, compared in constant time against the SHA-256 the controller keeps, and it hands out the runner config only once. A wrong token, a second hello, or an instance with no runner (such as a duplicate launch) gets 403.
 - **Jobs cannot read the token or act as the instance.** The agent rejects the job user's packets to the metadata service (an iptables owner match) before it asks for the runner config. The launch template's hop limit of 1 keeps containers out too. The runner role has no permissions. A job whose user is in the `docker` group is effectively root on its instance: it could read the token, but by then the runner config has already been handed out. The token can then only report its own instance's interrupt or exit early, and the instance is single use.
 - **The controller can touch only its own instances.** Its policy launches only instances carrying the deployment tag, and terminates and tags only instances that carry it. The reaper's scope is the same tag.
-- **Forged demand launches nothing.** In webhook mode every job is read back from GitHub before its launch (`confirm_webhook_jobs`). Untrusted jobs (a fork's) never start an instance; that is the scheduler's rule for every plugin class.
+- **Forged demand launches nothing.** In webhook mode every job is read back from GitHub before its launch, or before a warm instance is handed to it (`confirm_webhook_jobs`). Untrusted jobs (a fork's) never start an instance; that is the scheduler's rule for every plugin class.
 - **Nothing is exposed.** The listener stays on `127.0.0.1`. The private proxy forwards only the three `/host/*` paths, and only the runners' security group can reach it.
 - **Strays are cleaned up.** An instance with the deployment's tag that the controller does not know (after a crash, say) is terminated, unless it had its runner config or GitHub lists its runner busy: then it runs its job to the end and is terminated after (see Replacing the controller), and a hung boot is terminated after `hello_timeout_s`. A per-launch template version, which holds an instance token, is deleted as soon as its launch is answered, and the sweep removes any left behind.
 
 ## Limits
 
-- No warm pool: every job waits for an instance to boot.
+- Without a warm pool (`min_idle`), every job waits for an instance to boot. The warm pool is a fixed size per class; it does not follow the time of day or the queue.
 - A job lost to a reclaim is re-run, not moved: the new attempt starts from the beginning on a new instance.
 - One provider plugin per scheduler (`providers.MAX_PLUGINS`).
