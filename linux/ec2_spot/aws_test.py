@@ -115,6 +115,23 @@ class Ec2ClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "credentials")
 
 
+class InstanceArchTests(unittest.TestCase):
+    def test_graviton_families_are_arm64_and_the_rest_x86_64_and_an_unknown_one_is_none(self):
+        table = {
+            aws.ARM64: ["m8g", "m7g", "c8g", "c7g", "g5g", "c7gn", "m7gd", "im4gn", "is4gen", "r8gd", "t4g", "x2gd",
+                        "hpc7g", "a1"],
+            aws.X86_64: ["m8a", "m7a", "m6a", "c7a", "c7i", "m7i", "m7i-flex", "g5", "g4dn", "gr6", "inf2", "trn1n",
+                         "p5en", "r7iz", "x2iedn", "u7i-12tb"],
+            None: ["mac1", "mac2", "mac2-m2pro", "q7g", "m", "", "m8g_large", "u-6tb1"],
+        }
+        for arch, families in table.items():
+            for family in families:
+                with self.subTest(family):
+                    self.assertEqual(aws.instance_arch(family + ".xlarge"), arch)
+        self.assertEqual(aws.instance_arch("m8g.metal-24xl"), aws.ARM64)
+        self.assertEqual(aws.instance_arch("m8g"), aws.ARM64)  # a family alone reads the same
+
+
 class FakeImds:
     """An IMDSv2 opener: a session token from PUT, then role credentials that expire at `expires`."""
 

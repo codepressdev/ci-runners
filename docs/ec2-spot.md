@@ -92,6 +92,30 @@ The scheduler runs on a controller: any small Linux instance in the same VPC as 
 
 `linux/install-scheduler.sh` installs `ec2_spot`'s runtime modules beside the scheduler (`<root>/sched/bin/ec2_spot/`), so the entry needs no `path`, and an override module (see Override hooks) imports `ec2_spot.provider` from there too. `settings.schema.json` documents every setting. `settings.classes` must name exactly the classes of this provider. A class names either `instance_types` or `vcpus` (and optionally `memory_mib`) for attribute-based selection. `192.0.2.10` here stands for the controller's private address.
 
+### arm64 (AWS Graviton) classes
+
+A deployment can run arm64 classes next to its x86_64 ones. Graviton spot capacity often costs less per size, and each vCPU is a full core. Build an arm64 image (`build_ami.py --arch arm64`, see Building the image), then give each arm64 class its own `image_id` and `"arch": "arm64"`:
+
+```json
+"classes": {
+  "spot-4": {"instance_types": ["m8a.xlarge", "m7a.xlarge", "m6a.xlarge"]},
+  "spot-arm-4": {
+    "arch": "arm64",
+    "image_id": "ami-0fedcba9876543210",
+    "instance_types": ["m8g.xlarge", "m7g.xlarge", "c8g.xlarge", "c7g.xlarge"]
+  }
+}
+```
+
+A class without `image_id` or `arch` uses the top-level ones, and the top-level `arch` defaults to x86_64. Each job launches with its class's image and instance types. Give an arm64 class `labels` of its own (for example `arm64` in place of `x64`), so that only jobs built for arm64 ask for it. When the settings load, the provider checks every class's `instance_types` by family name: a `g` after the generation number is Graviton (`m8g`, `c7gn`, `m7gd`, `im4gn`, `g5g`, ...), and every other family of a known series is x86_64 (`m8a`, `m7a`, `m6a`, `c7a`, `c7i`, `m7i`, `g5`, `inf2`, ...). It refuses to start (`plugin_invalid`), naming the class and the type, when:
+
+- a type does not run the class's `arch`, or the top-level `arch` for a class with none (`ec2_arch_mismatch`);
+- a class with no `arch` anywhere mixes types of both architectures, because one image runs on one architecture (`ec2_arch_mismatch`);
+- a class's `arch` differs from the top-level one, and it has no `image_id` of its own while the top level names one (`ec2_arch_mismatch`);
+- a type's family is one it cannot read, such as a Mac family or a typo (`ec2_arch_unknown`).
+
+A config that sets no `arch` loads and launches as before. A class sized by `vcpus` gets instance types of its image's architecture from EC2.
+
 Like every plugin class, these classes serve only trusted jobs of the primary repository, and only while the repository refuses fork pull request workflows (see `untrusted_hold` and `remote_starts_allowed` in `linux/scheduler.py`).
 
 ## Re-running jobs lost to a reclaim
@@ -289,13 +313,26 @@ The `agent` settings change these paths and names. `build_ami.py` builds such an
 
 ```sh
 python3 linux/ec2_spot/build_ami.py --profile linux/profiles/minimal --region us-east-1 --subnet subnet-0aaa
+python3 linux/ec2_spot/build_ami.py --arch arm64 --profile linux/profiles/minimal --region us-east-1 --subnet subnet-0aaa
 ```
+
+`--arch` is `x86_64` (the default) or `arm64` (AWS Graviton). It chooses the base image, the builder's default type and every pin:
+
+| What                      | `x86_64`                                         | `arm64`                                             |
+| ------------------------- | ------------------------------------------------ | --------------------------------------------------- |
+| Base image (SSM)          | `.../24.04/stable/current/amd64/hvm/ebs-gp3/...` | `.../24.04/stable/current/arm64/hvm/ebs-gp3/...`    |
+| Builder `--instance-type` | `m7i.large`                                      | `m7g.large`                                         |
+| Actions runner            | `runner` row of the pins file                    | `runner_arm64` row, at the same version as `runner` |
+| Node (`toolchains.node`)  | `sha256`                                         | `sha256_arm64`                                      |
+| pnpm (`--pnpm-sha256`)    | `pnpm-linux-x64.tar.gz`'s                        | `pnpm-linux-arm64.tar.gz`'s                         |
+
+The plan refuses a pin that is missing for the arch (`runner_pin_invalid`, `profile_node_pin_needs_arm64`) and a builder type of the other arch (`instance_type_arch_mismatch`), before it launches anything. A deployment that keeps its own pins file (`--pins`) adds a `runner_arm64` row with the arm64 tarball's sha256 to it.
 
 The build runs these steps:
 
-1. **Base image.** It reads Canonical's current Ubuntu 24.04 amd64 image from the public SSM parameter `/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id`, or uses `--base-ami`. The image must be available and x86_64.
-2. **Builder.** It creates a temporary security group with no inbound rule in the subnet's VPC. It then launches one on-demand instance (`--instance-type`, default `m7i.large`, a Nitro type) in `--subnet`, with IMDSv2 only and a gp3 root volume. The volume size is `--volume-gib`, else the profile's `rootfs_size_gib`, else 80 GiB. The subnet needs outbound HTTPS, through a NAT gateway or a public address. The builder has no instance profile and nothing reaches it.
-3. **Bake.** The user data (gzip-compressed, which cloud-init unpacks) carries a checksummed payload: `ami-setup.sh`, the agent and its unit, the profile's files, and the Actions runner pin from `bootstrap.pins.json`. `ami-setup.sh` runs as root and does this, in order:
+1. **Base image.** It reads Canonical's current Ubuntu 24.04 image for the arch from its public SSM parameter `/aws/service/canonical/ubuntu/server/24.04/stable/current/<amd64|arm64>/hvm/ebs-gp3/ami-id`, or uses `--base-ami`. The image must be available and of `--arch`, else the build stops with `base_image_unusable` before anything is launched.
+2. **Builder.** It creates a temporary security group with no inbound rule in the subnet's VPC. It then launches one on-demand instance (`--instance-type`, a Nitro type of the arch) in `--subnet`, with IMDSv2 only and a gp3 root volume. The volume size is `--volume-gib`, else the profile's `rootfs_size_gib`, else 80 GiB. The subnet needs outbound HTTPS, through a NAT gateway or a public address. The builder has no instance profile and nothing reaches it.
+3. **Bake.** The user data (gzip-compressed, which cloud-init unpacks) carries a checksummed payload: `ami-setup.sh`, the agent and its unit, the profile's files, and the Actions runner pin of the arch from `bootstrap.pins.json`. `ami-setup.sh` names no architecture itself: it checks that `uname -m` and `dpkg --print-architecture` are the arch's, and takes every download name, Docker's apt architecture and the prepull platform from the build's arch. It runs as root and does this, in order:
    - creates the job user (`--job-user`, default `runner`, with no sudo);
    - installs the profile's `toolchains.apt` packages, its `toolchains.node` (the official tarball, checksummed), its `toolchains.pnpm` (`--pnpm-version` and `--pnpm-sha256`, as for `build_image.py`) and its `toolchains.docker` (Docker Engine from Docker's apt repository, with the job user in the `docker` group);
    - sources `bake.sh`, with `staged_inputs` naming the directory of the profile's inputs;
@@ -312,9 +349,9 @@ The build runs these steps:
    - waits for the image to be available.
 5. **Cleanup.** It terminates the builder and deletes the security group, on success, on failure, on Ctrl-C and on SIGTERM or SIGHUP (a CI timeout). After a failure it also deregisters an image that never became available and deletes its snapshots, which `DeregisterImage` leaves behind; the new image's own snapshots are never touched. Cleanup repeats until nothing is left (or for `--terminate-timeout-s`), and each pass finds the resources by their ids and again by the build's `ci-runners:ami-build` tag. A resource whose create reply was lost, or one EC2's search does not show yet, is therefore cleaned up too, and a search that fails does not stop the resources already known from being removed. After a create call that got no answer, or once an image was deregistered, cleanup searches three times, a poll apart, before it takes that resource as never created. A snapshot EC2 still reports in use is tried again on the next pass. The launch also sends a client token, so a retried launch does not start a second builder. An interrupt during cleanup ends its waiting and runs one more pass at once; a second interrupt ends it, and whatever is left is named. With `--keep-on-failure`, a failed build keeps the builder, its group and the unfinished image for debugging, and names them.
 
-It prints the image id as JSON (`{"image_id": "ami-...", ...}`) and exits 0. It exits 1 when the build failed, with an error naming the failure (`bake_failed: <step> <status>` with the console's last lines, `bake_timeout`, `image_failed` and so on). It exits 2 when it refused before launching anything, and 3 when the image was built but cleanup left resources (they are named in the output). `--dry-run` prints the plan and calls nothing: base image resolution, builder launch, bake, image and cleanup.
+It prints the image id and its architecture as JSON (`{"image_id": "ami-...", "architecture": "arm64", ...}`) and exits 0. It exits 1 when the build failed, with an error naming the failure (`bake_failed: <step> <status>` with the console's last lines, `bake_timeout`, `image_failed` and so on). It exits 2 when it refused before launching anything, and 3 when the image was built but cleanup left resources (they are named in the output). `--dry-run` prints the plan and calls nothing: the architecture, base image resolution, builder launch, bake (with the runner and Node pins of the arch), image and cleanup.
 
-Put the printed id in the provider's `image_id` setting. The runner's launch template volume must be at least as large as the image's.
+Put the printed id in the provider's `image_id` setting, or for an arm64 image in the arm64 classes' `image_id` with `"arch": "arm64"`. The runner's launch template volume must be at least as large as the image's.
 
 Limits:
 

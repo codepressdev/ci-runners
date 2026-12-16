@@ -80,6 +80,7 @@ DEFAULTS = {
     "launch_template_id": None,
     "launch_template_version": "$Default",
     "image_id": None,
+    "arch": None,
     "subnets": [],
     "hello_timeout_s": 600,
     "exit_grace_s": 300,
@@ -109,6 +110,7 @@ CLASS_DEFAULTS = {
     "launch_template_id": None,
     "launch_template_version": None,
     "image_id": None,
+    "arch": None,
     "tools": False,
     "tags": {},
 }
@@ -170,6 +172,8 @@ def parse_settings(raw, class_names):
     for key in ("tags", "agent"):
         if not isinstance(settings[key], dict):
             raise SettingsError("ec2_invalid_setting", f"{key} must be an object")
+    if settings["arch"] is not None and settings["arch"] not in aws.ARCHES:
+        raise SettingsError("ec2_invalid_setting", f"arch must be one of {list(aws.ARCHES)} or null")
     classes = settings["classes"]
     if not isinstance(classes, dict):
         raise SettingsError("ec2_invalid_setting", "classes must be an object")
@@ -185,6 +189,7 @@ def parse_settings(raw, class_names):
         if unknown:
             raise SettingsError("ec2_unknown_setting", f"classes.{name}: unknown settings {unknown}")
         entry = {**copy.deepcopy(CLASS_DEFAULTS), **entry}
+        own_image = entry["image_id"] is not None
         for key in ("launch_template_id", "launch_template_version", "image_id"):
             if entry[key] is None:
                 entry[key] = settings[key]
@@ -199,9 +204,44 @@ def parse_settings(raw, class_names):
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_instances must be an integer >= 0")
         if not entry["instance_types"] and not entry["vcpus"]:
             raise SettingsError("ec2_missing_setting", f"classes.{name}: name instance_types or vcpus (and memory_mib)")
+        entry["arch"] = class_arch(name, entry, settings, own_image)
         parsed[name] = entry
     settings["classes"] = parsed
     return settings
+
+
+def class_arch(name, entry, settings, own_image):
+    """The class's architecture, checked against its instance types and its image. An `arch` set on the class or at
+    the top level is the image's: every instance type must run it, and a class whose arch differs from the top-level
+    one needs an image_id of its own when the top level names one. With neither set, the instance types must agree
+    with one another (one image runs on one architecture), and the class takes theirs, else x86_64. An instance type
+    whose architecture aws.instance_arch cannot read is refused either way."""
+    arch = entry["arch"]
+    if arch is not None and arch not in aws.ARCHES:
+        raise SettingsError("ec2_invalid_setting", f"classes.{name}.arch must be one of {list(aws.ARCHES)} or null")
+    deployment_arch = settings["arch"] or aws.X86_64
+    if arch is not None and arch != deployment_arch and not own_image and settings["image_id"]:
+        raise SettingsError("ec2_arch_mismatch", f"classes.{name}: arch {arch}, but it has no image_id of its own and "
+                                                 f"the top-level image_id is {deployment_arch}")
+    wanted = arch or settings["arch"]
+    types = {kind: aws.instance_arch(kind) for kind in entry["instance_types"]}
+    for kind, found in types.items():
+        if found is None:
+            raise SettingsError("ec2_arch_unknown", f"classes.{name}: instance type {kind} is not a family the "
+                                                    "provider knows the architecture of (aws.instance_arch)")
+        if wanted is not None and found != wanted:
+            raise SettingsError("ec2_arch_mismatch", f"classes.{name}: instance type {kind} is {found}, not the "
+                                                     f"class's arch {wanted}")
+    if wanted is not None:
+        return wanted
+    seen = {}
+    for kind, found in types.items():
+        seen.setdefault(found, kind)
+    if len(seen) > 1:
+        raise SettingsError("ec2_arch_mismatch", f"classes.{name}: instance_types mix architectures ("
+                                                 + ", ".join(f"{kind} is {found}" for found, kind in sorted(seen.items()))
+                                                 + "); one image runs on one architecture, so split them into classes")
+    return next(iter(seen), aws.X86_64)
 
 
 def digest(token):

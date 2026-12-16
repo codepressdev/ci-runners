@@ -45,6 +45,11 @@
       "default": null,
       "description": "The AMI every class uses unless it names its own. Null: the launch template's."
     },
+    "arch": {
+      "enum": ["x86_64", "arm64", null],
+      "default": null,
+      "description": "The CPU architecture of image_id (EC2's names: x86_64, or arm64 for AWS Graviton), for every class that sets none. When set, the provider refuses at load a class with an instance type of another architecture. Null: x86_64, and a class with no arch of its own is only checked for instance types of mixed architectures."
+    },
     "subnets": {
       "type": "array",
       "items": { "type": "string" },
@@ -201,6 +206,11 @@
             "type": ["string", "null"],
             "default": null,
             "description": "This class's AMI. Null: the top-level one."
+          },
+          "arch": {
+            "enum": ["x86_64", "arm64", null],
+            "default": null,
+            "description": "This class's CPU architecture, its image's: every one of its instance_types must run it (m8g, m7g, c8g and c7g are arm64; m8a, m7a, m6a, c7a, c7i and m7i are x86_64), or the provider refuses to load, naming the class and the type. A class whose arch differs from the top-level arch needs its own image_id when the top level names one. Null: the top-level arch; with neither set, the class's instance types must not mix architectures."
           },
           "tools": {
             "type": "boolean",

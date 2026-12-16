@@ -11,6 +11,11 @@
     "version": "2.338.2",
     "sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
   },
+  "runner_arm64": {
+    "about": "actions-runner-linux-arm64-<version>.tar.gz, for an arm64 (AWS Graviton) EC2 image only (ec2_spot/build_ami.py --arch arm64); the same version as `runner`.",
+    "version": "2.338.2",
+    "sha256": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"
+  },
   "ubuntu": {
     "release_date": "20261017",
     "keyring": "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"

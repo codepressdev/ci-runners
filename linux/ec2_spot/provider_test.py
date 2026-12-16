@@ -886,6 +886,115 @@ def create(ctx):
 '''
 
 
+class ArchTests(FleetCase):
+    """arm64 (AWS Graviton) classes next to x86_64 ones: each class launches with its own image and instance types, and
+    a class whose types do not run its image's architecture is refused when the settings load."""
+
+    X86_IMAGE, ARM_IMAGE = "ami-0aaa00000000086", "ami-0bbb000000000a4"
+    X86_TYPES = ["m8a.xlarge", "m7a.xlarge", "m6a.xlarge"]  # andytown's spot classes
+    ARM_TYPES = ["m8g.xlarge", "m7g.xlarge", "c8g.xlarge", "c7g.xlarge"]  # its planned Graviton ones
+
+    def mixed(self, **over):
+        return settings(self.ec2.url, image_id=self.X86_IMAGE, classes={
+            KIND: {"max_instances": 2, "instance_types": self.X86_TYPES},
+            OTHER: {"max_instances": 2, "instance_types": self.ARM_TYPES, "image_id": self.ARM_IMAGE, "arch": "arm64"},
+        }, **over)
+
+    def refused(self, raw):
+        with self.assertRaises(provider.SettingsError) as caught:
+            provider.parse_settings(raw, REGISTRY.of_provider(PROVIDER))
+        return caught.exception
+
+    async def test_an_x86_class_and_an_arm64_class_each_launch_with_their_own_image_and_types(self):
+        self.ec2.add_image(self.X86_IMAGE)
+        self.ec2.add_image(self.ARM_IMAGE, name="ubuntu-noble-24.04-arm64-server", architecture="arm64")
+        self.fleet = self.make(ctx=self.context(settings=self.mixed()))
+        self.assertEqual({name: entry["arch"] for name, entry in self.fleet.settings["classes"].items()},
+                         {KIND: "x86_64", OTHER: "arm64"})
+        self.queue(1)
+        self.queue(2, kind=OTHER, labels=OTHER_LABELS)
+        await self.plan({KIND: 1, OTHER: 1})
+        launched = {}
+        for params in self.ec2.params("CreateFleet"):
+            overrides = fake_ec2.indexed(params, "LaunchTemplateConfigs.1.Overrides")
+            launched[self.fleet_tags(params)[TAG_CLASS]] = (
+                {o["ImageId"] for o in overrides}, sorted({o["InstanceType"] for o in overrides}))
+        self.assertEqual(launched, {KIND: ({self.X86_IMAGE}, sorted(self.X86_TYPES)),
+                                    OTHER: ({self.ARM_IMAGE}, sorted(self.ARM_TYPES))})
+        # Each job's instance runs its class's image on its class's type (the fake refuses a mismatch, as EC2 does).
+        ran = {item["tags"][TAG_JOB]: (item["image_id"], item["type"]) for item in self.ec2.instances.values()}
+        self.assertEqual(ran, {"1": (self.X86_IMAGE, self.X86_TYPES[0]), "2": (self.ARM_IMAGE, self.ARM_TYPES[0])})
+        self.assertEqual(self.fleet.counters["launch_failures"], 0)
+
+    async def test_the_fake_refuses_an_image_of_another_arch_as_ec2_does(self):
+        # Without the check at load (no arch set, the types agree with one another), an arm64 class that inherits the
+        # x86 image is refused by EC2 at launch: that is what the per-class image and arch prevent.
+        self.ec2.add_image(self.X86_IMAGE)
+        raw = self.mixed()
+        raw["classes"][OTHER] = {"max_instances": 1, "instance_types": self.ARM_TYPES}
+        self.fleet = self.make(ctx=self.context(settings=raw))
+        self.queue(2, kind=OTHER, labels=OTHER_LABELS)
+        await self.plan({OTHER: 1})
+        self.assertEqual(self.fleet.counters["launch_failures"], 1)
+        self.assertEqual(self.fleet.last_error["code"], "InvalidParameterValue")
+        self.assertEqual(self.ec2.instances, {})
+
+    async def test_a_class_whose_instance_types_mix_or_miss_its_arch_fails_to_load_naming_the_class_and_type(self):
+        base = self.mixed()
+        classes = base["classes"]
+        # label: (classes, top-level settings, the class and the types the error must name)
+        cases = {
+            "types of both arches, no arch": (
+                {**classes, KIND: {"instance_types": ["m8a.large", "m8g.large"]}}, {},
+                KIND, ("m8a.large", "m8g.large")),
+            "an x86 type in an arm64 class": (
+                {**classes, OTHER: {**classes[OTHER], "instance_types": ["m8g.large", "m7i.large"]}}, {},
+                OTHER, ("m7i.large",)),
+            "an arm64 type in a class that says x86_64": (
+                {**classes, KIND: {"instance_types": ["c7a.large", "c7g.large"], "arch": "x86_64"}}, {},
+                KIND, ("c7g.large",)),
+            "an x86 type under a top-level arm64 arch": (
+                {**classes, KIND: {"instance_types": ["m7i.large"]}}, {"arch": "arm64", "image_id": self.ARM_IMAGE},
+                KIND, ("m7i.large",)),
+        }
+        for label, (variant, top, name, named) in cases.items():
+            with self.subTest(label):
+                error = self.refused({**base, **top, "classes": variant})
+                self.assertEqual(error.code, "ec2_arch_mismatch")
+                self.assertIn(f"classes.{name}:", str(error))
+                for kind in named:
+                    self.assertIn(kind, str(error))
+        # An arm64 class with no image of its own would get the top-level x86 image.
+        no_image = {**classes[OTHER]}
+        del no_image["image_id"]
+        error = self.refused({**base, "classes": {**classes, OTHER: no_image}})
+        self.assertEqual(error.code, "ec2_arch_mismatch")
+        self.assertIn(f"classes.{OTHER}: arch arm64", str(error))
+        # A family the provider cannot read is refused, never guessed.
+        for kind in ("mac2.metal", "mac1.metal", "mac2-m2pro.metal", "q7g.large", "m.large"):
+            with self.subTest(kind):
+                error = self.refused({**base, "classes": {**classes, KIND: {"instance_types": ["m8a.large", kind]}}})
+                self.assertEqual(error.code, "ec2_arch_unknown")
+                self.assertIn(f"classes.{KIND}", str(error))
+                self.assertIn(kind, str(error))
+        for bad in ({**base, "arch": "aarch64"}, {**base, "classes": {**classes, KIND: {**classes[KIND], "arch": "amd64"}}}):
+            self.assertEqual(self.refused(bad).code, "ec2_invalid_setting")
+
+    async def test_a_config_with_no_arch_loads_and_launches_as_before(self):
+        raw = settings(self.ec2.url)
+        parsed = provider.parse_settings(raw, REGISTRY.of_provider(PROVIDER))
+        self.assertIsNone(parsed["arch"])
+        self.assertEqual({name: entry["arch"] for name, entry in parsed["classes"].items()},
+                         {KIND: "x86_64", OTHER: "x86_64"})
+        # A deployment whose launch template carries a Graviton image (no image_id, no arch) still loads.
+        graviton = {**raw, "image_id": None, "classes": {KIND: {"instance_types": self.ARM_TYPES},
+                                                         OTHER: {"vcpus": 4}}}
+        parsed = provider.parse_settings(graviton, REGISTRY.of_provider(PROVIDER))
+        self.assertEqual(parsed["classes"][KIND]["arch"], "arm64")
+        # The launch request names no architecture: EC2 takes it from the image.
+        self.assertNotIn("arch", json.dumps(self.fleet.launch_request(job(1), KIND, provider.SPOT)))
+
+
 class OverrideTests(FleetCase):
     async def test_a_subclass_loaded_from_another_directory_changes_tags_and_market(self):
         with tempfile.TemporaryDirectory(prefix="spot-plugin-") as directory:

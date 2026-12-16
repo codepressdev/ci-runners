@@ -2,11 +2,18 @@
 """Build the EC2 image (AMI) the ec2_spot provider's instances boot from, from a toolchain profile.
 
     python3 linux/ec2_spot/build_ami.py --profile linux/profiles/minimal --region us-east-1 --subnet subnet-0aaa
+    python3 linux/ec2_spot/build_ami.py --arch arm64 ...   # an AWS Graviton image
 
 The profile is the same directory the Firecracker image builder takes (image_profile.py: `profile.json` and
 `bake.sh`), so a team keeps one toolchain profile for both. Stdlib only; AWS calls go through aws.py.
 
-1. Base image. Canonical's current Ubuntu 24.04 amd64 image, from its public SSM parameter, or `--base-ami`.
+0. Architecture. `--arch x86_64` (the default) or `arm64` (AWS Graviton). It picks the base image's SSM parameter,
+   the builder's default type (m7i.large or m7g.large), and the pins: the runner row of bootstrap.pins.json (`runner`
+   or `runner_arm64`), the profile's Node checksum (`sha256` or `sha256_arm64`) and `--pnpm-sha256` (the tarball of
+   that arch). The plan refuses a builder type or a missing pin of another arch; ami-setup.sh reads the arch's names
+   from build.json and checks them against the instance (`uname -m`, `dpkg --print-architecture`).
+1. Base image. Canonical's current Ubuntu 24.04 image for the arch, from its public SSM parameter, or `--base-ami`;
+   either must be available and of the arch (`base_image_unusable` otherwise).
 2. Builder. One on-demand instance in `--subnet`, with a temporary security group (no inbound rule) in the subnet's
    VPC. Its user data carries a checksummed payload (ami-setup.sh, the instance agent and its unit, the profile's
    files and the runner pin from bootstrap.pins.json) and runs ami-setup.sh: the job user, the profile's apt packages,
@@ -17,7 +24,7 @@ The profile is the same directory the Firecracker image builder takes (image_pro
    console, read with GetConsoleOutput, so the builder needs no IAM role. Then the instance is stopped, CreateImage
    runs with its tags (profile, package commit, runner version) and the builder is terminated once the image is
    available.
-4. Output. The image id, as JSON on stdout. `--dry-run` prints the plan and calls nothing.
+4. Output. The image id and its architecture, as JSON on stdout. `--dry-run` prints the plan and calls nothing.
 5. Cleanup. The builder and the security group are terminated and deleted on success, on failure, on Ctrl-C and on
    SIGTERM or SIGHUP (and an image that never became available is deregistered and its snapshots deleted); each is
    found by its id and by the
@@ -60,6 +67,15 @@ from ec2_spot import aws  # noqa: E402
 HERE = Path(__file__).resolve().parent
 PINS = LINUX / "bootstrap.pins.json"
 UBUNTU_PARAMETER = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+UBUNTU_PARAMETERS = {aws.X86_64: UBUNTU_PARAMETER,
+                     aws.ARM64: "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"}
+BUILDER_TYPES = {aws.X86_64: "m7i.large", aws.ARM64: "m7g.large"}  # --instance-type's default, by arch
+RUNNER_ROWS = {aws.X86_64: "runner", aws.ARM64: "runner_arm64"}  # the pins file's runner row, by arch
+NODE_SHA_KEYS = {aws.X86_64: "sha256", aws.ARM64: "sha256_arm64"}  # the profile's Node checksum, by arch
+# Each arch's names where ami-setup.sh needs one: the kernel's (`uname -m`), Debian's (`dpkg --print-architecture`,
+# apt and Docker platforms) and the one the Actions runner, Node and pnpm downloads use.
+ARCH_NAMES = {aws.X86_64: {"uname": "x86_64", "deb": "amd64", "download": "x64"},
+              aws.ARM64: {"uname": "aarch64", "deb": "arm64", "download": "arm64"}}
 USER_DATA_LIMIT = 16384  # bytes, before base64: EC2's limit
 MARKER = "ci-runners-ami"
 AGENT_PATH = "/opt/ci-runners/ec2_spot_agent.py"  # agent/ci-spot-agent.service's ExecStart
@@ -86,11 +102,32 @@ def log(event, **fields):
 # ------------------------------------------------------------------- plan
 
 
-def runner_pin(path=PINS):
-    row = json.loads(Path(path).read_text())["runner"]
-    if not (re.fullmatch(r"\d+\.\d+\.\d+", row.get("version", "")) and re.fullmatch(r"[a-f0-9]{64}", row.get("sha256", ""))):
-        raise BuildError("runner_pin_invalid", str(path))
+def runner_pin(path=PINS, arch=aws.X86_64):
+    """The Actions runner pin of `arch`: the pins file's `runner` row, or for arm64 its `runner_arm64` row, which
+    must name the same version (a file whose rows were not bumped together is refused)."""
+    pins = json.loads(Path(path).read_text())
+    rows = [pins.get(RUNNER_ROWS[aws.X86_64]), pins.get(RUNNER_ROWS[arch])]
+    for row in rows:
+        if not (isinstance(row, dict) and re.fullmatch(r"\d+\.\d+\.\d+", str(row.get("version", "")))
+                and re.fullmatch(r"[a-f0-9]{64}", str(row.get("sha256", "")))):
+            raise BuildError("runner_pin_invalid", f"{path}: no valid {RUNNER_ROWS[arch]} row (version, sha256)")
+    base, row = rows
+    if row["version"] != base["version"]:
+        raise BuildError("runner_pin_invalid", f"{path}: {RUNNER_ROWS[arch]} is {row['version']}, runner is "
+                         f"{base['version']}")
     return {"version": row["version"], "sha256": row["sha256"]}
+
+
+def node_pin(profile, arch):
+    """The profile's Node pin for `arch` ({"version", "sha256"}), or None for a profile without Node. A profile with
+    Node but no checksum of the arch's tarball is refused: the download is never left unchecked."""
+    node = profile["toolchains"]["node"]
+    if node is None:
+        return None
+    if not node.get(NODE_SHA_KEYS[arch]):
+        raise BuildError("profile_node_pin_needs_" + arch, f"{profile['name']}: toolchains.node has no "
+                         f"{NODE_SHA_KEYS[arch]} (node-v{node['version']}-linux-{ARCH_NAMES[arch]['download']}.tar.xz)")
+    return {"version": node["version"], "sha256": node[NODE_SHA_KEYS[arch]]}
 
 
 def package_commit(run=subprocess.run):
@@ -173,7 +210,15 @@ def plan(args, nonce=None, commit=None, now=None):
     """What a build does, checked before anything is launched: the profile and its inputs, the pins and the user data
     size. `nonce`, `commit` and `now` (epoch seconds) are injectable for tests."""
     profile = image_profile.load(args.profile)
-    runner = runner_pin(args.pins)
+    arch = args.arch
+    if arch not in aws.ARCHES:
+        raise BuildError("arch_invalid", arch)
+    runner = runner_pin(args.pins, arch)
+    node = node_pin(profile, arch)
+    instance_type = args.instance_type or BUILDER_TYPES[arch]
+    if aws.instance_arch(instance_type) != arch:
+        raise BuildError("instance_type_arch_mismatch", f"{instance_type} is "
+                         f"{aws.instance_arch(instance_type) or 'of an unknown architecture'}, not {arch}")
     wants_pnpm = profile["toolchains"]["pnpm"]
     for name in ("pnpm_version", "pnpm_sha256"):
         value = getattr(args, name)
@@ -199,7 +244,8 @@ def plan(args, nonce=None, commit=None, now=None):
     build = {"schema": 1, "profile": image_profile.summary(profile), "runner": runner,
              "pnpm": {"version": args.pnpm_version, "sha256": args.pnpm_sha256} if wants_pnpm else None,
              "job_user": args.job_user, "runner_dir": args.runner_dir, "agent_path": AGENT_PATH,
-             "package_commit": commit, "build": nonce, "image_name": name}
+             "package_commit": commit, "build": nonce, "image_name": name,
+             "architecture": arch, "arch_names": ARCH_NAMES[arch], "node": node}
     blob = payload(profile, build)
     # cloud-init runs gzip-compressed user data; the outer gzip wins back most of base64's third.
     data = gzip.compress(user_data(blob, nonce).encode(), 9, mtime=0)
@@ -211,14 +257,14 @@ def plan(args, nonce=None, commit=None, now=None):
     tags = {**parse_tags(args.tag), "Name": name, TAG_BUILD: nonce, TAG_PROFILE: profile["name"], TAG_COMMIT: commit,
             TAG_RUNNER: runner["version"]}
     temporary_tags = {"Name": f"ci-runners-ami-build-{profile['name']}", TAG_BUILD: nonce, TAG_PROFILE: profile["name"]}
-    base = {"image_id": args.base_ami} if args.base_ami else {"ssm_parameter": UBUNTU_PARAMETER}
+    base = {"image_id": args.base_ami} if args.base_ami else {"ssm_parameter": UBUNTU_PARAMETERS[arch]}
     steps = [
         {"step": "resolve_base_image", **base, "calls": ([] if args.base_ami else ["ssm:GetParameter"]) + ["DescribeImages"],
-         "requires": "available, x86_64"},
-        {"step": "launch_builder", "subnet": args.subnet, "instance_type": args.instance_type, "market": "on-demand",
+         "requires": f"available, {arch}"},
+        {"step": "launch_builder", "subnet": args.subnet, "instance_type": instance_type, "market": "on-demand",
          "volume_gib": volume, "security_group": f"ci-runners-ami-build-{nonce} (temporary, no inbound rule)",
          "tags": temporary_tags, "calls": ["DescribeSubnets", "CreateSecurityGroup", "RunInstances"]},
-        {"step": "bake", "profile": profile["name"], "runner": runner, "pnpm": build["pnpm"],
+        {"step": "bake", "profile": profile["name"], "runner": runner, "pnpm": build["pnpm"], "node": node,
          "toolchains": profile["toolchains"], "prepull_images": profile["prepull_images"],
          "inputs": [staged for staged, _ in image_profile.input_plan(profile)], "user_data_bytes": size,
          "marker": f"{MARKER} {nonce} ready", "timeout_s": args.bake_timeout_s, "poll_s": args.poll_s,
@@ -229,7 +275,8 @@ def plan(args, nonce=None, commit=None, now=None):
          "calls": ["TerminateInstances", "DescribeInstances", "DeleteSecurityGroup"],
          "on_failure": "also DeregisterImage of an image that never became available"},
     ]
-    return {"profile": profile["name"], "region": args.region, "build": nonce, "package_commit": commit,
+    return {"profile": profile["name"], "architecture": arch, "region": args.region, "build": nonce,
+            "package_commit": commit,
             "steps": steps, "user_data": data, "volume_gib": volume, "tags": tags, "temporary_tags": temporary_tags,
             "name": name}
 
@@ -324,12 +371,14 @@ class Builder:
         return self.image_id
 
     def base_image(self, args):
-        image_id = args.base_ami or self.ssm.get_parameter(UBUNTU_PARAMETER)
+        arch = getattr(args, "arch", aws.X86_64)
+        image_id = args.base_ami or self.ssm.get_parameter(UBUNTU_PARAMETERS[arch])
         images = self.ec2.describe_images([image_id])
         if len(images) != 1:
             raise BuildError("base_image_unusable", f"{image_id} not found")
-        if images[0]["state"] != "available" or images[0]["architecture"] != "x86_64":
-            raise BuildError("base_image_unusable", f"{image_id} is {images[0]['state']} {images[0]['architecture']}")
+        if images[0]["state"] != "available" or images[0]["architecture"] != arch:
+            raise BuildError("base_image_unusable", f"{image_id} is {images[0]['state']} {images[0]['architecture']}, "
+                             f"not available {arch}")
         self.log("base_image", image_id=image_id, name=images[0]["name"], source="argument" if args.base_ami else "ssm")
         return images[0]
 
@@ -550,18 +599,23 @@ def parser():
     p.add_argument("--region", default=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"),
                    help="the AWS region (default: AWS_REGION or AWS_DEFAULT_REGION)")
     p.add_argument("--subnet", required=True, help="the builder's subnet: it needs outbound HTTPS (NAT or public IP)")
-    p.add_argument("--base-ami", help="the base image; default: Canonical's current Ubuntu 24.04 amd64 (SSM)")
-    p.add_argument("--instance-type", default="m7i.large", help="the builder's type, a Nitro one (default %(default)s)")
+    p.add_argument("--arch", choices=aws.ARCHES, default=aws.X86_64, help="the image's architecture: x86_64 or "
+                   "arm64 (AWS Graviton) (default %(default)s)")
+    p.add_argument("--base-ami", help="the base image, of --arch; default: Canonical's current Ubuntu 24.04 for "
+                   "--arch (SSM)")
+    p.add_argument("--instance-type", help="the builder's type, a Nitro one of --arch (default: m7i.large for x86_64, "
+                   "m7g.large for arm64)")
     p.add_argument("--volume-gib", type=int, help="the image's root volume (default: the profile's rootfs_size_gib, "
                    "else 80, at least 8)")
     p.add_argument("--name", help="the image name (default ci-runners-<profile>-<UTC time>)")
     p.add_argument("--tag", action="append", metavar="KEY=VALUE", help="an extra tag on the image and its snapshots")
     p.add_argument("--pnpm-version", help="the pnpm pin, for a profile with toolchains.pnpm")
-    p.add_argument("--pnpm-sha256", help="pnpm-linux-x64.tar.gz's sha256, with --pnpm-version")
+    p.add_argument("--pnpm-sha256", help="the sha256 of --arch's pnpm tarball (pnpm-linux-x64.tar.gz, or "
+                   "pnpm-linux-arm64.tar.gz for arm64), with --pnpm-version")
     p.add_argument("--job-user", default="runner", help="the agent's job_user (default %(default)s)")
     p.add_argument("--runner-dir", default="/opt/actions-runner", help="the agent's runner_dir (default %(default)s)")
-    p.add_argument("--pins", default=str(PINS), help="the pins file whose `runner` row is installed (default: "
-                   "bootstrap.pins.json)")
+    p.add_argument("--pins", default=str(PINS), help="the pins file whose `runner` row (`runner_arm64` with --arch "
+                   "arm64, at the same version) is installed (default: bootstrap.pins.json)")
     p.add_argument("--package-commit", help="the package commit to tag (default: git rev-parse HEAD here)")
     p.add_argument("--bake-timeout-s", type=int, default=3600)
     p.add_argument("--stop-timeout-s", type=int, default=900)
@@ -617,7 +671,8 @@ def main(argv=None, env=None, clock=time.monotonic, sleep=time.sleep, nonce=None
     finally:
         for name, handler in previous.items():
             signal.signal(getattr(signal, name), handler)
-    result = {"image_id": image_id, "name": steps["name"], "profile": steps["profile"], "region": args.region,
+    result = {"image_id": image_id, "architecture": steps["architecture"], "name": steps["name"],
+              "profile": steps["profile"], "region": args.region,
               "tags": steps["tags"], "cleanup": builder.cleanup_result}
     print(json.dumps(result, indent=2), file=out)
     return 3 if builder.cleanup_result["errors"] else 0

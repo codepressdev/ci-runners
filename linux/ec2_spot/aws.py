@@ -12,6 +12,8 @@ call it.
   delete. For the image builder (build_ami.py) also RunInstances, StopInstances, GetConsoleOutput, CreateImage,
   DescribeImages, DeregisterImage, DescribeSubnets and a security group's create, describe and delete.
 - `Ssm`: GetParameter (the JSON protocol), for the public parameter that names Canonical's current Ubuntu image.
+- `instance_arch(type)`: the CPU architecture an instance type runs, as EC2 names an image's (`x86_64`, `arm64`),
+  from the type's name alone (no call).
 
 A throttled answer, a 5xx or a broken connection is tried again with exponential backoff, up to `attempts` times; any
 other 4xx fails at once as AwsError with AWS's error code.
@@ -22,6 +24,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +39,31 @@ RETRYABLE = frozenset({
     "RequestLimitExceeded", "Throttling", "ThrottlingException", "RequestThrottled", "TooManyRequestsException",
     "ServiceUnavailable", "Unavailable", "InternalError", "InternalFailure",
 })
+
+
+# The architectures an image and an instance type can have, by EC2's names for an image's (DescribeImages).
+X86_64, ARM64 = "x86_64", "arm64"
+ARCHES = (X86_64, ARM64)
+# An instance family: a series (m, c, r, im, hpc ...), a generation number, then attribute letters, and an optional
+# suffix (-flex, -12tb ...). A `g` among the attributes is AWS Graviton (m8g, c7gn, m7gd, r8gd, im4gn, is4gen, t4g,
+# g5g); every other family of a known series is x86_64 (m8a, m7a, m6a, c7a, c7i, m7i, g4dn, g5, gr6, inf2, ...). A
+# series not listed here (a typo, a Mac family, a new one) is not read: the provider refuses it rather than guess.
+FAMILY = re.compile(r"([a-z]+)([0-9]+)([a-z]*)(-[a-z0-9]+)?")
+SERIES = frozenset({"a", "c", "d", "dl", "f", "g", "gr", "h", "hpc", "i", "im", "inf", "is", "m", "p", "r", "t", "trn",
+                    "u", "vt", "x", "z"})
+ARM64_FAMILIES = frozenset({"a1"})  # the first Graviton, named before the `g` attribute
+
+
+def instance_arch(instance_type):
+    """`arm64` or `x86_64` for an EC2 instance type such as `m8g.xlarge`, or None for a name this does not read (a
+    series not in SERIES, such as a Mac family, which runs on dedicated hosts, or a malformed name)."""
+    family = str(instance_type).partition(".")[0]
+    found = FAMILY.fullmatch(family)
+    if not found or found[1] not in SERIES:
+        return None
+    if family in ARM64_FAMILIES:
+        return ARM64
+    return ARM64 if "g" in found[3] else X86_64
 
 
 class AwsError(Exception):

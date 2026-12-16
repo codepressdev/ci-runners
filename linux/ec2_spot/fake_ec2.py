@@ -19,7 +19,10 @@ next n tag-filtered DescribeInstances, DescribeSecurityGroups and DescribeImages
 consistency), and `slow_terminate` n keeps a terminated instance `shutting-down` for n describes.
 DescribeSnapshots honours `hide_tagged` too. DeleteSnapshot refuses (InvalidSnapshot.InUse) a snapshot a registered
 image uses, and the next `snapshot_in_use` n deletes after its image is gone (EC2 frees it a little later).
-A security group cannot be deleted while an instance that is not terminated uses it (DependencyViolation). SSM calls
+A security group cannot be deleted while an instance that is not terminated uses it (DependencyViolation).
+RunInstances and CreateFleet refuse an image the fake knows whose `architecture` is not the instance type's
+(aws.instance_arch), as EC2 does; an instance records its `type` and `image_id`, and CreateImage gives the new image
+its builder's architecture. SSM calls
 (JSON, with X-Amz-Target) are answered on the same endpoint.
 """
 
@@ -235,10 +238,23 @@ class FakeEc2:
                 keys = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Key")}
                 values = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Value")}
                 tags = {keys[i]: values.get(i, "") for i in keys}
+        # The first override is the pool that has capacity. Its image, when the fake knows it, must run on its
+        # instance type's architecture, as EC2 checks.
+        [first, *_] = indexed(params, "LaunchTemplateConfigs.1.Overrides") or [{}]
+        kind = first.get("InstanceType", "m7i.large")
+        image = self.images.get(first.get("ImageId"))
+        if image is not None and image["architecture"] != aws.instance_arch(kind):
+            errors = (f"<item><lifecycle>{market}</lifecycle><errorCode>InvalidParameterValue</errorCode><errorMessage>"
+                      f"The architecture '{image['architecture']}' of the specified instance type does not match the "
+                      f"architecture of {kind}</errorMessage></item>")
+            return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet>{errors}</errorSet>"
+                         f"<fleetInstanceSet/></CreateFleetResponse>")
         instance_id = self.add_instance(tags, state="pending", lifecycle=market)
+        self.instances[instance_id].update({"type": kind, "image_id": first.get("ImageId"),
+                                            "subnet": first.get("SubnetId")})
         return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet/><fleetInstanceSet><item>"
                      f"<lifecycle>{market}</lifecycle><instanceIds><item>{instance_id}</item></instanceIds>"
-                     f"<instanceType>m7i.large</instanceType></item></fleetInstanceSet></CreateFleetResponse>")
+                     f"<instanceType>{kind}</instanceType></item></fleetInstanceSet></CreateFleetResponse>")
 
     def DescribeInstances(self, params):
         filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
@@ -343,9 +359,14 @@ class FakeEc2:
         if token in self.client_tokens:
             return 200, (f"<RunInstancesResponse {NS}><instancesSet><item><instanceId>{self.client_tokens[token]}"
                          f"</instanceId></item></instancesSet></RunInstancesResponse>")
+        image = self.images[params["ImageId"]]
+        kind = params.get("InstanceType", "m7i.large")
+        if image["architecture"] != aws.instance_arch(kind):
+            return 400, self.error("InvalidParameterValue", f"The architecture '{kind}' of the specified instance type "
+                                   f"does not match the architecture '{image['architecture']}' of the specified AMI")
         instance_id = self.add_instance(self.tag_specs(params).get("instance", {}), state="running",
                                         lifecycle="on-demand")
-        self.instances[instance_id].update({
+        self.instances[instance_id].update({"type": kind,
             "security_groups": [value[""] for value in indexed(params, "SecurityGroupId")],
             "user_data": base64.b64decode(params.get("UserData", "")),
             "subnet": params.get("SubnetId"), "image_id": params["ImageId"]})
@@ -377,7 +398,9 @@ class FakeEc2:
             return 400, self.error("InvalidAMIName.Duplicate", params["Name"])
         image_id = f"ami-{next(self.ids):017x}"
         snapshot_id = f"snap-{next(self.ids):017x}"
-        self.images[image_id] = {"state": "pending", "name": params["Name"], "architecture": "x86_64",
+        source = self.images.get(instance.get("image_id")) or {}
+        self.images[image_id] = {"state": "pending", "name": params["Name"],
+                                 "architecture": source.get("architecture", "x86_64"),
                                  "root_device_name": "/dev/sda1", "tags": self.tag_specs(params).get("image", {}),
                                  "instance_id": params["InstanceId"],
                                  "snapshot_tags": self.tag_specs(params).get("snapshot", {}),

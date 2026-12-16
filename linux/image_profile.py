@@ -17,7 +17,8 @@ A profile is a directory:
   - `pnpm_pin` (optional): `{"package_json": <an input>}`. Its `packageManager` must be `pnpm@<the config's pnpm
     version>`. Needs `toolchains.pnpm`.
   - `toolchains`: `apt` (Ubuntu packages added to the base ones), `node` (null, or `{"version", "sha256"}` of the
-    official linux-x64 tarball: the system Node), `pnpm` (true: install the config's pnpm pin), `docker` (true:
+    official linux-x64 tarball: the system Node; an optional `sha256_arm64`, the linux-arm64 tarball's, is what an
+    arm64 EC2 image build needs (ec2_spot/build_ami.py --arch arm64)), `pnpm` (true: install the config's pnpm pin), `docker` (true:
     Docker Engine from Docker's apt repository, with the job user in its group).
   - `prepull_images`: image tags pulled into the image's Docker store (needs `toolchains.docker`).
   - `action_archives`: `"owner/repo <40-hex sha>"` rows the runner copies instead of downloading the action.
@@ -115,9 +116,10 @@ def load(directory):
     apt = _strings(toolchains["apt"], "profile_apt_invalid")
     require(all(re.fullmatch(r"[a-z0-9][a-z0-9.+-]+", name) for name in apt), "profile_apt_invalid")
     node = toolchains["node"]
-    require(node is None or (isinstance(node, dict) and set(node) == {"version", "sha256"} and
+    require(node is None or (isinstance(node, dict) and {"version", "sha256"} <= set(node) <= {"version", "sha256", "sha256_arm64"} and
             isinstance(node["version"], str) and re.fullmatch(r"\d+\.\d+\.\d+", node["version"]) and
-            isinstance(node["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", node["sha256"])), "profile_node_pin_invalid")
+            all(isinstance(node[key], str) and re.fullmatch(r"[a-f0-9]{64}", node[key])
+                for key in ("sha256", "sha256_arm64") if key in node)), "profile_node_pin_invalid")
     require(type(toolchains["pnpm"]) is bool and type(toolchains["docker"]) is bool, "profile_toolchains_invalid")
 
     readiness = row["readiness"]

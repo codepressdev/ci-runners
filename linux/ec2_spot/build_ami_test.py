@@ -42,7 +42,9 @@ class Clock:
             hook()
 
 
-class BuildAmiTests(unittest.TestCase):
+class BuildAmiCase(unittest.TestCase):
+    """The fake EC2 and SSM endpoint with Canonical's x86_64 image, and the builder's CLI against it."""
+
     def setUp(self):
         self.clock = Clock()
         self.ec2 = fake_ec2.FakeEc2(self.clock)
@@ -82,6 +84,8 @@ class BuildAmiTests(unittest.TestCase):
                     self.ec2.console[builders[0]] = text
         self.clock.on_sleep.append(hook)
 
+
+class BuildAmiTests(BuildAmiCase):
     def test_dry_run_prints_every_step_and_calls_nothing(self):
         code, out, err = self.main("--dry-run")
         self.assertEqual((code, err), (0, ""))
@@ -462,6 +466,159 @@ class BuildAmiTests(unittest.TestCase):
         code, _, err = self.main("--dry-run", "--pnpm-version", "10.0.0", "--pnpm-sha256", "a" * 64)
         self.assertEqual((code, json.loads(err)["error"]), (2, "profile_takes_no_pnpm_pin: minimal"))
         self.assertEqual(self.ec2.actions("RunInstances"), [])
+
+
+
+ARM_BASE = "ami-0bbbb00000000a4a4"
+ARM_PARAMETER = "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
+MINIMAL_NODE = json.loads((MINIMAL / "profile.json").read_text())["toolchains"]["node"]
+
+
+class Arm64Tests(BuildAmiCase):
+    """--arch arm64: an AWS Graviton image from Canonical's arm64 image, with the arm64 runner, Node and pnpm pins."""
+
+    def setUp(self):
+        super().setUp()
+        self.ec2.parameters[ARM_PARAMETER] = ARM_BASE
+        self.ec2.add_image(ARM_BASE, name="ubuntu-noble-24.04-arm64-server", architecture="arm64")
+
+    def assert_nothing_left(self):
+        self.assertLessEqual({item["state"] for item in self.ec2.instances.values()}, {"terminated"})
+        self.assertEqual(self.ec2.security_groups, {})
+        self.assertEqual(sorted(self.ec2.images), sorted([BASE, ARM_BASE]))
+        self.assertEqual(self.ec2.snapshots, {})
+
+    def build_json(self, *extra):
+        args = build_ami.parser().parse_args(["--profile", str(MINIMAL), "--region", "us-east-1", "--subnet", SUBNET,
+                                              "--package-commit", COMMIT, *extra])
+        script = gzip.decompress(build_ami.plan(args, nonce=NONCE, now=0)["user_data"]).decode()
+        blob = base64.b64decode(re.search(r"<<'PAYLOAD'\n(.*?)\nPAYLOAD\n", script, re.S)[1].replace("\n", ""))
+        with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
+            return json.loads(archive.extractfile("build.json").read())
+
+    def pins_file(self, directory, **rows):
+        path = Path(directory) / "runner.pins.json"
+        path.write_text(json.dumps({"schema": 1, **rows}))
+        return str(path)
+
+    def test_an_arm64_dry_run_plans_from_canonicals_arm64_image_with_the_arm64_pins(self):
+        code, out, err = self.main("--dry-run", "--arch", "arm64")
+        self.assertEqual((code, err), (0, ""))
+        plan = json.loads(out)
+        self.assertEqual(plan["architecture"], "arm64")
+        base, launch, bake, _, _ = plan["steps"]
+        self.assertEqual(base, {"step": "resolve_base_image", "ssm_parameter": ARM_PARAMETER,
+                                "calls": ["ssm:GetParameter", "DescribeImages"], "requires": "available, arm64"})
+        self.assertEqual(launch["instance_type"], "m7g.large")
+        arm_runner = {"version": PINS["runner_arm64"]["version"], "sha256": PINS["runner_arm64"]["sha256"]}
+        self.assertEqual(arm_runner, {"version": "2.338.2", "sha256":
+                                      "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"})
+        self.assertEqual(bake["runner"], arm_runner)
+        self.assertEqual(bake["node"], {"version": MINIMAL_NODE["version"], "sha256": MINIMAL_NODE["sha256_arm64"]})
+        build = self.build_json("--arch", "arm64")
+        self.assertEqual((build["architecture"], build["runner"], build["node"]), ("arm64", arm_runner, bake["node"]))
+        self.assertEqual(build["arch_names"], {"uname": "aarch64", "deb": "arm64", "download": "arm64"})
+        self.assertEqual(self.ec2.calls, [])
+
+    def test_x86_64_given_or_not_plans_what_it_planned_before(self):
+        _, default, _ = self.main("--dry-run")
+        _, given, _ = self.main("--dry-run", "--arch", "x86_64")
+        self.assertEqual(default, given)
+        plan = json.loads(default)
+        base, launch, bake, _, _ = plan["steps"]
+        self.assertEqual((plan["architecture"], base["ssm_parameter"], base["requires"], launch["instance_type"]),
+                         ("x86_64", build_ami.UBUNTU_PARAMETER, "available, x86_64", "m7i.large"))
+        self.assertEqual(bake["runner"], PINS["runner"])
+        self.assertEqual(bake["node"], {"version": MINIMAL_NODE["version"], "sha256": MINIMAL_NODE["sha256"]})
+        self.assertEqual(self.build_json()["arch_names"], {"uname": "x86_64", "deb": "amd64", "download": "x64"})
+
+    def test_an_arm64_build_launches_a_graviton_builder_from_the_arm64_image_and_records_its_architecture(self):
+        self.console_after(2, f"ami-setup: done\nci-runners-ami {NONCE} ready\n")
+        code, out, err = self.main("--arch", "arm64")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["architecture"], "arm64")
+        self.assertEqual(self.ec2.params("ssm:GetParameter")[0]["Name"], ARM_PARAMETER)
+        [run] = self.ec2.params("RunInstances")
+        self.assertEqual((run["ImageId"], run["InstanceType"]), (ARM_BASE, "m7g.large"))
+        self.assertEqual(self.ec2.images[result["image_id"]]["architecture"], "arm64")
+        self.assertEqual(result["cleanup"]["errors"], [])
+
+    def test_a_base_image_of_the_other_arch_is_refused_either_way(self):
+        for arch, other in (("x86_64", ARM_BASE), ("arm64", BASE)):
+            with self.subTest(arch):
+                code, _, err = self.main("--arch", arch, "--base-ami", other)
+                self.assertEqual(code, 1)
+                self.assertIn("base_image_unusable", err)
+                self.assertIn(f"not available {arch}", err)
+        # An SSM parameter that names the other arch's image is refused too.
+        self.ec2.parameters[ARM_PARAMETER] = BASE
+        code, _, err = self.main("--arch", "arm64")
+        self.assertEqual(code, 1)
+        self.assertIn("base_image_unusable", err)
+        self.assertEqual(self.ec2.actions("RunInstances") + self.ec2.actions("CreateSecurityGroup"), [])
+        self.assert_nothing_left()
+
+    def test_an_arm64_plan_without_an_arm64_pin_or_with_an_x86_builder_is_refused(self):
+        code, _, err = self.main("--dry-run", "--arch", "arm64", "--instance-type", "m7i.large")
+        self.assertEqual((code, json.loads(err)["error"]), (2, "instance_type_arch_mismatch: m7i.large is x86_64, not arm64"))
+        code, _, err = self.main("--dry-run", "--instance-type", "c7g.large")
+        self.assertEqual(code, 2)
+        self.assertIn("instance_type_arch_mismatch", err)
+        with tempfile.TemporaryDirectory() as directory:
+            # A profile whose Node pin has no arm64 checksum: no unchecked download, the plan is refused.
+            profile = Path(directory) / "x86-node"
+            shutil.copytree(MINIMAL, profile)
+            row = json.loads((profile / "profile.json").read_text())
+            del row["toolchains"]["node"]["sha256_arm64"]
+            (profile / "profile.json").write_text(json.dumps(row))
+            code, _, err = self.main("--dry-run", "--arch", "arm64", profile=profile)
+            self.assertEqual(code, 2)
+            self.assertTrue(json.loads(err)["error"].startswith("profile_node_pin_needs_arm64: minimal"), err)
+            self.assertEqual(self.main("--dry-run", profile=profile)[0], 0)  # x86_64 needs only sha256
+            # A pins file with no arm64 runner row, or one at another version than the runner row.
+            x86_only = self.pins_file(directory, runner=PINS["runner"])
+            code, _, err = self.main("--dry-run", "--arch", "arm64", "--pins", x86_only)
+            self.assertEqual(code, 2)
+            self.assertIn("runner_pin_invalid", err)
+            self.assertEqual(self.main("--dry-run", "--pins", x86_only)[0], 0)
+            skewed = self.pins_file(directory, runner={**PINS["runner"], "version": "2.339.0"},
+                                    runner_arm64=PINS["runner_arm64"])
+            code, _, err = self.main("--dry-run", "--arch", "arm64", "--pins", skewed)
+            self.assertEqual(code, 2)
+            self.assertIn("runner_arm64 is 2.338.2, runner is 2.339.0", err)
+        self.assertEqual(self.ec2.calls, [])
+
+    def test_a_pins_override_with_an_arm64_row_is_used_for_arm64(self):
+        # A deployment's own pins file (andytown keeps runner.pins.json at another runner version) carrying both rows.
+        x64, arm = "1" * 64, "2" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            pins = self.pins_file(directory, runner={"version": "2.339.0", "sha256": x64},
+                                  runner_arm64={"version": "2.339.0", "sha256": arm})
+            for arch, sha in (("arm64", arm), ("x86_64", x64)):
+                with self.subTest(arch):
+                    code, out, err = self.main("--dry-run", "--arch", arch, "--pins", pins)
+                    self.assertEqual(code, 0, err)
+                    plan = json.loads(out)
+                    self.assertEqual(plan["steps"][2]["runner"], {"version": "2.339.0", "sha256": sha})
+                    self.assertEqual(plan["steps"][3]["tags"]["ci-runners:runner-version"], "2.339.0")
+                    self.assertEqual(self.build_json("--arch", arch, "--pins", pins)["runner"],
+                                     {"version": "2.339.0", "sha256": sha})
+
+    def test_ami_setup_names_no_architecture_and_takes_every_download_from_build_json(self):
+        text = (HERE / "ami-setup.sh").read_text()
+        for literal in ("amd64", "x64", "x86_64", "x86-64", "aarch64", "arm64"):
+            with self.subTest(literal):
+                self.assertNotRegex(text, rf"(?i)(?<![a-z0-9_]){literal}(?![a-z0-9_])")
+        self.assertIn("dpkg --print-architecture", text)
+        # Every pinned download (Node, pnpm, the runner) is by the arch's download name; Docker's apt source and the
+        # prepulled images by Debian's.
+        urls = re.findall(r"download \"(https://[^\"]+)\"", text)
+        self.assertEqual(len(urls), 3, urls)
+        for url in urls:
+            self.assertIn("-$download_arch", url)
+        self.assertIn("Architectures: $deb_arch", text)
+        self.assertIn('--platform "linux/$deb_arch"', text)
 
 
 if __name__ == "__main__":

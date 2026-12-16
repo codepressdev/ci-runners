@@ -3,6 +3,8 @@
 # controller or a runner. It turns a fresh Ubuntu 24.04 instance into the image the ec2_spot provider's instances boot
 # from: the job user, the toolchain profile's apt packages, Node, pnpm and Docker (image_profile.py), then the profile's
 # bake.sh, the pinned Actions runner, the instance agent and its unit, the profile's prepull images and its readiness.
+# It names no architecture itself: build.json's `arch_names` (build_ami.py --arch) gives the kernel's, Debian's and the
+# downloads' names, checked against `uname -m` and `dpkg --print-architecture`, and its pins are that arch's.
 # Usage: ami-setup.sh PAYLOAD_DIR   (the unpacked user data payload: build.json, agent.py, ci-spot-agent.service and
 # the profile's files under inputs/, with profile.json and bake.sh under inputs/profile/)
 # On failure it writes the step that failed to PAYLOAD_DIR/failed-step; the user data names it in the console marker.
@@ -16,8 +18,8 @@ trap 'status=$?; ((status == 0)) || printf "%s\n" "$step" > "$payload/failed-ste
 step=os
 # shellcheck source=/dev/null
 source /etc/os-release
-[[ "$EUID" == 0 && "$(uname -m)" == x86_64 && "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] \
-  || { echo 'ami-setup: needs root on an x86_64 Ubuntu 24.04 instance' >&2; false; }
+[[ "$EUID" == 0 && "$ID" == ubuntu && "$VERSION_ID" == 24.04 ]] \
+  || { echo 'ami-setup: needs root on an Ubuntu 24.04 instance' >&2; false; }
 
 # One value of build.json or the profile by its dotted key: a string or number as it is, a boolean as true/false, a
 # list one item per line, null or a missing key as nothing.
@@ -46,6 +48,10 @@ profile_json="$staged_inputs/profile/profile.json"
 profile_name="$(json_value "$profile_json" name)"
 job_user="$(json_value "$build_json" job_user)"
 runner_dir="$(json_value "$build_json" runner_dir)"
+architecture="$(json_value "$build_json" architecture)"
+uname_arch="$(json_value "$build_json" arch_names.uname)"
+deb_arch="$(json_value "$build_json" arch_names.deb)"
+download_arch="$(json_value "$build_json" arch_names.download)"
 agent_path="$(json_value "$build_json" agent_path)"
 runner_version="$(json_value "$build_json" runner.version)"
 runner_sha="$(json_value "$build_json" runner.sha256)"
@@ -56,14 +62,20 @@ want_pnpm="$(json_value "$profile_json" toolchains.pnpm)"
 need_docker="$(json_value "$profile_json" readiness.docker)"
 need_pnpm="$(json_value "$profile_json" readiness.pnpm)"
 need_clients="$(json_value "$profile_json" readiness.clients)"  # empty (absent) means true
-node_version="$(json_value "$profile_json" toolchains.node.version)"
-node_sha="$(json_value "$profile_json" toolchains.node.sha256)"
+# The Node pin of this arch, which build_ami.py resolved from the profile (toolchains.node).
+node_version="$(json_value "$build_json" node.version)"
+node_sha="$(json_value "$build_json" node.sha256)"
 profile_apt=() prepull_images=()
 json_list profile_apt "$profile_json" toolchains.apt
 json_list prepull_images "$profile_json" prepull_images
+# The instance is of the arch the build was planned for: the base image's, which build_ami.py checked.
+[[ -n "$uname_arch" && "$(uname -m)" == "$uname_arch" && "$(dpkg --print-architecture)" == "$deb_arch" ]] \
+  || { echo "ami-setup: needs a $architecture instance ($uname_arch, $deb_arch)" >&2; false; }
+[[ "$download_arch" =~ ^[a-z0-9_]+$ ]] || false
 [[ "$runner_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$runner_sha" =~ ^[a-f0-9]{64}$ ]] || false
+[[ -z "$node_version" || "$node_sha" =~ ^[a-f0-9]{64}$ ]] || false
 [[ "$want_pnpm" != true || ( "$pnpm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$pnpm_sha" =~ ^[a-f0-9]{64}$ ) ]] || false
-echo "ami-setup: profile $profile_name (docker=$want_docker pnpm=$want_pnpm node=${node_version:-none})"
+echo "ami-setup: profile $profile_name on $architecture (docker=$want_docker pnpm=$want_pnpm node=${node_version:-none})"
 
 scratch="$(mktemp -d /tmp/ci-runners-ami.XXXXXX)"
 chmod 0755 "$scratch"
@@ -92,16 +104,16 @@ id -u "$job_user" > /dev/null 2>&1 || useradd --create-home --shell /bin/bash "$
 
 step=node
 if [[ -n "$node_version" ]]; then
-  # The official linux-x64 build links libatomic.so.1, which a profile without a compiler toolchain does not pull in.
+  # The official Linux builds link libatomic.so.1, which a profile without a compiler toolchain does not pull in.
   apt_get install -y --no-install-recommends libatomic1
-  download "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz" "node-$node_version.tar.xz" "$node_sha"
+  download "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-$download_arch.tar.xz" "node-$node_version.tar.xz" "$node_sha"
   tar -xJf "node-$node_version.tar.xz" --strip-components=1 -C /usr/local
   [[ "$(node --version)" == "v$node_version" ]]
 fi
 
 step=pnpm
 if [[ "$want_pnpm" == true ]]; then
-  download "https://github.com/pnpm/pnpm/releases/download/v$pnpm_version/pnpm-linux-x64.tar.gz" pnpm.tar.gz "$pnpm_sha"
+  download "https://github.com/pnpm/pnpm/releases/download/v$pnpm_version/pnpm-linux-$download_arch.tar.gz" pnpm.tar.gz "$pnpm_sha"
   install -d /opt/pnpm
   tar -xzf pnpm.tar.gz -C /opt/pnpm
   ln -sfn /opt/pnpm/pnpm /usr/local/bin/pnpm
@@ -118,7 +130,7 @@ Types: deb
 URIs: https://download.docker.com/linux/ubuntu
 Suites: $VERSION_CODENAME
 Components: stable
-Architectures: amd64
+Architectures: $deb_arch
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
   apt_get update
@@ -130,13 +142,13 @@ fi
 
 step=bake
 # The profile's own bake, sourced: every function and variable above is available to it (staged_inputs, job_user,
-# runner_dir, node_version, pnpm_version, download, apt_get).
+# runner_dir, node_version, pnpm_version, deb_arch, download_arch, download, apt_get).
 # shellcheck source=/dev/null
 source "$staged_inputs/profile/bake.sh"
 cd "$scratch"
 
 step=runner
-download "https://github.com/actions/runner/releases/download/v$runner_version/actions-runner-linux-x64-$runner_version.tar.gz" runner.tar.gz "$runner_sha"
+download "https://github.com/actions/runner/releases/download/v$runner_version/actions-runner-linux-$download_arch-$runner_version.tar.gz" runner.tar.gz "$runner_sha"
 install -d -o "$job_user" -g "$job_user" "$runner_dir"
 tar -xzf runner.tar.gz -C "$runner_dir"
 chown -R "$job_user:$job_user" "$runner_dir"
@@ -151,10 +163,10 @@ systemctl daemon-reload
 systemctl enable ci-spot-agent.service
 
 step=prepull
-# Service-container images the profile lists, by tag, for amd64. A tag that does not pull is left out ("not baked")
+# Service-container images the profile lists, by tag, for this arch. A tag that does not pull is left out ("not baked")
 # and the build goes on: a job naming it pulls it as before.
 for tag in "${prepull_images[@]}"; do
-  if docker pull --quiet --platform linux/amd64 "$tag" > /dev/null; then
+  if docker pull --quiet --platform "linux/$deb_arch" "$tag" > /dev/null; then
     echo "ami-setup: baked $tag"
   else
     echo "ami-setup: $tag did not pull; not baked" >&2
