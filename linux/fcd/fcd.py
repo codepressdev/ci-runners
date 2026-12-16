@@ -94,13 +94,18 @@ PHASE_ERRORS = {
 }
 # (vCPUs, guest GiB), as the legacy pool's classes: the default shape of each class. FCD_CLASS_SHAPES overrides a
 # class's shape (Config.shape); with it unset, every shape is this one.
-CLASSES = {"small": (2, 8), "medium": (4, 16), "large": (8, 32), "medium-lite": (4, 8), "fast": (2, 2)}
+CLASSES = {"small": (2, 8), "medium": (4, 16), "large": (8, 32), "medium-lite": (4, 8), "fast": (2, 2),
+           "medium-4c": (4, 16)}
 # medium-lite: a 4 vCPU / 8 GiB slice for medium jobs that use about a third of a medium VM. No image build
 # makes a snapshot of it (the builder, rebuild-plan.sh and image_refresh.py name only the three classes above), so its
 # snapshot is refused as missing and every create of it cold boots; its scratch figures are small's (same 8 GiB guest),
 # and it keeps no warm pool (that pool is restored VMs). Nothing creates one until the scheduler's config.json names the
 # class, so this daemon behaves exactly as before for small, medium and large.
-SNAPSHOT_LESS_CLASSES = frozenset({"medium-lite"})
+# medium-4c: a 4 vCPU / 16 GiB slice, medium's memory at two fewer vCPUs than medium's served 6, for medium jobs that
+# need medium's memory but not its cores (a bundle build using about 2.3 cores and peaking near 5.5 GB RSS).
+# Like medium-lite it has no snapshot, cold boots and keeps no warm pool; its scratch figures are medium's (same 16 GiB
+# guest). Nothing creates one until the scheduler's config.json names the class.
+SNAPSHOT_LESS_CLASSES = frozenset({"medium-lite", "medium-4c"})
 # The oldest Firecracker fcd runs: GHSA-48ww-rqpp-2mgm (CVE-2026-122192) lets guest root read or modify VMM
 # memory after a restore with the File memory backend plus a balloon, which is how fcd restores. Fixed in 1.16.2 and
 # 1.17.0; fcd refuses to start, and so to boot or restore any VM, below it.
@@ -601,6 +606,7 @@ class Config:
             "large": self.scratch_large_gib,
             "medium-lite": self.scratch_small_gib,
             "fast": self.scratch_small_gib,
+            "medium-4c": self.scratch_medium_gib,
         }[klass]
         return int(gib * GIB) // 4096 * 4096
 
@@ -611,6 +617,7 @@ class Config:
             "large": self.scratch_expect_large_gib,
             "medium-lite": self.scratch_expect_small_gib,
             "fast": self.scratch_expect_small_gib,
+            "medium-4c": self.scratch_expect_medium_gib,
         }[klass]
         return int(gib * GIB)
 
@@ -722,6 +729,7 @@ class Config:
             "large": self.warm_large,
             "medium-lite": 0,
             "fast": self.warm_fast,
+            "medium-4c": 0,
         }[klass]
 
 
@@ -4867,7 +4875,7 @@ class Fcd:
         return await self.host.snapshot_reclaim(req.get("keep", 1))
 
     # -- cold-boot image generations: fcd stages, tests, activates and rolls back the image every cold boot
-    # (medium-lite, fast, and the fallback of every class) clones, without a restart.
+    # (medium-lite, medium-4c, fast, and the fallback of every class) clones, without a restart.
 
     async def op_image_stage(self, req, conn):
         if self.closing:

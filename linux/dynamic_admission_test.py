@@ -382,6 +382,23 @@ class ShapeChangeFallbackTests(unittest.TestCase):
         own = history.forecast("medium-lite", ("CI", "build"), lite)
         self.assertEqual((own["source"], own["p90"]["memory_gib"]), ("job", 1))
 
+    def test_medium_4c_borrows_its_jobs_medium_history_at_its_own_shape(self):
+        # medium-4c (4x16) goes live, as medium-lite did, for a job (a bundle build) with only medium
+        # (6x16) history. It borrows that history: CPU scaled to its 4 vCPUs, memory as measured (the same 16 GiB guest).
+        four = {"vcpus": 4, "memory_gib": 16}
+        job = ("CI", "bundle")
+        history = Forecasts({"min_samples": 3})
+        for memory in (5, 5.3, 5.5):
+            history.note(timeline(memory=memory, cpu=600, job_name="bundle", shape=dict(self.NEW)))
+        result = history.forecast("medium-4c", job, four)
+        self.assertEqual((result["source"], result["from_shape"], result["samples"]), ("job_other_class", self.NEW, 3))
+        before = history.forecast("medium", job, self.NEW)
+        self.assertEqual(result["p90"]["memory_gib"], before["p90"]["memory_gib"])
+        self.assertLess(result["p90"]["memory_gib"], 16)
+        self.assertAlmostEqual(result["p90"]["cpu_cores"], before["p90"]["cpu_cores"] * 4 / 6)
+        decision = trained().decide("medium-4c", result, snapshot(), [], 30)
+        self.assertEqual((decision["signal"], decision["allowed"]), ("headroom", True))
+
     def test_new_shape_own_history_takes_over_at_min_samples(self):
         history = self.history(20)
         for index in range(19):
@@ -466,6 +483,24 @@ class ShapeCeilingTests(unittest.TestCase):
         cpu = snapshot(cpu_idle_cores=5.0)
         self.assertEqual(trained().decide("medium", forecast(), cpu, [], 30)["signal"], "headroom")
         self.assertEqual(trained().decide("medium", forecast(), cpu, [self.ceiling()], 30)["signal"], "cpu_idle")
+
+    def test_an_unknown_medium_4c_vm_is_charged_its_4x16_ceiling_and_the_other_classes_still_start(self):
+        # The medium-lite failure for medium-4c: a pending medium-4c VM with no history in any class is charged
+        # its 4 vCPU / 16 GiB ceiling, so small, medium and large creates are judged on room, never unknown_forecast.
+        four = {"vcpus": 4, "memory_gib": 16}
+        unknown = Forecasts({}).forecast("medium-4c", ("CI", "unseen"), four)
+        self.assertEqual(unknown["source"], "insufficient_history")
+        ceiling = pending_demand(shape_ceiling_demand(four, 5.0, 500.0))
+        for kind in ("small", "medium", "large"):
+            with self.subTest(kind=kind):
+                decision = trained().decide(kind, forecast(), snapshot(), [ceiling], 30)
+                self.assertEqual((decision["signal"], decision["allowed"], decision["pending_shape_ceiling"]),
+                                 ("headroom", True, 1))
+                self.assertEqual(decision["headroom"]["pending"],
+                                 {"memory_gib": 16.0, "cpu_cores": 4.0, "disk_write_bps": 500.0, "scratch_gib": 5.0})
+        # Charging the unknown demand itself is what turned the routes off.
+        self.assertEqual(trained().decide("medium", forecast(), snapshot(), [pending_demand(unknown["p90"])], 30)["signal"],
+                         "unknown_forecast")
 
     def test_a_candidates_own_unknown_forecast_still_refuses_it(self):
         unknown = Forecasts({}).forecast("medium-lite", ("CI", "unseen"), self.LITE)

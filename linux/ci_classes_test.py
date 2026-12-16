@@ -192,6 +192,39 @@ class DefaultRegistryTests(Case):
         self.assertEqual((cfg.charge_gib["medium-lite"], cfg.peak_default_gib["medium-lite"],
                           cfg.scratch_default_gib["medium-lite"], cfg.warm["medium-lite"]), (2, 8.0, 3.0, 0))
 
+    def test_medium_4c_is_served_only_when_config_names_it(self):
+        # Without `classes` (the live config today) the registry, its labels, figures and snapshot-less set are as
+        # before, and no job's labels map to medium-4c.
+        cfg = self.load(BASE_CONFIG)
+        self.assertEqual(cfg.classes, ci_classes.DEFAULT)
+        self.assertNotIn("medium-4c", cfg.classes.names)
+        self.assertIsNone(cfg.classes.class_of(["self-hosted", "Linux", "X64", "ci-runners-medium-4c"]))
+        self.assertNotIn("medium-4c", ci_classes.DEFAULT.names)
+        for setting in ci_classes.SETTINGS:
+            self.assertEqual(getattr(cfg, setting), TODAY[setting], setting)
+        # Named in config, it is a 4 vCPU / 16 GiB local class placed with medium, with medium's admission figures
+        # (the same 16 GiB guest) and no warm runners; medium and medium-lite keep theirs.
+        names = [*TODAY["names"], "medium-lite", "medium-4c"]
+        cfg = self.load({**BASE_CONFIG, "classes": [{"name": kind} for kind in names]})
+        registry = cfg.classes
+        self.assertEqual(registry.names, tuple(names))
+        self.assertEqual(registry.class_of(["ci-runners-medium-4c", "X64", "Linux", "self-hosted"]), "medium-4c")
+        self.assertEqual(registry.labels("medium-4c"), ["self-hosted", "Linux", "X64", "ci-runners-medium-4c"])
+        self.assertEqual(registry.class_of(["self-hosted", "Linux", "X64", "ci-runners-medium"]), "medium")
+        self.assertEqual(registry.class_of(["self-hosted", "Linux", "X64", "ci-runners-medium-lite"]), "medium-lite")
+        self.assertEqual((registry.size_of("medium-4c"), registry.placement_of("medium-4c")), ("medium-4c", "medium"))
+        self.assertEqual(registry.placement_classes, TODAY["placement"])
+        self.assertEqual(registry.provider_of("medium-4c"), "local")
+        self.assertEqual(registry.vcpus()["medium-4c"], 4)
+        for setting in ci_classes.SETTINGS:
+            self.assertEqual({k: v for k, v in getattr(cfg, setting).items() if k not in ("medium-lite", "medium-4c")},
+                             TODAY[setting], setting)
+        self.assertEqual((cfg.charge_gib["medium-4c"], cfg.peak_default_gib["medium-4c"],
+                          cfg.scratch_default_gib["medium-4c"], cfg.warm["medium-4c"]), (4, 12.0, 5.0, 0))
+        self.assertEqual(tuple(cfg.charge_gib[k] for k in ("medium", "medium-4c")), (TODAY["charge_gib"]["medium"],) * 2)
+        self.assertEqual((cfg.charge_gib["medium-lite"], cfg.peak_default_gib["medium-lite"],
+                          cfg.scratch_default_gib["medium-lite"], cfg.warm["medium-lite"]), (2, 8.0, 3.0, 0))
+
 
 class RefusedRegistryTests(Case):
     BAD = {

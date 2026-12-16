@@ -1369,6 +1369,24 @@
                   "maximum": 64
                 }
               ]
+            },
+            "medium-4c": {
+              "description": "[vCPUs, GiB] of medium-4c.",
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 64
+                }
+              ]
             }
           }
         },

@@ -3763,7 +3763,8 @@ class StandbyHostTest(RestoreHostCase):
 
     async def test_the_pool_reports_each_standby_by_id_and_age(self):
         self.assertEqual(
-            self.host.standby_status(), {"small": [], "medium": [], "large": [], "medium-lite": [], "fast": []}
+            self.host.standby_status(),
+            {"small": [], "medium": [], "large": [], "medium-lite": [], "fast": [], "medium-4c": []},
         )
         for _ in range(2):
             await self.host._make_standby(self.snapshot)
@@ -3984,7 +3985,7 @@ class WarmPoolTest(DaemonCase):
         await self.fill()
         self.assertEqual(
             {k: self.ready(k) for k in fcd.CLASSES},
-            {"small": 2, "medium": 2, "large": 1, "medium-lite": 0, "fast": 0},
+            {"small": 2, "medium": 2, "large": 1, "medium-lite": 0, "fast": 0, "medium-4c": 0},
         )
         status = self.fcd.warm_status()
         self.assertEqual(status["small"], {"ready": 2, "building": 0, "target": 2})

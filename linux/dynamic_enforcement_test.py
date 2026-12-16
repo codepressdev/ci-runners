@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import ci_classes
 import dynamic_admission
 from dynamic_admission_test import SHAPE, snapshot, timeline
 import scheduler
@@ -92,9 +93,15 @@ class DynamicConfigTests(unittest.TestCase):
 
 
 class DynamicEnforcementTests(SchedulerCase):
-    def prepare(self, classes=("medium",), warm=None, **settings):
+    def prepare(self, classes=("medium",), warm=None, registry=None, **settings):
+        # registry: config.json `classes` as ci_classes.parse reads them, with the class's own charge and scratch
+        # figures and the suite's 1 GiB peak default; None: the default registry.
+        figures = {} if registry is None else {
+            "classes": registry, "charge_gib": registry.defaults("charge_gib"),
+            "scratch_default_gib": registry.defaults("scratch_default_gib"),
+            "peak_default_gib": dict.fromkeys(registry.names, 1.0)}
         self.sched = self.make(dynamic_classes=list(classes), warm=warm if warm is not None else {"medium": 2},
-                               dynamic_admission={**dynamic_admission.DEFAULTS, "min_samples": 1, **settings})
+                               dynamic_admission={**dynamic_admission.DEFAULTS, "min_samples": 1, **settings}, **figures)
         self.sched.shapes = {kind: dict(SHAPE) for kind in LINUX}
         for kind in LINUX:
             self.sched.forecasts.note(timeline(**{"class": kind}))
@@ -877,6 +884,50 @@ class DynamicEnforcementTests(SchedulerCase):
                     self.assertEqual({kind for kind, _ in creates}, {"medium"})
                 if source == "shape_ceiling":
                     self.assertEqual(decision["headroom"]["pending"]["cpu_cores"], 4)
+
+    async def test_a_medium_4c_vm_with_no_history_of_its_own_leaves_the_other_routes_on(self):
+        # medium-4c (4x16), configured as the host will name it, starts with no history, as medium-lite did.
+        # Its pipeline VM borrows its job's medium history, or is charged its 4x16 ceiling with medium's scratch, never
+        # unknown demand: a medium create is admitted, and on a tight host refused on the resource, not unknown_forecast.
+        registry = ci_classes.parse([{"name": kind} for kind in (*LINUX, "medium-4c")])
+        four = {"vcpus": 4, "memory_gib": 16}
+        cases = (("bundle", "job_other_class", False), ("unseen", "shape_ceiling", False),
+                 (None, "shape_ceiling", False), ("unseen", "shape_ceiling", True))
+        for job_name, source, tight in cases:
+            with self.subTest(job=job_name, tight=tight):
+                self.prepare(classes=("medium", "medium-4c"), warm={}, registry=registry)
+                self.assertEqual(self.sched.cfg.charge_gib, {**registry.defaults("charge_gib")})
+                self.assertEqual(self.sched.cfg.charge_gib["medium-4c"], self.sched.cfg.charge_gib["medium"])
+                if tight:
+                    # The ceiling's 4 cores and the candidate's 2 exceed 5 idle cores.
+                    self.sched.host_sample["cpu_idle_cores"] = 5
+                self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
+                self.sched.forecasts.note(timeline(job_name="bundle", shape={"vcpus": 6, "memory_gib": 16}))
+                self.sched.shapes["medium-4c"] = dict(four)
+                if job_name is None:
+                    vm = scheduler.Vm("medium-4c", self.clock(), state="creating", shape=dict(four))
+                else:
+                    job = self.queued("medium-4c", self.clock(), job_name)
+                    job.status = "assigned"
+                    vm = scheduler.Vm("medium-4c", self.clock(), state="assigned", job_id=job.id, shape=dict(four))
+                self.sched.vms = [vm]
+                [charge] = self.sched.shadow_pending(self.clock(), update=False)
+                self.assertEqual(charge.get("source"), "shape_ceiling" if source == "shape_ceiling" else None)
+                self.queued("medium", self.clock(), "bundle")
+                creates = self.capture_creates()
+                self.sched.plan(self.clock())
+                self.assertNotIn("unknown_forecast", self.sched.last_decision["refused"])
+                decision = self.sched.status()["admission"]["decision"]["dynamic"]["per_class"]["medium"]
+                self.assertEqual(decision["pending_shape_ceiling"], int(source == "shape_ceiling"))
+                if tight:
+                    self.assertEqual(decision["signal"], "cpu_idle")
+                    self.assertEqual(creates, [])
+                else:
+                    self.assertEqual(decision["signal"], "headroom")
+                    self.assertEqual({kind for kind, _ in creates}, {"medium"})
+                if source == "shape_ceiling":
+                    self.assertEqual(decision["headroom"]["pending"]["cpu_cores"], 4)
+                    self.assertEqual(decision["headroom"]["pending"]["memory_gib"], 16)
 
     async def test_default_off_keeps_exact_plans_and_policy_status(self):
         results = []

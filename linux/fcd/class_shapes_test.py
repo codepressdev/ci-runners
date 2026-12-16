@@ -27,7 +27,7 @@ def from_env(value=None):
 
 class ParseTest(unittest.TestCase):
     def test_unset_or_empty_keeps_every_class_at_its_old_shape(self):
-        self.assertEqual(fcd.CLASSES, {**DEFAULTS, "medium-lite": (4, 8), "fast": (2, 2)})
+        self.assertEqual(fcd.CLASSES, {**DEFAULTS, "medium-lite": (4, 8), "fast": (2, 2), "medium-4c": (4, 16)})
         for value in (None, ""):
             cfg = from_env(value)
             self.assertEqual(cfg.class_shapes, "")
@@ -361,9 +361,10 @@ class MediumLiteTest(fixtures.RestoreHostCase):
         self.assertEqual(cfg.shape("medium-lite"), (4, 8))
         self.assertEqual(cfg.pinned_classes, frozenset(DEFAULTS))
         self.assertEqual(
-            {k: cfg.warm_base(k) for k in fcd.CLASSES}, {"small": 2, "medium": 2, "large": 1, "medium-lite": 0, "fast": 0}
+            {k: cfg.warm_base(k) for k in fcd.CLASSES},
+            {"small": 2, "medium": 2, "large": 1, "medium-lite": 0, "fast": 0, "medium-4c": 0},
         )
-        self.assertEqual(fcd.SNAPSHOT_LESS_CLASSES, {"medium-lite"})
+        self.assertEqual(fcd.SNAPSHOT_LESS_CLASSES, {"medium-lite", "medium-4c"})
 
     def test_an_unknown_class_name_is_still_refused(self):
         for bad in ("medium_lite=4x8", "mediumlite=4x8", "Medium-Lite=4x8", "medium-lite-x=4x8", "fats=2x2", "huge=4x8"):
@@ -384,6 +385,48 @@ class MediumLiteTest(fixtures.RestoreHostCase):
         )
         self.assertIsNone(self.host.snapshot_for("medium-lite"))
         self.assertEqual({k: self.host.snapshot_for(k).shape for k in DEFAULTS}, DEFAULTS)
+
+
+class MediumFourCoreTest(fixtures.RestoreHostCase):
+    """medium-4c: a snapshot-less 4 vCPU / 16 GiB class, medium's memory at fewer cores. Unless the env reshapes it, small,
+    medium, large and medium-lite keep their shapes, snapshots, warm targets and scratch figures."""
+
+    def test_the_other_classes_keep_their_shapes_and_medium_4c_is_4x16_with_mediums_scratch_and_no_warm_pool(self):
+        cfg = from_env()
+        for klass, shape in {**DEFAULTS, "medium-lite": (4, 8), "fast": (2, 2)}.items():
+            self.assertEqual((cfg.shape(klass), cfg.serving_shapes(klass)), (shape, {shape}))
+        self.assertEqual(cfg.shape("medium-4c"), (4, 16))
+        self.assertIn("medium-4c", fcd.SNAPSHOT_LESS_CLASSES)
+        self.assertEqual(cfg.pinned_classes, frozenset(DEFAULTS))
+        self.assertEqual(cfg.warm_base("medium-4c"), 0)
+        self.assertEqual(cfg.scratch_bytes("medium-4c"), cfg.scratch_bytes("medium"))
+        self.assertEqual(cfg.scratch_expected_bytes("medium-4c"), cfg.scratch_expected_bytes("medium"))
+        self.assertEqual(cfg.scratch_bytes("medium-lite"), cfg.scratch_bytes("small"))
+        # FCD_CLASS_SHAPES's live value reshapes only medium.
+        served = from_env("medium=6x16")
+        self.assertEqual((served.shape("medium"), served.shape("medium-4c"), served.shape("medium-lite")),
+                         ((6, 16), (4, 16), (4, 8)))
+
+    def test_near_miss_names_are_refused(self):
+        for bad in ("medium_4c=4x16", "medium4c=4x16", "Medium-4C=4x16", "medium-4c-x=4x16", "medium-4=4x16"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unknown class"):
+                fcd.parse_class_shapes(bad)
+        self.assertEqual(fcd.parse_class_shapes("medium-4c=4x16"), {"medium-4c": (4, 16)})
+
+    async def test_discovery_cold_boots_medium_4c_and_leaves_the_original_snapshots_as_they_were(self):
+        for klass in DEFAULTS:
+            fixtures.write_snapshot(self.snapshots, klass)
+        await self.host._discover_snapshots()
+        await self.host.verify_task
+        self.assertEqual({k: self.host.restore_status(k)["state"] for k in DEFAULTS}, dict.fromkeys(DEFAULTS, "ready"))
+        self.assertEqual(self.host.restore_status("medium-4c"), {"state": "refused", "error": "cold_boot_class"})
+        self.assertIsNone(self.host.snapshot_for("medium-4c"))
+        self.assertEqual({k: self.host.snapshot_for(k).shape for k in DEFAULTS}, DEFAULTS)
+        # So a create cold boots it at 4 vCPUs and 16 GiB.
+        vm = self.vm("medium-4c")
+        self.assertEqual((vm.vcpu, vm.memory_gib), (4, 16))
+        self.assertEqual(fcd.vm_config(self.cfg, vm, "/k/vmlinux")["machine-config"],
+                         {"vcpu_count": 4, "mem_size_mib": 16384, "smt": False})
 
 
 class FastTest(fixtures.RestoreHostCase):

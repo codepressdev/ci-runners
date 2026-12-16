@@ -51,7 +51,7 @@ BUILDER_MEMORY_GIB = (1, 64)
 DEFAULT_MEM_RESERVE_GIB = 48.0
 COPY_MODES = ("sparse", "full")
 # The classes a shape may be set for and its bounds: fcd.CLASSES, fcd.SHAPE_VCPUS and fcd.SHAPE_GIB.
-SHAPE_CLASSES = ("small", "medium", "large", "medium-lite", "fast")
+SHAPE_CLASSES = ("small", "medium", "large", "medium-lite", "fast", "medium-4c")
 SHAPE_VCPUS = (1, 16)
 SHAPE_GIB = (2, 64)
 # `mode` (pool or controller) is ci_runtime_config.host_mode's to check; these settings do not read it.

@@ -59,7 +59,9 @@ class ConfigTest(unittest.TestCase):
         cfg = fcd.Config()
         self.assertEqual(
             {k: cfg.scratch_expected_bytes(k) for k in fcd.CLASSES},
-            {"small": 3 * GIB, "medium": 5 * GIB, "large": 8 * GIB, "medium-lite": 3 * GIB, "fast": 3 * GIB},  # medium-lite and fast: small's
+            # medium-lite and fast: small's; medium-4c: medium's (the same 16 GiB guest)
+            {"small": 3 * GIB, "medium": 5 * GIB, "large": 8 * GIB, "medium-lite": 3 * GIB, "fast": 3 * GIB,
+             "medium-4c": 5 * GIB},
         )
         with patch.dict(os.environ, {"FCD_SCRATCH_EXPECT_MEDIUM_GIB": "7.5"}, clear=True):
             self.assertEqual(fcd.Config.from_env().scratch_expected_bytes("medium"), int(7.5 * GIB))
@@ -1321,7 +1323,8 @@ class ReadingsTest(HostCase):
         self.assertTrue(status["ready"])
         self.assertGreater(status["total_bytes"], 0)
         self.assertLessEqual(status["free_bytes"], status["total_bytes"])
-        self.assertEqual(status["caps_bytes"], {"small": 6 * GIB, "medium": 12 * GIB, "large": 24 * GIB, "medium-lite": 6 * GIB, "fast": 6 * GIB})
+        self.assertEqual(status["caps_bytes"], {"small": 6 * GIB, "medium": 12 * GIB, "large": 24 * GIB, "medium-lite": 6 * GIB,
+                                                "fast": 6 * GIB, "medium-4c": 12 * GIB})
         self.assertEqual(status["owned"], 0)
         self.host.scratch_ok, self.host.scratch_error = False, "scratch_dir_not_mounted"
         status = self.host.scratch_status()

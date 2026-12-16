@@ -3,7 +3,7 @@
 `config.json` may carry `classes: [{name, labels, provider, placement_class, ...}]`. Without it the
 registry is the four local Linux classes (default_classes), labelled with the deployment's label prefix
 (ci_names.py: `<label_prefix>-<class>`). An entry for one of those names, or for a config-only local class in
-OPTIONAL_LOCAL_CLASSES (`medium-lite`), inherits that class's values for whatever it leaves out; a new class names
+OPTIONAL_LOCAL_CLASSES (`medium-lite`, `medium-4c`), inherits that class's values for whatever it leaves out; a new class names
 its labels, and a new local class every admission figure. Stdlib only, so the scheduler, its status page and any
 report reads classes from here.
 
@@ -91,10 +91,14 @@ def optional_local_classes(label_prefix=ci_names.DEFAULT.label_prefix):
     (`{"name": "medium-lite"}`) brings these values. medium-lite is a 4 vCPU / 8 GiB fcd VM for medium jobs that use
     about a third of a medium VM. It is placed with medium (/place's `route_medium` answers for it, as small's does
     for fast), and its admission figures are small's, the other 8 GiB guest, with medium's scratch expectation lowered
-    to small's. No snapshot is built for it, so it cold boots and keeps no warm runners."""
+    to small's. medium-4c is a 4 vCPU / 16 GiB fcd VM for medium jobs that need medium's memory but not its cores:
+    placed with medium too, with medium's admission figures (the same 16 GiB guest). No snapshot is built for either, so
+    they cold boot and keep no warm runners."""
     return (
         RunnerClass("medium-lite", tuple(linux_labels("medium-lite", label_prefix)), LOCAL, "medium", "medium-lite",
                     4, 2, 8.0, 3.0, 0),
+        RunnerClass("medium-4c", tuple(linux_labels("medium-4c", label_prefix)), LOCAL, "medium", "medium-4c",
+                    4, 4, 12.0, 5.0, 0),
     )
 
 
