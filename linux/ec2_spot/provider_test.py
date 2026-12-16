@@ -48,14 +48,22 @@ class Clock:
 
 
 class FakeGithub:
-    """scheduler.GitHub.job: the flat record of a job, or None for a 404."""
+    """scheduler.GitHub.job: the flat record of a job, or None for a 404; scheduler.GitHub.runners: the repository's
+    runners, or each of `runner_errors` raised in turn first."""
 
     def __init__(self):
         self.records, self.reads = {}, []
+        self.listed, self.runner_errors, self.runner_reads = [], [], 0
 
     def job(self, job_id):
         self.reads.append(job_id)
         return self.records.get(job_id)
+
+    def runners(self):
+        self.runner_reads += 1
+        if self.runner_errors:
+            raise self.runner_errors.pop(0)
+        return [dict(runner) for runner in self.listed]
 
 
 def settings(url, **over):
@@ -553,7 +561,8 @@ class RestartTests(FleetCase):
         tags = {TAG_DEPLOYMENT: DEPLOYMENT, TAG_CLASS: KIND, TAG_JOB: "5", TAG_MARKET: "spot",
                 TAG_TOKEN: provider.digest(token), TAG_CONFIGURED: str(int(T0 - 100))}
         kept = self.ec2.add_instance(tags, launch_time=T0 - 900)
-        unknown = self.ec2.add_instance({**tags, TAG_TOKEN: provider.digest("other")}, launch_time=T0 - 900)
+        unconfigured = {k: v for k, v in tags.items() if k != TAG_CONFIGURED}
+        unknown = self.ec2.add_instance({**unconfigured, TAG_TOKEN: provider.digest("other")}, launch_time=T0 - 900)
         other_deployment = self.ec2.add_instance({**tags, TAG_DEPLOYMENT: "another-ci"}, launch_time=T0 - 900)
         untagged = self.ec2.add_instance({k: v for k, v in tags.items() if k != TAG_CONFIGURED},
                                          launch_time=T0 - 900)  # its configured tag was lost before the restart
@@ -591,6 +600,150 @@ class RestartTests(FleetCase):
         await self.tick()
         await self.tick()
         self.assertEqual(self.ec2.instances[racing]["state"], "running")
+
+
+class ReplacementTests(FleetCase):
+    """The controller is replaced: a fresh process, with no state.json, finds the previous one's instances."""
+
+    async def run_one_job(self):
+        """Job 1 runs on its instance under the first controller; job 2's instance is still booting. Both ids."""
+        self.queue(1, 2)
+        await self.plan({KIND: 2})
+        creates = await self.plan({KIND: 2})
+        running = next(i for i, item in self.ec2.instances.items() if item["tags"][TAG_JOB] == "1")
+        booting = next(i for i in self.ec2.instances if i != running)
+        for instance_id in (running, booting):
+            self.ec2.instances[instance_id]["state"] = "running"  # both booted
+        vm = await self.hand_over(next(name for _, name in creates if name.endswith(running)))
+        self.assertEqual((await self.call("/host/hello", running, self.token(running)))[0], 200)
+        await self.fleet.settle()
+        self.jobs[1].status, self.jobs[1].vm, self.jobs[1].runner_name = "in_progress", vm, vm.runner_name
+        return running, booting
+
+    def replace(self, jobs=None):
+        """A new controller: a new fleet with nothing in memory, and a scheduler that saved no VM rows. Its job view
+        is what GitHub's events told it since it started (`jobs`, with no VM bound)."""
+        self.jobs = jobs if jobs is not None else {}
+        self.providers = {}
+        return self.make(ctx=self.context(providers=self.providers))
+
+    async def test_a_running_job_survives_a_controller_replacement_and_its_instance_is_reaped_after(self):
+        running, booting = await self.run_one_job()
+        self.gh.listed = [{"name": "ci-" + running, "status": "online", "busy": True}]
+        terminated_before = len(self.ec2.actions("TerminateInstances"))
+        self.gone.clear()
+        new = self.replace({1: job(1, status="in_progress", runner_name="ci-" + running)})
+        await self.tick(new)  # the sweep
+        await self.tick(new)  # the reaper
+        self.assertEqual(self.ec2.instances[running]["state"], "running")
+        self.assertEqual(self.ec2.instances[booting]["state"], "terminated")  # never configured: a stray
+        self.assertEqual((new.counters["adopted"], new.counters["reaped_unknown"]), (1, 1))
+        self.assertEqual(new.health()["adopted"], 1)
+        [(_, adopted)] = [entry for entry in self.logs if entry[0] == "ec2_adopted"]
+        self.assertEqual((adopted["instance"], adopted["job"], adopted["runner_busy"]), (running, 1, True))
+        self.assertNotIn("ci-" + running, [name for name, *_ in self.gone])
+        self.assertNotIn(f"{PROVIDER}:{running}", self.providers)  # the scheduler is never handed it
+        # Its job runs on for an hour, the sweep reading it every 30 s: nothing touches it, nothing launches.
+        for _ in range(120):
+            self.clock.advance(30)
+            await self.tick(new)
+        self.assertEqual(self.ec2.instances[running]["state"], "running")
+        self.assertEqual(len(self.ec2.actions("TerminateInstances")), terminated_before + 1)
+        fleets = len(self.ec2.params("CreateFleet"))
+        self.assertEqual(await self.plan({KIND: 1}, fleet=new), [])  # never handed to the scheduler
+        self.assertEqual(len(self.ec2.params("CreateFleet")), fleets)
+        # A spot notice reaches the new controller with the job's run, found by its runner's name.
+        token = self.token(running)
+        self.assertEqual(await self.call("/host/interrupt", running, token, fleet=new, action="terminate"),
+                         (200, {"recorded": True}))
+        [record] = new.interrupts
+        self.assertEqual((record["job_id"], record["run_id"], record["run_attempt"]), (1, 70, 1))
+        # The job ends: the agent's exit is accepted, the scheduler (with no VM for it) is not told, and the
+        # instance is terminated exit_grace_s later if it has not powered off.
+        self.assertEqual(await self.call("/host/hello", running, token, fleet=new), (403, {"error": "already_configured"}))
+        self.assertEqual(await self.call("/host/exit", running, token, fleet=new, exit={"code": 0}),
+                         (200, {"recorded": True}))
+        self.assertEqual(self.gone, [])
+        self.clock.advance(299)
+        await self.tick(new)
+        self.assertEqual(self.ec2.instances[running]["state"], "running")
+        self.clock.advance(1)
+        await self.tick(new)
+        self.assertEqual(self.ec2.instances[running]["state"], "terminated")
+        self.assertEqual(new.counters["reaped_exit_grace"], 1)
+        self.assertEqual(new.health()["adopted"], 0)
+
+    async def test_github_failing_during_the_first_sweep_still_keeps_a_configured_instance(self):
+        running, booting = await self.run_one_job()
+        self.gh.runner_errors = [scheduler.GithubError(403, "API rate limit exceeded", "/actions/runners")] * 3
+        new = self.replace()
+        await self.tick(new)
+        await self.tick(new)
+        # Adopted by its configured tag alone. The booting one, whose busy state GitHub could not give, waits.
+        self.assertEqual(self.ec2.instances[running]["state"], "running")
+        self.assertEqual(self.ec2.instances[booting]["state"], "running")
+        self.assertEqual((new.counters["adopted"], new.counters["runner_list_failed"]), (1, 1))
+        self.assertEqual(new.counters["adoption_deferred"], 1)
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        # GitHub keeps failing past hello_timeout_s after the booting one's launch: it is taken for a stray. The
+        # configured one is still kept.
+        self.clock.advance(600)
+        await self.tick(new)
+        await self.tick(new)
+        self.assertEqual(self.ec2.instances[booting]["state"], "terminated")
+        self.assertEqual(self.ec2.instances[running]["state"], "running")
+        self.assertEqual(new.counters["reaped_unknown"], 1)
+
+    async def test_github_answering_again_decides_a_booting_instance_by_its_runner(self):
+        running, booting = await self.run_one_job()
+        self.ec2.instances[running]["tags"].pop(TAG_CONFIGURED)  # the first controller died before tagging it
+        self.gh.runner_errors = [scheduler.GithubError(None, "timed out", "/actions/runners")]
+        new = self.replace()
+        await self.tick(new)
+        self.assertEqual(new.counters["adoption_deferred"], 2)
+        self.gh.listed = [{"name": "ci-" + running, "status": "online", "busy": True},
+                          {"name": "ci-" + booting, "status": "online", "busy": False}]
+        self.clock.advance(30)
+        await self.tick(new)
+        await self.tick(new)
+        self.assertEqual(self.ec2.instances[running]["state"], "running")  # busy on GitHub: adopted
+        self.assertEqual(self.ec2.instances[booting]["state"], "terminated")  # listed, not busy: a stray
+        self.assertEqual((new.counters["adopted"], new.counters["reaped_unknown"]), (1, 1))
+
+    async def test_real_strays_are_still_terminated(self):
+        """No job, not busy, past their timeout: an instance with no configured tag that GitHub does not list as
+        busy, one with no token tag, and one already shutting down."""
+        tags = {TAG_DEPLOYMENT: DEPLOYMENT, TAG_CLASS: KIND, TAG_JOB: "5", TAG_MARKET: "spot",
+                TAG_TOKEN: provider.digest("old")}
+        idle = self.ec2.add_instance(tags, launch_time=T0 - 900)
+        listed_idle = self.ec2.add_instance(tags, launch_time=T0 - 900)
+        tokenless = self.ec2.add_instance({k: v for k, v in tags.items() if k != TAG_TOKEN}
+                                          | {TAG_CONFIGURED: str(int(T0 - 800))}, launch_time=T0 - 900)
+        self.gh.listed = [{"name": "ci-" + listed_idle, "status": "online", "busy": False}]
+        await self.tick()
+        await self.tick()
+        for instance_id in (idle, listed_idle, tokenless):
+            self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated", instance_id)
+        self.assertEqual((self.fleet.counters["reaped_unknown"], self.fleet.counters["adopted"]), (3, 0))
+
+    async def test_an_adopted_instance_whose_runner_github_lists_idle_is_reaped_after_hello_timeout_s(self):
+        tags = {TAG_DEPLOYMENT: DEPLOYMENT, TAG_CLASS: KIND, TAG_JOB: "5", TAG_MARKET: "spot",
+                TAG_TOKEN: provider.digest("old"), TAG_CONFIGURED: str(int(T0 - 100))}
+        idle = self.ec2.add_instance(tags, launch_time=T0 - 200)
+        unlisted = self.ec2.add_instance(tags, launch_time=T0 - 200)  # maybe another repository's runner
+        self.gh.listed = [{"name": "ci-" + idle, "status": "online", "busy": False}]
+        await self.tick()  # adopted by their tags: GitHub's listing is first read by the next sweep
+        self.assertEqual(self.fleet.counters["adopted"], 2)
+        for _ in range(20):
+            self.clock.advance(30)
+            await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+        self.clock.advance(30)  # hello_timeout_s since GitHub first listed it idle
+        await self.tick()
+        await self.tick()
+        self.assertEqual(self.ec2.instances[idle]["state"], "terminated")
+        self.assertEqual(self.ec2.instances[unlisted]["state"], "running")
+        self.assertEqual(self.fleet.counters["reaped_adopted_idle"], 1)
 
 
 class TemplateVersionTests(FleetCase):
@@ -856,6 +1009,46 @@ class SchedulerTests(providers_test.PluginCase):
             await self.settle(passes=1)
         self.assertEqual(self.fleet.counters["confirm_refused"], 1)
         self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+
+    async def test_a_fresh_controller_with_no_state_leaves_a_running_job_to_finish(self):
+        self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS}
+        self.sched.on_webhook("workflow_job", payload(1, "queued", labels=LABELS))
+        await self.settle()
+        [instance_id] = self.ec2.instances
+        self.ec2.instances[instance_id]["state"] = "running"
+        [vm] = self.sched.vms
+        token = json.loads(base64.b64decode(
+            self.ec2.params("CreateLaunchTemplateVersion")[0]["LaunchTemplateData.UserData"]))["token"]
+        old = self.listen(**self.sched.listener_options())
+        hello = json.dumps({"instance": instance_id}).encode()
+        code, _ = await asyncio.to_thread(providers_test.post, old, "/host/hello", hello, f"Bearer {token}")
+        self.assertEqual(code, 200)
+        self.sched.on_webhook("workflow_job", payload(1, "in_progress", labels=LABELS, runner=vm.runner_name))
+        await self.settle()
+        # The controller is replaced: a new scheduler process with no state.json, its listener on the new
+        # controller. GitHub's events for the running job reach it.
+        self.sched = self.make()
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+        await self.sched.adopt()
+        self.sched.on_webhook("workflow_job", payload(1, "in_progress", labels=LABELS, runner=vm.runner_name))
+        for _ in range(8):  # four minutes of sweeps
+            self.clock.advance(30)
+            await self.settle(passes=1)
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "running")
+        self.assertEqual(self.fleet.counters["adopted"], 1)
+        self.assertEqual(self.sched.status()["remote"]["adopted"], 1)
+        self.assertEqual(self.sched.vms, [])
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+        server = self.listen(**self.sched.listener_options())
+        exit_body = json.dumps({"instance": instance_id, "exit": {"code": 0}}).encode()
+        self.assertEqual(await asyncio.to_thread(providers_test.post, server, "/host/exit", exit_body,
+                                                 f"Bearer {token}"), (200, {"recorded": True}))
+        self.sched.on_webhook("workflow_job", payload(1, "completed", labels=LABELS, runner=vm.runner_name))
+        self.clock.advance(300)
+        await self.settle()
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(self.fleet.counters["reaped_exit_grace"], 1)
 
 
 if __name__ == "__main__":

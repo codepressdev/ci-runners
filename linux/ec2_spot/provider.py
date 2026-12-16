@@ -23,6 +23,12 @@ How a job runs:
    exit_grace_s after its job ended, and one tagged for this deployment that the provider does not know. It also
    deletes per-launch launch template versions that outlived their launch (sweep_templates).
 
+A controller that starts with no saved VM rows (a replacement controller, which has no state.json) finds the
+previous controller's instances in its sweep. One that had its runner config (TAG_CONFIGURED), or whose runner
+GitHub lists as busy, is running a job: it is adopted (counter `adopted`, log ec2_adopted) and left to finish, then
+reaped exit_grace_s after its job ends, or once GitHub has listed its runner idle for hello_timeout_s. The rest
+(booting, or never configured) are strays and are terminated.
+
 A deployment changes any of this by subclassing Ec2SpotFleet in its own module and naming that module in config
 (docs/ec2-spot.md, "Override hooks"). The hooks are the methods under "Override hooks" below; every launch and
 every reap goes through them.
@@ -216,6 +222,10 @@ class Instance:
     known: bool = True  # False: tagged for this deployment, but neither launched nor restored by this provider
     synced: bool = True  # a restored instance's tags have been read back (reap_policy waits for it)
     restored: bool = False
+    # Found by the sweep running a job for a previous controller (no saved VM row): kept until its job ends. The
+    # scheduler never sees it (no Machine), so the fleet alone reaps it.
+    adopted: bool = False
+    runner_idle_since: float | None = None  # an adopted instance's runner listed by GitHub as not busy, since
     handed: bool = False  # its slot went to the scheduler (plan)
     created: bool = False  # the scheduler created its VM (create)
     surplus: bool = False  # a second launch for a job that already has one: never handed, never configured
@@ -315,6 +325,7 @@ class Ec2SpotFleet:
         self.template_sweeping = False
         self.used_templates = set()  # launch template ids a launch made a version of (a hook may name its own)
         self.last_sweep_ok = None
+        self.runner_list_failed = False  # the last sweep's read of GitHub's runner listing failed
         self.last_sweep_error = None  # (code, at)
         self.last_error = None  # {"code", "detail", "at", "where"}
         self.failure_streak = 0  # launches in a row that failed (not for capacity)
@@ -391,7 +402,8 @@ class Ec2SpotFleet:
         """Why to terminate `instance` now (a short reason code), or None to keep it. Called every tick for every
         instance the provider holds, and for every stray. Default: a stray at once ("unknown"); one with no
         runner config hello_timeout_s after launch ("hello_timeout"); one exit_grace_s after its job ended
-        ("exit_grace"). A restored instance waits until its tags have been read back, and is never reaped for
+        ("exit_grace"); an adopted one whose runner GitHub has listed as not busy for hello_timeout_s
+        ("adopted_idle"). A restored instance waits until its tags have been read back, and is never reaped for
         hello_timeout: its configured tag may have been lost, so a missing one does not prove it never had its
         config (the scheduler retires a restored VM whose runner never comes online)."""
         if not instance.known:
@@ -399,6 +411,9 @@ class Ec2SpotFleet:
         if not instance.synced:
             return None
         s = self.settings
+        if (instance.adopted and instance.runner_idle_since is not None
+                and now - instance.runner_idle_since >= s["hello_timeout_s"]):
+            return "adopted_idle"
         if (instance.configured_at is None and not instance.restored
                 and now - instance.launched_at >= s["hello_timeout_s"]):
             return "hello_timeout"
@@ -447,6 +462,22 @@ class Ec2SpotFleet:
         """instance id -> the scheduler job its runner took."""
         return {job.vm.id: job for job in jobs or () if getattr(job, "vm", None) is not None}
 
+    def runner_name(self, instance_id):
+        return self.ctx.runner_prefix + instance_id
+
+    @staticmethod
+    def named(jobs):
+        """runner name -> the scheduler job that runner took."""
+        return {job.runner_name: job for job in jobs or () if getattr(job, "runner_name", None)}
+
+    def job_of(self, instance, jobs, bound=None, named=None):
+        """The scheduler job `instance`'s runner took: by its VM, else by its runner's name (an adopted instance
+        has no VM). None when the scheduler has seen none."""
+        job = (self.bound(jobs) if bound is None else bound).get(instance.id)
+        if job is None:
+            job = (self.named(jobs) if named is None else named).get(self.runner_name(instance.id))
+        return job
+
     def active(self, class_):
         return [i for i in self.instances.values() if i.class_ == class_ and not i.gone]
 
@@ -457,9 +488,9 @@ class Ec2SpotFleet:
 
     def tick(self, now):
         jobs = self.jobs()
-        bound = self.bound(jobs)
+        bound, named = self.bound(jobs), self.named(jobs)
         for instance in self.instances.values():
-            job = bound.get(instance.id)
+            job = self.job_of(instance, jobs, bound, named)
             if instance.job_done_at is None and job is not None and job.status == "completed":
                 instance.job_done_at = now
         for instance in [*self.instances.values(), *self.strays.values()]:
@@ -595,6 +626,7 @@ class Ec2SpotFleet:
             "healthy": healthy, **({"reason": reason} if reason else {}),
             "provider": "ec2_spot", "deployment": self.settings["deployment"], "region": self.settings["region"],
             "classes": classes, "strays": sum(1 for i in self.strays.values() if not i.gone),
+            "adopted": sum(1 for i in self.instances.values() if i.adopted and not i.gone),
             "interrupts": len(self.interrupts), "launch_failure_streak": self.failure_streak,
             "capacity_miss_streak": self.capacity_streak,
             "jobs_rechecking": len(self.not_found), "jobs_with_surplus": len(self.surplus_by_job),
@@ -798,7 +830,7 @@ class Ec2SpotFleet:
         if self.by_job.get(instance.job_id) == instance.id:
             del self.by_job[instance.job_id]
         self.counters["terminated"] += 1
-        if instance.known and reason != "destroyed":
+        if instance.known and not instance.adopted and reason != "destroyed":
             self.ctx.vm_gone(self.name_of(instance), instance.id, reason, instance.exit)
 
     # ------------------------------------------------------------------ sweep
@@ -821,6 +853,15 @@ class Ec2SpotFleet:
             self.next_sweep = self.clock() + self.settings["sweep_s"]
         self.last_sweep_ok = started
         pending = set(self.pending)
+        # GitHub's runner listing is read only when it can change a decision: an unknown live instance with no
+        # configured tag (adopted if its runner is busy), or an adopted instance (reaped once its runner is idle).
+        runners, self.runner_list_failed = None, False
+        if (any(item["id"] not in self.instances and item["id"] not in self.strays
+                and item["tags"].get(TAG_TOKEN) not in pending and item["state"] in LIVE_STATES
+                and not item["tags"].get(TAG_CONFIGURED) for item in described)
+                or any(i.adopted and not i.gone for i in self.instances.values())):
+            runners = await self.runner_states()
+        self.note_runners(runners)
         seen = set()
         for item in described:
             seen.add(item["id"])
@@ -830,7 +871,15 @@ class Ec2SpotFleet:
                 if tags.get(TAG_TOKEN) in pending:
                     continue  # a launch whose answer has not arrived yet
                 instance = self.strays.get(item["id"])
-                if instance is None:
+                if instance is None and self.adoptable(item, runners):
+                    instance = self.adopt(item, runners)
+                elif (instance is None and self.runner_list_failed and item["state"] in LIVE_STATES
+                      and started - (item["launch_time"] or started) < self.settings["hello_timeout_s"]):
+                    # GitHub could not say whether its runner is busy: decided by a later sweep, and taken for a
+                    # stray once hello_timeout_s after its launch passes with GitHub still failing.
+                    self.counters["adoption_deferred"] += 1
+                    continue
+                elif instance is None:
                     instance = self.strays[item["id"]] = Instance(
                         id=item["id"], class_=tags.get(TAG_CLASS), job_id=tags.get(TAG_JOB),
                         launched_at=item["launch_time"] or started, market=tags.get(TAG_MARKET), known=False)
@@ -853,6 +902,13 @@ class Ec2SpotFleet:
 
     def sync(self, instance, item):
         """A restored instance's state, read back from its tags."""
+        self.read_tags(instance, item)
+        if instance.job_id is not None and not isinstance(instance.job_id, str):
+            self.by_job.setdefault(instance.job_id, instance.id)
+        instance.synced = True
+
+    @staticmethod
+    def read_tags(instance, item):
         tags = item["tags"]
         instance.token_hash = tags.get(TAG_TOKEN)
         instance.market = tags.get(TAG_MARKET)
@@ -865,9 +921,69 @@ class Ec2SpotFleet:
                     setattr(instance, field, float(tags[tag]))
                 except ValueError:
                     setattr(instance, field, instance.launched_at)
-        if instance.job_id is not None and not isinstance(instance.job_id, str):
-            self.by_job.setdefault(instance.job_id, instance.id)
-        instance.synced = True
+
+    # --------------------------------------------------------------- adoption
+
+    async def runner_states(self):
+        """runner name -> GitHub's record of it ({status, busy, ...}) in the primary repository, or None when it
+        cannot be read: no client, or an error (runner_list_failed; the next sweep reads it again)."""
+        github = self.ctx.github
+        if github is None or not callable(getattr(github, "runners", None)):
+            return None
+        try:
+            listed = await self.blocking(github.runners)
+        except Exception as error:  # noqa: BLE001 - any failure (an outage, a rate limit): adopt by the tags alone
+            self.runner_list_failed = True
+            self.counters["runner_list_failed"] += 1
+            self.log("runner_list_failed", status=getattr(error, "status", None),
+                     error=f"{type(error).__name__}: {str(error)[:200]}")
+            return None
+        return {runner.get("name"): runner for runner in listed or () if isinstance(runner, dict)}
+
+    def adoptable(self, item, runners):
+        """Whether an unknown live instance of this deployment is running a job for a previous controller: it had
+        its runner config (TAG_CONFIGURED), or GitHub lists its runner as busy (the configured tag was lost with
+        the controller that was writing it). It needs its token tag, so that its /host/* calls can be checked."""
+        tags = item["tags"]
+        if item["state"] not in LIVE_STATES or not tags.get(TAG_TOKEN):
+            return False
+        if tags.get(TAG_CONFIGURED):
+            return True
+        runner = (runners or {}).get(self.runner_name(item["id"]))
+        return bool(runner and runner.get("busy"))
+
+    def adopt(self, item, runners):
+        """Take in a previous controller's instance that is running a job, and leave it to finish. It is never
+        handed to the scheduler, which has no VM for it: the reaper takes it once its job ends (reap_policy)."""
+        now = self.clock()
+        instance = Instance(id=item["id"], class_=item["tags"].get(TAG_CLASS), job_id=item["tags"].get(TAG_JOB),
+                            launched_at=item["launch_time"] or now, adopted=True, handed=True, created=True)
+        self.read_tags(instance, item)
+        if instance.configured_at is None:
+            instance.configured_at = now  # GitHub lists its runner busy: it had its config
+        self.instances[instance.id] = instance
+        self.counters["adopted"] += 1
+        runner = (runners or {}).get(self.runner_name(instance.id))
+        if runner is not None and not runner.get("busy"):
+            instance.runner_idle_since = now
+        self.log("adopted", instance=instance.id, kind=instance.class_, job=instance.job_id, market=instance.market,
+                 configured_at=instance.configured_at, runner_busy=None if runner is None else bool(runner.get("busy")))
+        return instance
+
+    def note_runners(self, runners):
+        """When each adopted instance's runner has been listed idle (by GitHub, not busy) since. A runner GitHub
+        does not list proves nothing (it may be registered in another repository), nor does a failed listing."""
+        if runners is None:
+            return
+        now = self.clock()
+        for instance in self.instances.values():
+            if not instance.adopted or instance.gone:
+                continue
+            runner = runners.get(self.runner_name(instance.id))
+            if runner is None or runner.get("busy"):
+                instance.runner_idle_since = None
+            elif instance.runner_idle_since is None:
+                instance.runner_idle_since = now
 
     def version_description(self):
         return VERSION_PREFIX + self.settings["deployment"]
@@ -1001,7 +1117,7 @@ class Ec2SpotFleet:
             return 200, {"recorded": False}
         now = self.clock()
         instance.interrupted_at = now
-        job = self.bound(self.jobs()).get(instance.id)
+        job = self.job_of(instance, self.jobs())
         record = {"instance": instance.id, "class": instance.class_, "market": instance.market,
                   "job_id": job.id if job is not None else instance.job_id,
                   "run_id": getattr(job, "run_id", None), "run_attempt": getattr(job, "run_attempt", None),
@@ -1034,7 +1150,8 @@ class Ec2SpotFleet:
         instance.exited_at = instance.job_done_at = now
         instance.exit = {key: exit_info[key] for key in ("code", "signal") if key in exit_info}
         self.log("exit", instance=instance.id, **instance.exit)
-        self.ctx.vm_gone(self.name_of(instance), instance.id, "runner_exited", instance.exit)
+        if not instance.adopted:  # an adopted instance has no VM: the reaper takes it exit_grace_s from now
+            self.ctx.vm_gone(self.name_of(instance), instance.id, "runner_exited", instance.exit)
         return 200, {"recorded": True}
 
 

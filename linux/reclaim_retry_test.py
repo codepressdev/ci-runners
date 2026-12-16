@@ -39,6 +39,7 @@ class RunsApi:
         self.during_post = None  # called inside the POST, after GitHub created the new attempt, before it answers
         self.run_error = None  # an exception every run read raises
         self.late_effect = False  # a POST takes effect only after the next run read (GitHub applies it later)
+        self.actors = {}  # (run id, attempt) -> its triggering_actor's type: "Bot" for the App's re-runs
         gh.repo, gh.request, gh.pages = REPO, self.request, self.pages
 
     def request(self, method, path, body=None, memo=False):
@@ -65,6 +66,11 @@ class RunsApi:
             return answer
         prefix = f"/repos/{REPO}/actions/runs/"
         assert path.startswith(prefix), path
+        if "/attempts/" in path:  # GET …/runs/{run_id}/attempts/{n}: that attempt, with who started it
+            run_id, _, attempt = path[len(prefix):].split("/")
+            actor = self.actors.get((int(run_id), int(attempt)), "User")  # None: GitHub names no actor
+            return {"id": int(run_id), "run_attempt": int(attempt),
+                    "triggering_actor": None if actor is None else {"type": actor}}
         run_id = int(path[len(prefix):])
         return dict(self.runs[run_id]) if run_id in self.runs else None
 
@@ -72,6 +78,7 @@ class RunsApi:
         run = self.runs[RUN]
         run["run_attempt"] += 1
         run["status"] = "queued"
+        self.actors[RUN, run["run_attempt"]] = "Bot"
 
     def pages(self, path, key, memo=False, per_page=100):
         self.reads.append(path)
@@ -235,6 +242,65 @@ class ReclaimRetryTests(providers_test.PluginCase):
         self.assertEqual(len(self.api.posts), 1)  # max_per_job 1: no third attempt
         status = self.sched.status()["retry"]
         self.assertEqual((status["interrupts"], status["limit_reached"], status["reruns"]), (2, 1, 1))
+
+    def replace_controller(self):
+        """A new controller: a fresh scheduler with no state.json, so no re-run on record, and its own listener."""
+        self.sched = self.make()
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+        self.server = self.listen(**self.sched.listener_options())
+
+    async def test_a_controller_that_lost_its_state_never_reruns_a_job_twice(self):
+        instance_id, token, vm = await self.start(1)
+        self.complete_run(1, [{"id": 1, "name": "build", "conclusion": "failure"},
+                              {"id": 9, "name": "lint", "conclusion": "success"}])
+        await self.lose(1, instance_id, token, vm)
+        self.assertEqual(len(self.api.posts), 1)  # attempt 2, started by the App
+        self.replace_controller()
+        self.assertEqual(self.sched.retry.reruns, {})
+        instance_id, token, vm = await self.start(2, attempt=2)
+        self.complete_run(2, [{"id": 2, "name": "build", "conclusion": "failure"},
+                              {"id": 9, "name": "lint", "conclusion": "success"}])
+        await self.lose(2, instance_id, token, vm, attempt=2)
+        self.clock.advance(600)
+        await self.settle()
+        self.assertEqual(len(self.api.posts), 1)  # GitHub's history counts the first re-run: no third attempt
+        self.assertIn(f"/repos/{REPO}/actions/runs/{RUN}/attempts/2", self.api.reads)
+        status = self.sched.status()["retry"]
+        self.assertEqual((status["interrupts"], status["limit_reached"], status["reruns"]), (1, 1, 0))
+
+    async def test_with_max_per_job_2_a_state_loss_still_holds_the_limit_on_later_attempts(self):
+        self.sched.retry.max_per_job = 2
+        instance_id, token, vm = await self.start(1)
+        self.complete_run(1, [{"id": 1, "name": "build", "conclusion": "failure"}])
+        await self.lose(1, instance_id, token, vm)
+        self.assertEqual(len(self.api.posts), 1)  # attempt 2, the first re-run
+        self.replace_controller()
+        self.sched.retry.max_per_job = 2
+        self.api.actors[RUN, 2] = None  # GitHub names no actor for it: it may be ours, so it counts
+        instance_id, token, vm = await self.start(2, attempt=2)
+        self.complete_run(2, [{"id": 2, "name": "build", "conclusion": "failure"}])
+        await self.lose(2, instance_id, token, vm, attempt=2)
+        self.assertEqual(len(self.api.posts), 2)  # attempt 3, the second re-run: history counted one
+        self.assertEqual(self.sched.retry.reruns[RUN, "build"]["count"], 2)
+        instance_id, token, vm = await self.start(3, attempt=3)
+        self.complete_run(3, [{"id": 3, "name": "build", "conclusion": "failure"}])
+        await self.lose(3, instance_id, token, vm, attempt=3)
+        self.clock.advance(600)
+        await self.settle()
+        self.assertEqual(len(self.api.posts), 2)  # no third re-run
+        self.assertEqual(self.sched.status()["retry"]["limit_reached"], 1)
+
+    async def test_a_controller_that_lost_its_state_still_reruns_a_job_a_person_reran(self):
+        self.api.runs[RUN] = {"id": RUN, "status": "completed", "run_attempt": 2}
+        self.api.attempt_jobs[RUN, 1] = [{"id": 1, "name": "build", "conclusion": "failure"}]
+        self.api.actors[RUN, 2] = "User"  # someone pressed "Re-run failed jobs"
+        self.replace_controller()
+        instance_id, token, vm = await self.start(2, attempt=2)
+        self.complete_run(2, [{"id": 2, "name": "build", "conclusion": "failure"}])
+        await self.lose(2, instance_id, token, vm, attempt=2)
+        self.assertEqual(self.api.posts, [f"/repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs"])
+        self.assertEqual(self.sched.retry.reruns[RUN, "build"]["count"], 1)
 
     async def test_only_the_interrupted_job_is_rerun_when_another_job_failed_for_real(self):
         instance_id, token, vm = await self.start(1)

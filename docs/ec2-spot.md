@@ -23,12 +23,25 @@ On every tick the reaper terminates:
 
 - an instance that has had no runner config `hello_timeout_s` after launch (a boot that hung, or a second launch for one job);
 - an instance still running `exit_grace_s` after its job ended;
-- an instance tagged for this deployment that the provider neither launched nor re-adopted;
+- an instance tagged for this deployment that the provider neither launched nor re-adopted, unless it is running a job (see Replacing the controller);
+- an adopted instance whose runner GitHub has listed as idle (registered, not busy) for `hello_timeout_s`;
 - an instance found stopped.
 
 Every `template_sweep_s` it also deletes this deployment's per-launch launch template versions that are older than `template_version_max_age_s` (see Launch template). Each one holds an instance token in its user data. It is normally deleted as soon as its launch is answered; the sweep catches the ones a failed delete or a controller that stopped between create and delete left behind.
 
 After a scheduler restart, the provider re-adopts the instances the scheduler saved and reads their state back from their tags. It terminates the rest of the deployment's instances. A re-adopted instance is never reaped for `hello_timeout_s`, because a lost "configured" tag would not prove it never got its runner config. The scheduler retires one whose runner never comes online.
+
+### Replacing the controller
+
+A new controller instance (an Auto Scaling group's instance refresh after a launch template change, say) starts with no `state.json`, so the scheduler re-adopts nothing. The provider's first sweep then finds the previous controller's instances, and sorts each live one by its tags and by GitHub:
+
+- **Running a job: adopted.** An instance tagged `ci-runners:configured` had its runner config, so its runner has or is about to have a job. So does one whose runner GitHub's runner listing (`GET /repos/{owner}/{repo}/actions/runners`, the primary repository) shows busy, when the previous controller died before it could write that tag. The provider keeps such an instance, with the token hash from its tag, so the agent's `/host/exit` and `/host/interrupt` are still accepted. It is never handed to the scheduler, which has no VM for it, so the job runs to the end untouched. The provider finds the job by its runner's name (`fc-ci-<instance id>`) in the scheduler's job view, to fill in a spot notice's run and to see the job end. It terminates the instance `exit_grace_s` after the job ends (the agent's exit, or GitHub's `completed` event), if the agent has not powered it off by then. It also terminates one whose runner GitHub has listed as idle (registered, not busy) for `hello_timeout_s`. A runner GitHub does not list proves nothing, because it may be registered in another repository.
+- **Booting or idle: terminated.** An instance without the configured tag, whose runner GitHub does not list as busy, has no job running: it is booting, idle, or (in the few seconds between a hello and its runner taking a job, when the previous controller died before it could tag it) about to start one. It is a stray and is terminated at once. Its job is still queued, and the new controller launches an instance of its own for it. Its agent would get 403 from the new controller's `/host/hello` and power off anyway.
+- **GitHub not answering.** Adoption by the configured tag needs nothing from GitHub. When the runner listing fails (an outage or a rate limit, logged as `ec2_runner_list_failed`), an instance without the tag is left alone for that sweep (`adoption_deferred`). It is decided at the first sweep the listing answers, or taken for a stray once `hello_timeout_s` has passed since its launch.
+
+The journal logs `ec2_adopted` for each adopted instance (instance, class, job, `configured_at`, `runner_busy`). `/status.json` shows the live ones under `remote.adopted`, and the counters `adopted`, `reaped_adopted_idle`, `adoption_deferred` and `runner_list_failed`. The agent needs nothing from the controller while its runner runs: it only posts a spot notice and its exit. So a replacement that keeps `controller_url` lets an adopted job report both. Where `controller_url` is the controller's own private address and the new controller has a new one, the agent's exit and spot notice go nowhere. The job still finishes, and the agent powers off after its exit retries run out. The new controller terminates the instance `exit_grace_s` after GitHub reports the job completed. But a spot reclaim in that window is not re-run automatically, because the notice never arrives. Give the controller a stable address (a fixed private IP on its network interface, or a private DNS name) to keep it.
+
+While two controllers overlap, each terminates the other's launches that have not had their runner config yet, as strays. Their jobs stay queued and get new instances.
 
 A job whose instance dies before its runner takes the job (a crash at boot, say) gets a new instance on a later pass. Each job has at most one live instance at a time, and the scheduler's never-online hold slows launches for a class whose runners keep failing to come online.
 
@@ -89,7 +102,7 @@ A job whose instance got a spot interruption notice and then failed is re-run au
 { "retry": { "enabled": true, "max_per_job": 1, "check_s": 30 } }
 ```
 
-1. The scheduler keeps each notice (`linux/reclaim_retry.py`): run id, run attempt, job id, job name and time. It survives a scheduler restart in `state.json`.
+1. The scheduler keeps each notice (`linux/reclaim_retry.py`): run id, run attempt, job id, job name and time. It survives a scheduler restart in `state.json`. A replacement controller has no `state.json`, so a notice the previous controller kept for a run still in progress is lost with it.
 2. It reads the job's run (`GET /repos/{owner}/{repo}/actions/runs/{run_id}`) every `check_s` until that attempt completes, and at once when the job completes failed. A run that someone re-ran first is left alone.
 3. When the attempt has completed, it reads the attempt's jobs (`GET …/actions/runs/{run_id}/attempts/{attempt}/jobs`). Only a job that failed (`failure`, `cancelled` or `timed_out`) and has a notice on record is re-run:
    - when every failed job of the attempt is such a job, with `POST …/actions/runs/{run_id}/rerun-failed-jobs`;
@@ -97,7 +110,7 @@ A job whose instance got a spot interruption notice and then failed is re-run au
 
    GitHub itself also re-runs the dependents of every job it re-runs (the jobs that `needs:` it), whatever their own conclusion, with either call. That is GitHub's rule, and those dependents' re-runs are not counted against `max_per_job`.
 
-4. Each attempt of a run is decided once, and one job (run and job name) is re-run at most `max_per_job` times (default 1): a second reclaim of the re-run does not start a third attempt. The count is kept for 31 days, longer than GitHub lets a run be re-run. A run that has not completed two days after its notice, or that no longer exists, is not re-run.
+4. Each attempt of a run is decided once, and one job (run and job name) is re-run at most `max_per_job` times (default 1): a second reclaim of the re-run does not start a third attempt. The count is kept for 31 days, longer than GitHub lets a run be re-run. A controller that lost its state does not know the re-runs the previous one asked for, so for a job of attempt 2 or later with no re-run on record it counts them from the run's history (`GET …/actions/runs/{run_id}/attempts/{n}` and that attempt's predecessor's jobs). Each earlier attempt that a bot started (`triggering_actor.type` `Bot`, as the App's re-runs are, or no actor given) while the job had failed in the attempt before counts as one re-run (log `reclaim_retry_history`), and the count goes into the record of the re-run that follows, so later attempts hold the limit too. A re-run a person started never counts. A run that has not completed two days after its notice, or that no longer exists, is not re-run.
 5. The scheduler records each re-run before it sends the call, so the re-run job is marked even if GitHub's webhook for it arrives before the call's answer. A refused call (4xx) is undone. When the answer never arrives (no reply, or a 5xx), the record is kept, because GitHub may still apply the call later. A kept record can only hold back a re-run, never allow an extra one. The scheduler reads the run again and logs whether the call was taken.
 6. When the re-run job (the next attempt, same job name) is queued, the scheduler marks it `job.retry`, so `market_for` launches it on-demand. Its row in `timelines.jsonl` carries `reclaim_retry`: the interrupted job, its attempt, the call and when it was made. The journal logs `reclaim_rerun` (or `reclaim_rerun_failed`, `reclaim_retry_skipped` with a reason).
 
@@ -358,9 +371,9 @@ A deployment changes the provider's behavior from its own repository by subclass
 | `instance_tags(job, class_)`          | by the default `launch_request`                            | settings `tags`, the class's `tags`, `Name`, and the deployment, class and job tags                               |
 | `user_data(instance_token, class_)`   | once per launch                                            | the JSON the agent reads: `controller_url`, `token`, `class` and the `agent` settings                             |
 | `on_interrupt(instance, job)`         | on each instance's first spot notice, after it is recorded | nothing                                                                                                           |
-| `reap_policy(instance, now)`          | every tick, for every instance and every stray             | `"unknown"` for a stray, `"hello_timeout"`, `"exit_grace"`, else `None` (keep)                                    |
+| `reap_policy(instance, now)`          | every tick, for every instance and every stray             | `"unknown"` for a stray, `"hello_timeout"`, `"exit_grace"`, `"adopted_idle"`, else `None` (keep)                  |
 
-`job` is the scheduler's `Job` (`id`, `kind`, `run_id`, `run_attempt`, `name`, `status`, ...). `instance` is a `provider.Instance` (`id`, `class_`, `job_id`, `market`, `launched_at`, `configured_at`, `job_done_at`, `interrupted_at`, `known`, ...). The provider always adds its own tags after `instance_tags` (`ci-runners:deployment`, `ci-runners:class`, `ci-runners:market`, `ci-runners:token-sha256`), because the reaper and a restart depend on them. It also always adds the user data and the per-launch template version to the request.
+`job` is the scheduler's `Job` (`id`, `kind`, `run_id`, `run_attempt`, `name`, `status`, ...). `instance` is a `provider.Instance` (`id`, `class_`, `job_id`, `market`, `launched_at`, `configured_at`, `job_done_at`, `interrupted_at`, `known`, `adopted`, ...). The provider always adds its own tags after `instance_tags` (`ci-runners:deployment`, `ci-runners:class`, `ci-runners:market`, `ci-runners:token-sha256`), because the reaper and a restart depend on them. It also always adds the user data and the per-launch template version to the request.
 
 An example, kept in the deployment's own repository as `/opt/acme-ci/acme_spot.py`:
 
@@ -402,7 +415,7 @@ def create(ctx):
 | `launch_failures` | `failure_threshold` launches in a row failed (an AWS error other than capacity) |
 | `capacity_miss`   | `failure_threshold` launches in a row found no capacity in any market           |
 
-It also reports per-class instance counts, strays, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
+It also reports per-class instance counts, strays, adopted instances, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `adopted`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
 
 ## Security model
 
@@ -411,7 +424,7 @@ It also reports per-class instance counts, strays, interrupts, the last AWS erro
 - **The controller can touch only its own instances.** Its policy launches only instances carrying the deployment tag, and terminates and tags only instances that carry it. The reaper's scope is the same tag.
 - **Forged demand launches nothing.** In webhook mode every job is read back from GitHub before its launch (`confirm_webhook_jobs`). Untrusted jobs (a fork's) never start an instance; that is the scheduler's rule for every plugin class.
 - **Nothing is exposed.** The listener stays on `127.0.0.1`. The private proxy forwards only the three `/host/*` paths, and only the runners' security group can reach it.
-- **Strays are cleaned up.** An instance with the deployment's tag that the controller does not know (after a crash, say) is terminated, and a hung boot is terminated after `hello_timeout_s`. A per-launch template version, which holds an instance token, is deleted as soon as its launch is answered, and the sweep removes any left behind.
+- **Strays are cleaned up.** An instance with the deployment's tag that the controller does not know (after a crash, say) is terminated, unless it had its runner config or GitHub lists its runner busy: then it runs its job to the end and is terminated after (see Replacing the controller), and a hung boot is terminated after `hello_timeout_s`. A per-launch template version, which holds an instance token, is deleted as soon as its launch is answered, and the sweep removes any left behind.
 
 ## Limits
 

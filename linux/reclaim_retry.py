@@ -13,6 +13,11 @@ and when. Then:
    re-run on its own (POST …/actions/jobs/{job_id}/rerun): the scheduler never asks GitHub to re-run a job
    without a notice. GitHub itself re-runs the dependents of every job it re-runs (both calls do), whatever their
    own conclusion; that is GitHub's rule, and those dependents' re-runs are not counted against `max_per_job`.
+   A controller that lost its state (a replacement controller has no state.json) does not know the re-runs the
+   previous one asked for, so for a job of attempt 2 or later with no re-run on record the run's history on GitHub
+   stands in: each earlier attempt that a bot started (`triggering_actor.type` "Bot", as this App's re-runs are, or
+   no actor given) while that job had failed in the attempt before it counts as one re-run, and is counted into the
+   record of the re-run that follows. A person's re-run never counts.
    Each attempt of a run is decided once. A run someone already re-ran (its attempt moved on) is left alone, and
    a run that no longer exists (404) is dropped. A run still incomplete FORGET_S after its notice is not re-run.
    The re-run is recorded before its POST is sent, so the re-run job is marked even when GitHub's webhook for it
@@ -146,9 +151,11 @@ class ReclaimRetry:
             return
         jobs = await self.blocking(client.pages, f"/repos/{client.repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
                                    "jobs")
-        self.settle(key)
         failed = [job for job in jobs if job.get("conclusion") in FAILED]
         lost = [job for job in failed if job.get("id") in self.interrupts]
+        # Before the attempt is settled: a read that fails here is tried again after check_s.
+        history = await self.history(client, run_id, attempt, {job.get("name") for job in lost})
+        self.settle(key)
         if not lost:
             self.counters["not_failed"] += 1
             self.log("reclaim_retry_skipped", run=run_id, attempt=attempt, reason="no_interrupted_job_failed",
@@ -157,24 +164,47 @@ class ReclaimRetry:
         taken = collections.Counter()  # re-runs this decision adds per (run, name): two jobs may share a name
         eligible = []
         for job in lost:
-            if self.count(run_id, job.get("name")) + taken[job.get("name")] < self.max_per_job:
+            name = job.get("name")
+            if self.count(run_id, name) + history[name] + taken[name] < self.max_per_job:
                 eligible.append(job)
-                taken[job.get("name")] += 1
+                taken[name] += 1
         if len(eligible) < len(lost):
             self.counters["limit_reached"] += len(lost) - len(eligible)
             self.log("reclaim_retry_skipped", run=run_id, attempt=attempt, reason="max_per_job",
-                     jobs=[job.get("id") for job in lost if job not in eligible], max_per_job=self.max_per_job)
+                     jobs=[job.get("id") for job in lost if job not in eligible], max_per_job=self.max_per_job,
+                     **({"github_history": dict(history)} if history else {}))
         if not eligible:
             return
         if len(eligible) == len(failed):  # every failed job of the attempt was lost to a reclaim
             path = f"/repos/{client.repo}/actions/runs/{run_id}/rerun-failed-jobs"
-            await self.request_rerun(client, path, run_id, attempt, attempt, eligible, "rerun-failed-jobs")
+            await self.request_rerun(client, path, run_id, attempt, attempt, eligible, "rerun-failed-jobs", history)
             return
         before = attempt  # the run's attempt before each call: each accepted call starts the next one
         for job in eligible:  # a job without a notice is never asked for
             path = f"/repos/{client.repo}/actions/jobs/{job['id']}/rerun"
-            if await self.request_rerun(client, path, run_id, attempt, before, [job], "rerun-job"):
+            if await self.request_rerun(client, path, run_id, attempt, before, [job], "rerun-job", history):
                 before += 1
+
+    async def history(self, client, run_id, attempt, names):
+        """(job name -> re-runs a bot started for it, by the run's attempts on GitHub) for the names of `names` with
+        no re-run on record here: what a controller that lost its state cannot otherwise know."""
+        names = {name for name in names if (run_id, name) not in self.reruns}
+        counts = collections.Counter()
+        if not names or attempt < 2:
+            return counts
+        base = f"/repos/{client.repo}/actions/runs/{run_id}/attempts"
+        for later in range(2, attempt + 1):
+            run = await self.blocking(client.request, "GET", f"{base}/{later}") or {}
+            actor = (run.get("triggering_actor") or {}).get("type")
+            if actor is not None and actor != "Bot":
+                continue  # a person's re-run is not ours; one GitHub does not attribute may be, and counts
+            before = await self.blocking(client.pages, f"{base}/{later - 1}/jobs", "jobs")
+            for name in names:
+                if any(job.get("name") == name and job.get("conclusion") in FAILED for job in before):
+                    counts[name] += 1
+        if counts:
+            self.log("reclaim_retry_history", run=run_id, attempt=attempt, reruns=dict(counts))
+        return counts
 
     def settle(self, key):
         self.waiting.pop(key, None)
@@ -185,13 +215,17 @@ class ReclaimRetry:
         rerun = self.reruns.get((run_id, name))
         return 0 if rerun is None else rerun["count"]
 
-    async def request_rerun(self, client, path, run_id, attempt, before, jobs, call):
-        """POST one re-run call for `jobs` (of `attempt`, failed), recorded first; whether GitHub took it."""
+    async def request_rerun(self, client, path, run_id, attempt, before, jobs, call, history=None):
+        """POST one re-run call for `jobs` (of `attempt`, failed), recorded first; whether GitHub took it. `history`:
+        re-runs of a name found on GitHub only (history()), counted into its record so that later decisions, which
+        read the record and not the history, still hold `max_per_job`."""
         keys = [(run_id, job.get("name")) for job in jobs]
         previous = {key: self.reruns.get(key) for key in keys}
         now = self.clock()
+        counts = {}
         for job, key in zip(jobs, keys):
-            self.reruns[key] = {"count": self.count(*key) + 1, "attempt": attempt, "job_id": job["id"],
+            counts[key] = counts.get(key, self.count(*key) + (history or {}).get(key[1], 0)) + 1
+            self.reruns[key] = {"count": counts[key], "attempt": attempt, "job_id": job["id"],
                                 "call": call, "at": now}
         self.changed()
         try:
