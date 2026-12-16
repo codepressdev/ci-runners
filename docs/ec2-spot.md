@@ -76,7 +76,7 @@ The scheduler runs on a controller: any small Linux instance in the same VPC as 
 }
 ```
 
-`ec2_spot` lives in the package's `linux/` folder, which is already on the scheduler's path, so the entry needs no `path`. `settings.schema.json` documents every setting. `settings.classes` must name exactly the classes of this provider. A class names either `instance_types` or `vcpus` (and optionally `memory_mib`) for attribute-based selection. `192.0.2.10` here stands for the controller's private address.
+`linux/install-scheduler.sh` installs `ec2_spot`'s runtime modules beside the scheduler (`<root>/sched/bin/ec2_spot/`), so the entry needs no `path`, and an override module (see Override hooks) imports `ec2_spot.provider` from there too. `settings.schema.json` documents every setting. `settings.classes` must name exactly the classes of this provider. A class names either `instance_types` or `vcpus` (and optionally `memory_mib`) for attribute-based selection. `192.0.2.10` here stands for the controller's private address.
 
 Like every plugin class, these classes serve only trusted jobs of the primary repository, and only while the repository refuses fork pull request workflows (see `untrusted_hold` and `remote_starts_allowed` in `linux/scheduler.py`).
 

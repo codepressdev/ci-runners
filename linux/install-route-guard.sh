@@ -27,9 +27,12 @@ done
 # The names are checked (and the unit rendered) before anything is replaced: a refused config installs nothing.
 unit=$(python3 -I "$here/ci_names.py" render "$here/ci-server-route-guard.service" --config "$config") \
   || { echo "install-route-guard: $config is refused (above); nothing installed" >&2; exit 1; }
-python3 -m py_compile "$here/route_guard.py" "$here/maintenance_hold.py" "$here/github_app.py" "$here/ci_runtime_config.py" "$here/ci_classes.py" "$here/ci_names.py"
+# A syntax check that writes nothing: py_compile writes __pycache__ beside the sources, which a package checkout the
+# CI user cannot write to (root's /opt/ci-runners) refuses.
+python3 -B -I -c 'import sys; [compile(open(path, "rb").read(), path, "exec") for path in sys.argv[1:]]' \
+  "$here/route_guard.py" "$here/maintenance_hold.py" "$here/github_app.py" "$here/ci_runtime_config.py" "$here/ci_classes.py" "$here/ci_names.py"
 # The guard refuses to start on a config it refuses: say so now, with the loader's named error, before anything is replaced.
-python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import route_guard; route_guard.load_config(sys.argv[2], root=sys.argv[3])' \
+python3 -B -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import route_guard; route_guard.load_config(sys.argv[2], root=sys.argv[3])' \
   "$here" "$root/config.json" "$root" || { echo "route guard: $root/config.json is refused (above); nothing installed" >&2; exit 1; }
 install -d -m 0700 "$root/guard" "$root/guard/bin"
 # New modules first: a restart mid-install must never load a module whose import is not there yet.

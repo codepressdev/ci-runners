@@ -46,7 +46,9 @@ case $command in
     service=$(names render "$here/ci-server-uplink-watch.service")
     timer=$(names render "$here/ci-server-uplink-watch.timer")
     resolved=$(names json)
-    python3 -m py_compile "$here/uplink_watch.py" "$here/ci_names.py"
+    # A syntax check that writes nothing beside the sources (py_compile would write __pycache__ into the package).
+    python3 -B -I -c 'import sys; [compile(open(path, "rb").read(), path, "exec") for path in sys.argv[1:]]' \
+      "$here/uplink_watch.py" "$here/ci_names.py"
     install -d -m 0755 "$destdir$libdir" "$destdir$unit_dir"
     # The names first: the watch reads them from beside itself.
     install -m 0644 "$here/ci_names.py" "$destdir$libdir/ci_names.py"
