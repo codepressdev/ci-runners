@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cheap simulated pilot ownership/protocol tests; never KVM, sudo or network."""
 
+import contextlib
 import copy
 import importlib.util
 import io
@@ -1345,6 +1346,168 @@ class HostNamesTests(unittest.TestCase):
         for name in ("firecracker", "firecracker_host"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid_names_file"):
                 load(name)
+
+    def test_the_builder_root_is_its_own_name_and_an_older_names_file_derives_it(self):
+        names = module("ci_names").derive("acme", {"firecracker_build": "/var/lib/fcd/image-builder"})
+        load = self.installed_copy(json.dumps(names.dump()))
+        self.assertEqual(load("firecracker_host").BUILD_ROOT, Path("/var/lib/fcd/image-builder"))
+        older = {k: v for k, v in module("ci_names").derive("acme").dump().items() if k != "firecracker_build"}
+        load = self.installed_copy(json.dumps(older))
+        self.assertEqual(load("firecracker_host").BUILD_ROOT, Path("/var/lib/acme-firecracker-build"))
+
+
+class StoreReflinkTests(unittest.TestCase):
+    """#31463: a builder root on fcd's store clones the run disk and the sealed export by FICLONE only; elsewhere it copies as before."""
+
+    def clone_into(self, size=None):
+        calls = []
+
+        def clone(src, dst):
+            calls.append((src, dst))
+            if size is None:
+                os.write(dst, os.read(src, 1 << 20))
+            else:
+                os.ftruncate(dst, size)
+
+        return calls, clone
+
+    def refuse(self, code):
+        def clone(src, dst):
+            raise OSError(code, os.strerror(code))
+
+        return clone
+
+    def sealed(self, root, clone_file):
+        value = state(root)
+        value.update(purpose="image-builder", jit_prohibited=True, vmm_requested=True, network_rules=[], process=None)
+        disk = Path(value["disk"])
+        disk.parent.mkdir(parents=True)
+        disk.write_bytes(b"sealed builder disk")
+        value["disk_identity"] = [disk.stat().st_dev, disk.stat().st_ino]
+        host, stopped, commands = helper.Host(fc), [], []
+
+        def show(state):
+            if stopped:
+                return {"LoadState": "not-found"}
+            return {"LoadState": "loaded", "MainPID": "0", "ActiveState": "failed", "SubState": "failed",
+                    "Description": helper.DESCRIPTION + ID, "User": helper.NAMES.user, "Transient": "yes", "InvocationID": REQUEST}
+
+        def command(args, **kwargs):
+            commands.append(args)
+            if args[0] == "systemctl":
+                stopped.append(True)
+            return SimpleNamespace(returncode=1 if args[0] == "iptables" else 0, stdout="")
+
+        unreachable = SimpleNamespace(request=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("agent_unreachable")))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for patcher in (
+            patch.object(helper, "ROOT", root), patch.object(helper, "BUILD_ROOT", root), patch.object(helper, "STORE", root.parent),
+            patch.object(helper, "trusted", side_effect=lambda path, **kwargs: Path(path)),
+            patch.object(helper.os, "chown"), patch.object(fc.os, "fsync"),
+            patch.object(host, "show_unit", side_effect=show), patch.object(host, "tap", return_value=None),
+            patch.object(helper, "command", side_effect=command), patch.object(helper, "clone_file", side_effect=clone_file),
+            patch.object(fc, "Client", return_value=unreachable),
+        ):
+            stack.enter_context(patcher)
+        return value, disk, commands, lambda: host.seal_image(value)
+
+    def test_a_store_builder_seals_by_reflink_and_never_runs_cp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls, clone = self.clone_into()
+            value, disk, commands, seal = self.sealed(Path(directory) / "image-builder", clone)
+            receipt = seal()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([args for args in commands if args[0] == "cp"], [], "no cp, --reflink=auto or otherwise")
+            self.assertEqual(Path(receipt["artifact"]).read_bytes(), b"sealed builder disk")
+            self.assertEqual(Path(receipt["artifact"]).stat().st_mode & 0o777, 0o444)
+
+    def test_a_refused_seal_clone_names_its_errno_and_leaves_no_artifact(self):
+        for code, name in ((helper.errno.EXDEV, "exdev"), (helper.errno.EOPNOTSUPP, "eopnotsupp")):
+            with self.subTest(errno=name), tempfile.TemporaryDirectory() as directory:
+                value, disk, commands, seal = self.sealed(Path(directory) / "image-builder", self.refuse(code))
+                with self.assertRaisesRegex(RuntimeError, "^seal_reflink_refused_" + name + "$"):
+                    seal()
+                self.assertFalse(Path(value["seal_artifact"]).exists())
+                self.assertEqual([args for args in commands if args[0] == "cp"], [])
+                self.assertEqual(disk.read_bytes(), b"sealed builder disk")
+
+    def create(self, root, clone_file, store):
+        value = state(root)
+        run = Path(value["run"])
+        run.parent.mkdir(parents=True)
+        (root / "assets").mkdir()
+        (root / "assets/rootfs.ext4").write_bytes(b"")
+        host, commands = helper.Host(fc), []
+        host.rootfs_gib = 80
+
+        def command(args, **kwargs):
+            commands.append(args)
+            if args[0] == "cp":
+                with open(args[-1], "wb") as stream:
+                    stream.truncate(80 * fc.GIB)
+            elif args[:2] == ["ip", "tuntap"]:
+                raise RuntimeError("fixture_boundary")
+            return SimpleNamespace(returncode=1 if args[0] == "iptables" else 0, stdout="")
+
+        with (
+            patch.object(helper, "ROOT", root), patch.object(helper, "STORE", root.parent if store else Path("/var/lib/fcd")),
+            patch.object(helper.os, "chown"), patch.object(fc.os, "fsync"),
+            patch.object(helper, "command", side_effect=command), patch.object(helper, "clone_file", side_effect=clone_file),
+            patch.object(host, "tap", return_value=None), patch.object(host, "show_unit", return_value={"LoadState": "not-found"}),
+        ):
+            helper.make_run_directory(run, os.getgid())
+            try:
+                host.create(value, IMAGE)
+            except RuntimeError as error:
+                return value, commands, str(error)
+        self.fail("create passed the fixture boundary")
+
+    def test_a_store_builder_creates_its_run_disk_by_reflink_and_a_root_one_by_cp_as_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls, clone = self.clone_into(80 * fc.GIB)
+            value, commands, error = self.create(Path(directory) / "image-builder", clone, store=True)
+            self.assertEqual(error, "fixture_boundary")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([args for args in commands if args[0] == "cp"], [])
+            self.assertEqual(Path(value["disk"]).stat().st_size, 80 * fc.GIB)
+        with tempfile.TemporaryDirectory() as directory:
+            calls, clone = self.clone_into(80 * fc.GIB)
+            value, commands, error = self.create(Path(directory) / "build", clone, store=False)
+            self.assertEqual((error, calls), ("fixture_boundary", []))
+            self.assertEqual([args[:4] for args in commands if args[0] == "cp"], [["cp", "--reflink=auto", "--sparse=always", "--no-clobber"]])
+
+    def test_a_refused_run_disk_clone_stops_create_with_no_disk(self):
+        for code, name in ((helper.errno.EXDEV, "exdev"), (helper.errno.EOPNOTSUPP, "eopnotsupp")):
+            with self.subTest(errno=name), tempfile.TemporaryDirectory() as directory:
+                value, commands, error = self.create(Path(directory) / "image-builder", self.refuse(code), store=True)
+                self.assertEqual(error, "run_disk_reflink_refused_" + name)
+                self.assertFalse(Path(value["disk"]).exists())
+                self.assertFalse(any(args[0] in ("cp", "ip") for args in commands), "no byte copy, and create stops")
+
+    def test_a_refusal_is_named_eopnotsupp_where_errno_calls_it_enotsup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(helper.errno.errorcode, {helper.errno.EOPNOTSUPP: "ENOTSUP"}):  # Linux: one number, named ENOTSUP
+            value, commands, error = self.create(Path(directory) / "image-builder", self.refuse(helper.errno.EOPNOTSUPP), store=True)
+            self.assertEqual(error, "run_disk_reflink_refused_eopnotsupp")
+
+    def test_the_builder_vm_unit_gets_the_store_write_cap_only_when_asked(self):
+        value = {**state(), "reservation": {"memory_gib": 8}}
+        run = Path(value["run"])
+        with patch.object(helper, "ROOT", Path("/var/lib/fcd/image-builder")):
+            self.assertNotIn("IOWriteBandwidthMax", " ".join(helper.unit_properties(value, run / "vm", run, "kvm")))
+            value["write_bps"] = 80_000_000
+            self.assertIn("IOWriteBandwidthMax=/var/lib/fcd/image-builder 80000000", helper.unit_properties(value, run / "vm", run, "kvm"))
+
+    def test_write_bps_is_refused_outside_a_builder_create(self):
+        for argv in (["create", "--write-bps", "1"], ["info", "--builder", "--write-bps", "1"], ["create", "--builder", "--write-bps", "0"]):
+            with self.subTest(argv=argv), \
+                    patch.object(helper.sys, "argv", ["firecracker_host.py", *argv, "--id", ID]), \
+                    patch.object(helper.os, "geteuid", return_value=0), patch.object(helper, "load_core", return_value=fc), \
+                    patch.object(helper, "ROOT", helper.ROOT), \
+                    patch.object(helper, "trusted", side_effect=AssertionError("reached the root")):
+                with self.assertRaisesRegex(RuntimeError, "write_bps_only_for_builder_create"):
+                    helper.main()
 
 
 if __name__ == "__main__":

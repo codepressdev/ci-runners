@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Native Ubuntu -> Firecracker image preparation. No LXD or runner registration."""
 import argparse
+import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -31,7 +33,13 @@ NAMES = _sibling("ci_names").installed(Path(__file__).resolve().parent)
 profiles = _sibling("image_profile")
 GIB = 1024**3
 SIGNER = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
-BUILD_ROOT = Path(NAMES.firecracker_state + "-build")
+BUILD_ROOT = Path(NAMES.firecracker_build)
+# fcd's XFS store (fcd.Config.root, ci_install.FCD_ROOT). A builder root inside it shares a filesystem with the image builds
+# (image_refresh.py's REFRESH_VAR_LIB): there the image is never byte-copied. The asset rootfs and finalize's native copy are
+# reflink clones, and a refused clone stops the build with its reason. A builder root elsewhere copies as it always did.
+STORE = Path("/var/lib/fcd")
+FICLONE = 0x40049409
+BOOT_COPY_MAX = 64 * 1024**2  # on the store, the boot files and records install byte-copies (never the image): refused above this in total
 HELPER = NAMES.firecracker_libexec + "/firecracker_host.py"
 SOURCES = ("guest-setup.sh", "guest_client_probe.py", "guest_loopback_probe.py", "firecracker_guest_agent.py", "hostcache_preload.mjs",
            "firecracker-guest-agent.service", "firecracker_image_builder.py",
@@ -45,6 +53,45 @@ SOURCES = ("guest-setup.sh", "guest_client_probe.py", "guest_loopback_probe.py",
 def require(ok, code):
     if not ok:
         raise RuntimeError(code)
+
+
+def reflink_only():
+    """True when the builder root is on fcd's store, where every image copy is a reflink clone."""
+    return BUILD_ROOT.is_relative_to(STORE)
+
+
+def clone_file(src_fd, dst_fd):
+    """FICLONE: reflink the whole source into the empty destination (keep_copy.clone_file). The tests replace it."""
+    fcntl.ioctl(dst_fd, FICLONE, src_fd)
+
+
+def errno_name(code):
+    """The errno's name. Linux gives EOPNOTSUPP and ENOTSUP one number (95) and errno.errorcode calls it ENOTSUP; a refused reflink is
+    named EOPNOTSUPP on every platform."""
+    return "EOPNOTSUPP" if code == errno.EOPNOTSUPP else errno.errorcode.get(code, "EUNKNOWN")
+
+
+def clone(source, destination, reason):
+    """Reflink `source` into a new `destination` (never an existing one). No byte-copy fallback: a refusal raises
+    RuntimeError("<reason>:<errno name>"), EXDEV across filesystems or EOPNOTSUPP without reflinks, and leaves no destination."""
+    try:
+        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise RuntimeError(reason+":"+errno_name(error.errno)) from None
+    try:
+        try:
+            dst = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            raise RuntimeError(reason+":"+errno_name(error.errno)) from None
+        try:
+            clone_file(src, dst)
+        except OSError as error:
+            os.close(dst)
+            os.unlink(destination)
+            raise RuntimeError(reason+":"+errno_name(error.errno)) from None
+        os.close(dst)
+    finally:
+        os.close(src)
 
 
 def profile_plan(profile):
@@ -504,7 +551,15 @@ def finalize(output, receipt_file, run=command):
     sources = json.loads((output/"sources.json").read_text())
     destination = output/"native";destination.mkdir(mode=0o700)
     rootfs = destination/"rootfs.ext4"
-    run(["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(rootfs)], timeout=900)
+    if reflink_only():
+        # A private clone: seal_root writes to it, and the sealed export keeps its blocks unmodified.
+        try:
+            clone(exported, rootfs, "export_reflink_refused")
+        except RuntimeError:
+            destination.rmdir()
+            raise
+    else:
+        run(["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(rootfs)], timeout=900)
     require(rootfs.stat().st_size == rootfs_gib(cfg)*GIB and sha(rootfs) == receipt["sha256"], "export_copy_mismatch")
     fsck(rootfs, run)
     root = destination/"mount";root.mkdir()
@@ -605,7 +660,7 @@ CREATE_TIMEOUT_S = 900
 # The helper's codes for a builder whose VMM is no longer running: its unit is gone and nothing asked it to stop.
 VMM_GONE = ("unit_absence_unproved",)
 
-def build(output, identity, helper, run=command, clock=time.monotonic, wait=time.sleep):
+def build(output, identity, helper, run=command, clock=time.monotonic, wait=time.sleep, write_bps=None):
     output = Path(output)
     require(re.fullmatch(r"[a-f0-9]{32}", identity), "builder_id_required")
     helper = str(regular(helper))
@@ -624,8 +679,12 @@ def build(output, identity, helper, run=command, clock=time.monotonic, wait=time
     # create re-hashes the 80 GiB sparse rootfs and copies it into the run (about 110 s of hashing
     # alone on the server), so it gets the same bound as seal-image, not the 120 s poll.
     try:
-        created = call("create", "--builder", limit=CREATE_TIMEOUT_S)
+        # write_bps: the image scope's store write cap (image_refresh.py REFRESH_STORE_WBPS). The builder VM runs in its own
+        # unit, outside that scope, so the helper puts the same cap on it.
+        created = call("create", "--builder", *(["--write-bps", str(write_bps)] if write_bps else []), limit=CREATE_TIMEOUT_S)
         save(output/"builder-created.json", created)
+        # its own unit (<firecracker_unit_prefix><id>.service): image_refresh.py adds that unit's io.stat to the night's metrics
+        print("NATIVE_IMAGE_BUILDER_STARTED id="+identity, flush=True)
         console = BuilderConsole(identity, created, sha(output/"manifest.json"))
         with (output/"builder-readiness.jsonl").open("x") as log:
             while True:
@@ -716,6 +775,11 @@ def install_builder_assets(output, run=command, stamp=None, host_policy=None):
     require(not first or host_policy is not None, "first_build_needs_host_policy")
     require(first or host_policy is None, "host_policy_carried_over_from_previous_assets")
     policy = Path(host_policy) if first else assets/"host-policy.json"
+    copied = 0
+    if reflink_only():
+        copied = sum(Path(source).stat().st_size for source in (output/"manifest.json", cfg["kernel"]["file"], cfg["initrd"]["file"],
+                                                                 cfg["firecracker"]["file"], policy))
+        require(copied <= BOOT_COPY_MAX, "boot_file_copy_over_cap %d>%d" % (copied, BOOT_COPY_MAX))
     staged.mkdir(mode=0o755)
     # main() runs under umask 077, which turns the mode above into 0700. The builder VM runs as an
     # unprivileged user and must be able to traverse this directory to execute the Firecracker binary.
@@ -726,10 +790,19 @@ def install_builder_assets(output, run=command, stamp=None, host_policy=None):
              ("host-policy.json", policy, None, 0o444))
     for name, source, digest, mode in parts:
         destination = staged/name
-        run(["cp", "--reflink=auto", "--sparse=always", str(source), str(destination)], timeout=900)
+        if not reflink_only():
+            run(["cp", "--reflink=auto", "--sparse=always", str(source), str(destination)], timeout=900)
+        elif name == "rootfs.ext4":
+            clone(source, destination, "asset_reflink_refused")
+        else:
+            # Boot files and records, a few MB: the Firecracker binary comes from the pool assets on another filesystem,
+            # so these are byte-copied on purpose. The image itself never is.
+            run(["cp", "--reflink=never", "--sparse=always", str(source), str(destination)], timeout=900)
         os.chown(destination, 0, 0)
         os.chmod(destination, mode)
         require(digest is None or sha(destination) == digest, name.replace(".", "_")+"_install_hash_mismatch")
+    if reflink_only():
+        print("FC_IMAGE_ASSETS rootfs=reflink boot_files_byte_copied="+str(copied), file=sys.stderr, flush=True)
     expected = {".": 0o755, **{name: mode for name, _, _, mode in parts}}
     for name, mode in expected.items():
         info = (staged/name).stat()
@@ -804,13 +877,13 @@ STAGES = ("prepare", "install", "build", "snapshot", "check")
 
 
 def run_all(config, output, helper, boots=20, stages=None, classes=("small", "medium", "large"), overrides=None, start="prepare",
-            scratch_gib=None, shapes=None, profile=None, stop="check", host_policy=None):
+            scratch_gib=None, shapes=None, profile=None, stop="check", host_policy=None, write_bps=None):
     """Prepare, install, build, snapshot and measure in one run; `start` resumes at a later stage on the same output,
     `stop` ends after an earlier one. `host_policy`: a first build's host-policy.json (install_builder_assets)."""
     stages = stages or {}
     identity = uuid.uuid4().hex
     plan = (("prepare", lambda: prepare(config, output, profile)), ("install", lambda: install_builder_assets(output, **({"host_policy": host_policy} if host_policy else {}))),
-            ("build", lambda: build(output, identity, helper)), ("snapshot", lambda: snapshot(output, classes, overrides, scratch_gib, **({"shapes": shapes} if shapes else {}))),
+            ("build", lambda: build(output, identity, helper, **({"write_bps": write_bps} if write_bps else {}))), ("snapshot", lambda: snapshot(output, classes, overrides, scratch_gib, **({"shapes": shapes} if shapes else {}))),
             ("check", lambda: check(output, boots, overrides)))
     results = {}
     for name, default in plan:
@@ -839,6 +912,7 @@ def main():
     parser.add_argument("--class-shapes", default="", help="snapshot, all: boot these classes' templates at this shape, e.g. medium=6x16 (fcd FCD_CLASS_SHAPES)")
     parser.add_argument("--from", dest="start", choices=STAGES, default="prepare", help="all: resume at this stage on an existing --output")
     parser.add_argument("--boots", type=int, default=20)
+    parser.add_argument("--builder-write-bps", type=int, help="build, all: cap the builder VM's disk writes at this many bytes/s")
     parser.add_argument("--previous-manifest", help="config: an earlier build's manifest.json")
     parser.add_argument("--downloads", help="config: directory holding the earlier build's Ubuntu image")
     for name in ("runner", "pnpm"):
@@ -859,7 +933,7 @@ def main():
     elif args.op == "install":
         result = install_builder_assets(args.output)
     elif args.op == "build":
-        result = build(args.output, args.id, args.helper)
+        result = build(args.output, args.id, args.helper, write_bps=args.builder_write_bps)
     elif args.op == "snapshot":
         shapes = class_shapes(args.class_shapes)
         result = snapshot(args.output, tuple(args.classes.split(",")), overrides, scratch_sizes(args.scratch_gib),
@@ -869,7 +943,7 @@ def main():
     elif args.op == "all":
         result = run_all(args.config, args.output, args.helper, args.boots, classes=tuple(args.classes.split(",")), overrides=overrides,
                          start=args.start, scratch_gib=scratch_sizes(args.scratch_gib), shapes=class_shapes(args.class_shapes),
-                         profile=args.profile)
+                         profile=args.profile, write_bps=args.builder_write_bps)
     else:
         result = finalize(args.output, args.seal_receipt)
     print(json.dumps(result))

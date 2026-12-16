@@ -2,6 +2,7 @@
 """Root-installed finite pilot helper. Never invoke from an untrusted checkout."""
 
 import argparse
+import errno
 import fcntl
 import grp
 import importlib.util
@@ -36,6 +37,46 @@ def trusted(path, directory=False):
     return path
 
 
+def reflink_only():
+    return ROOT.is_relative_to(STORE)
+
+
+def clone_file(src_fd, dst_fd):
+    """FICLONE: reflink the whole source into the empty destination. The tests replace it."""
+    fcntl.ioctl(dst_fd, FICLONE, src_fd)
+
+
+def clone(source, destination, reason):
+    """Reflink `source` into a new `destination`. No byte-copy fallback: a refusal raises RuntimeError("<reason>_<errno name>",
+    lowercase, the helper's code form) and leaves no destination."""
+
+    def refused(error):
+        # Linux gives EOPNOTSUPP and ENOTSUP one number, which errno.errorcode calls ENOTSUP: name it eopnotsupp everywhere
+        name = "EOPNOTSUPP" if error.errno == errno.EOPNOTSUPP else errno.errorcode.get(error.errno, "EUNKNOWN")
+        return RuntimeError(reason + "_" + name.lower())
+
+    try:
+        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise refused(error) from None
+    try:
+        try:
+            dst = os.open(
+                destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+        except OSError as error:
+            raise refused(error) from None
+        try:
+            clone_file(src, dst)
+        except OSError as error:
+            os.close(dst)
+            os.unlink(destination)
+            raise refused(error) from None
+        os.close(dst)
+    finally:
+        os.close(src)
+
+
 def _ci_names():
     """ci_names from beside this file (installed with it, and in the source tree). Run as root, the helper loads it
     only when root owns it, its names.json and every directory above them, as load_core requires of firecracker.py."""
@@ -54,7 +95,11 @@ def _ci_names():
 # The host names: names.json beside this file (its installer writes it), else the defaults.
 NAMES = _ci_names().installed(Path(__file__).resolve().parent)
 ROOT = Path(NAMES.firecracker_state + "-pilot")
-BUILD_ROOT = Path(NAMES.firecracker_state + "-build")
+BUILD_ROOT = Path(NAMES.firecracker_build)
+# fcd's XFS store (fcd.Config.root). A root inside it clones the run disk and the sealed export by reflink only
+# (firecracker_image.py: the image is never byte-copied there); a root elsewhere copies as it always did.
+STORE = Path("/var/lib/fcd")
+FICLONE = 0x40049409
 # Each VM's tap alias and systemd unit Description, which identity and cleanup read back before touching either.
 TAP_ALIAS = NAMES.firecracker_tag + ":"
 DESCRIPTION = NAMES.title + " Firecracker pilot "
@@ -126,6 +171,49 @@ def process_exiting(process, proc=Path("/proc")):
     return fields[19] == process.get("start_ticks") and (
         fields[0] in ("Z", "X", "x") or bool(int(fields[6]) & PF_EXITING)
     )
+
+
+def unit_properties(state, vm, run, kvm_group):
+    """The VM unit's systemd properties: its user, limits, sandbox and console, and a builder's store write cap."""
+    return [
+        "User=" + NAMES.user,
+        "Group=" + NAMES.group,
+        "SupplementaryGroups=" + kvm_group,
+        "CPUQuota=" + str(state.get("vcpu", 2) * 100) + "%",
+        "CPUWeight=100",
+        "CPUAccounting=yes",
+        "MemoryMax="
+        + str(state.get("memory_limit_gib", state["reservation"]["memory_gib"]))
+        + "G",
+        "MemorySwapMax=0",
+        "TasksMax=64",
+        "DevicePolicy=closed",
+        "DeviceAllow=/dev/kvm rw",
+        "DeviceAllow=/dev/net/tun rw",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictSUIDSGID=yes",
+        "CapabilityBoundingSet=",
+        "UMask=0077",
+        "KillMode=control-group",
+        "TimeoutStopSec=45",
+        "RemainAfterExit=yes",
+        "ReadWritePaths=" + str(vm),
+        # A builder on the store: the image scope's write cap (image_refresh.py REFRESH_STORE_WBPS). This unit is
+        # outside that scope, so the guest's disk writes would otherwise be unpaced.
+        *(
+            ["IOWriteBandwidthMax=%s %d" % (ROOT, state["write_bps"])]
+            if state.get("write_bps")
+            else []
+        ),
+        "StandardOutput=append:" + str(run / "console.log"),
+        "StandardError=append:" + str(run / "console.log"),
+    ]
 
 
 def make_run_directory(run, gid):
@@ -386,17 +474,20 @@ class Host:
         self.persist(state)
         vm = run / "vm"
         vm.mkdir(mode=0o700)
-        command(
-            [
-                "cp",
-                "--reflink=auto",
-                "--sparse=always",
-                "--no-clobber",
-                str(ROOT / "assets/rootfs.ext4"),
-                state["disk"],
-            ],
-            timeout=600,
-        )
+        if reflink_only():
+            clone(ROOT / "assets/rootfs.ext4", state["disk"], "run_disk_reflink_refused")
+        else:
+            command(
+                [
+                    "cp",
+                    "--reflink=auto",
+                    "--sparse=always",
+                    "--no-clobber",
+                    str(ROOT / "assets/rootfs.ext4"),
+                    state["disk"],
+                ],
+                timeout=600,
+            )
         disk = Path(state["disk"])
         c.require(
             disk.stat().st_size == self.rootfs_gib * c.GIB and not disk.is_symlink(),
@@ -475,38 +566,7 @@ class Host:
         )
         kvm_group = grp.getgrgid(Path("/dev/kvm").stat().st_gid).gr_name
         c.require(kvm_group == "kvm", "unexpected_kvm_device_group")
-        properties = [
-            "User=" + NAMES.user,
-            "Group=" + NAMES.group,
-            "SupplementaryGroups=" + kvm_group,
-            "CPUQuota=" + str(state.get("vcpu", 2) * 100) + "%",
-            "CPUWeight=100",
-            "CPUAccounting=yes",
-            "MemoryMax="
-            + str(state.get("memory_limit_gib", state["reservation"]["memory_gib"]))
-            + "G",
-            "MemorySwapMax=0",
-            "TasksMax=64",
-            "DevicePolicy=closed",
-            "DeviceAllow=/dev/kvm rw",
-            "DeviceAllow=/dev/net/tun rw",
-            "NoNewPrivileges=yes",
-            "ProtectSystem=strict",
-            "ProtectHome=yes",
-            "PrivateTmp=yes",
-            "ProtectKernelTunables=yes",
-            "ProtectKernelModules=yes",
-            "ProtectControlGroups=yes",
-            "RestrictSUIDSGID=yes",
-            "CapabilityBoundingSet=",
-            "UMask=0077",
-            "KillMode=control-group",
-            "TimeoutStopSec=45",
-            "RemainAfterExit=yes",
-            "ReadWritePaths=" + str(vm),
-            "StandardOutput=append:" + str(run / "console.log"),
-            "StandardError=append:" + str(run / "console.log"),
-        ]
+        properties = unit_properties(state, vm, run, kvm_group)
         command(
             [
                 "systemd-run",
@@ -696,17 +756,20 @@ class Host:
         builds.mkdir(mode=0o700, exist_ok=True)
         trusted(builds, directory=True)
         destination.mkdir(mode=0o700)
-        command(
-            [
-                "cp",
-                "--reflink=auto",
-                "--sparse=always",
-                "--no-clobber",
-                str(disk),
-                state["seal_artifact"],
-            ],
-            timeout=600,
-        )
+        if reflink_only():
+            clone(disk, state["seal_artifact"], "seal_reflink_refused")
+        else:
+            command(
+                [
+                    "cp",
+                    "--reflink=auto",
+                    "--sparse=always",
+                    "--no-clobber",
+                    str(disk),
+                    state["seal_artifact"],
+                ],
+                timeout=600,
+            )
         artifact = trusted(state["seal_artifact"])
         os.chown(artifact, 0, 0)
         os.chmod(artifact, 0o444)
@@ -849,10 +912,16 @@ def main():
     parser.add_argument("--runner-name")
     parser.add_argument("--registration-receipt")
     parser.add_argument("--builder", action="store_true")
+    parser.add_argument("--write-bps", type=int)
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise RuntimeError("root_operator_required")
     core = load_core()
+    core.require(
+        args.write_bps is None
+        or (args.op == "create" and args.builder and 0 < args.write_bps < 2**40),
+        "write_bps_only_for_builder_create",
+    )
     if args.builder or args.op == "seal-image":
         ROOT = BUILD_ROOT
         core.require(args.op != "launch", "builder_jit_forbidden")
@@ -891,6 +960,8 @@ def main():
                 time.monotonic(),
             )
             state["reservation"] = budget
+            if args.write_bps:
+                state["write_bps"] = args.write_bps
             state["memory_gib"] = host.vm_memory_gib
             state["network_rules"] = core.network_rules(state, denied, egress)
             host.persist(state)

@@ -236,7 +236,8 @@ def build(args, fetch=fetch, run=image.command, run_all=image.run_all, fetched=N
     return run_all(str(config_path), str(work / "build"), args.helper, args.boots, classes=tuple(args.classes.split(",")),
                    profile=args.profile, stop=args.stop, **({"shapes": shapes} if shapes else {}),
                    **({"scratch_gib": steps["scratch_gib"]} if "scratch_gib" in steps else {}),
-                   **({"host_policy": args.host_policy} if args.host_policy else {}))
+                   **({"host_policy": args.host_policy} if args.host_policy else {}),
+                   **({"write_bps": args.builder_write_bps} if getattr(args, "builder_write_bps", None) else {}))
 
 
 def parser():
@@ -257,6 +258,8 @@ def parser():
     p.add_argument("--config", help="the deployment's config.json, for its `host` sizes (host_settings.py)")
     p.add_argument("--stop", default="check", help="end after this stage (%(default)s: all of them)")
     p.add_argument("--host-policy", help="a first build's host-policy.json, installed with the builder assets")
+    p.add_argument("--builder-write-bps", type=int, help="cap the builder VM's disk writes at this many bytes/s (image_refresh.py "
+                   "passes REFRESH_STORE_WBPS when the builder root is on fcd's store)")
     p.add_argument("--scratch-gib", default="", help="bake a RAM scratch drive of this many GiB into these classes' snapshots, "
                    "e.g. small=6,medium=12,large=24 (fcd FCD_SCRATCH); a class not named has none")
     p.add_argument("--rust-target-base", help="an absolute path to a Rust target-cache archive to bake in (a profile that "

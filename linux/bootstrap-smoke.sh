@@ -48,7 +48,7 @@ stage() { # stage NAME: say when the previous one ended and this one starts
 took() { echo "$1 $((SECONDS - stage_started))" >>"$out/timings.txt"; }
 # The builder guest's console is the only place guest-setup.sh's progress shows. While a build runs, print its newest
 # lines to the job log every 2 minutes; afterwards keep each console in the evidence (the last 2 MiB of each).
-consoles() { find "$fc_state-build/runs" -name console.log -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2-; }
+consoles() { find "$fc_build/runs" -name console.log -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2-; }
 watch_console() {
   while sleep 120; do
     echo "bootstrap-smoke: $(date -u +%H:%M:%SZ) host: $(free -m | awk '/^Mem:/ {print "memory used " $3 " MiB, available " $7 " MiB"} /^Swap:/ {print "; swap used " $3 " MiB"}' | tr -d '\n');" \
@@ -68,7 +68,7 @@ keep_consoles() { # keep_consoles NAME
 guest_logs() { # guest_logs NAME
   local disk id mnt f
   mnt=$(mktemp -d)
-  for disk in "$fc_state"-build/builds/*/rootfs.ext4; do
+  for disk in "$fc_build"/builds/*/rootfs.ext4; do
     [[ -f $disk ]] || continue
     id=$(basename "$(dirname "$disk")")
     mount -o ro,loop,noload "$disk" "$mnt" 2>>"$out/checks.log" || continue
@@ -93,8 +93,8 @@ check() { # check NAME DETAIL COMMAND...: PASS when the command succeeds
   shift 2
   if "$@" >>"$out/checks.log" 2>&1; then row "$name" PASS "$detail"; else row "$name" FAIL "$detail"; fi
 }
-{ read -r user; read -r fcd_libexec; read -r fc_libexec; read -r fc_state; } < <(
-  python3 -I "$linux/ci_names.py" get user fcd_libexec firecracker_libexec firecracker_state --config "$config")
+{ read -r user; read -r fcd_libexec; read -r fc_libexec; read -r fc_state; read -r fc_build; } < <(
+  python3 -I "$linux/ci_names.py" get user fcd_libexec firecracker_libexec firecracker_state firecracker_build --config "$config")
 pins=$linux/bootstrap.pins.json
 pin() { python3 -I -c 'import json, sys; v = json.load(open(sys.argv[1]))
 for k in sys.argv[2].split("."): v = v[k]
@@ -124,7 +124,7 @@ json.dump(p, open(sys.argv[2], "w"))' "$pins" "$bad/pins.json"
 timeout 600 python3 -B "$linux/bootstrap.py" --config "$config" --host-setup --pins "$bad/pins.json" --work "$bad/work" \
   >"$out/bad-checksum.stdout" 2>"$out/bad-checksum.stderr"
 status=$?
-installed=$( (ls -d "$fc_libexec" "$fc_state-build" "$fc_state-pool" 2>/dev/null; id -u "$user" 2>/dev/null) | wc -l)
+installed=$( (ls -d "$fc_libexec" "$fc_build" "$fc_state-pool" 2>/dev/null; id -u "$user" 2>/dev/null) | wc -l)
 if ((status == 2)) && grep -q 'firecracker_checksum_mismatch' "$out/bad-checksum.stderr" && ((installed == 0)); then
   row bad-checksum PASS "exit $status, $(tail -n 1 "$out/bad-checksum.stderr"); nothing installed"
 else
@@ -275,7 +275,7 @@ if ((second)); then
   kill "$watcher" 2>/dev/null
   took second-build
   keep_consoles second-build
-  if ((status == 0)) && cmp -s "$fc_state-build/assets/host-policy.json" "$work/host-policy.json"; then
+  if ((status == 0)) && cmp -s "$fc_build/assets/host-policy.json" "$work/host-policy.json"; then
     row build-image-cli PASS "exit 0 in $((SECONDS - started)) s; the host policy was carried over from the first build's assets"
   else
     row build-image-cli FAIL "exit $status in $((SECONDS - started)) s: $(error_line "$out/build-image.stderr")"

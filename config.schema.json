@@ -539,6 +539,11 @@
           "type": "string",
           "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
         },
+        "firecracker_build": {
+          "description": "The image builder's root (assets, runs, builds). Default: <firecracker_state>-build. Inside fcd's store (/var/lib/fcd) the builder clones the image by reflink only.",
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9_./-]{1,200}$"
+        },
         "image_tag": {
           "description": "Tag of the image builder VM's network device.",
           "type": "string",

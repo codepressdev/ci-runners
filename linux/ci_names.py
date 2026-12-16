@@ -24,6 +24,7 @@ overrides any single one of them by its field name. A deployment that sets `"nam
 | firecracker_unit_prefix | P-fc-: the image builder's and pool helper's VM units                     | codepress-fc- |
 | firecracker_tag   | P-firecracker: their TAP aliases                                                | |
 | firecracker_state | /var/lib/P-firecracker: <it>-pool, -build and -pilot                            | /var/lib/codepress-firecracker |
+| firecracker_build | <firecracker_state>-build: the image builder's root (assets, runs, builds)      | /var/lib/codepress-firecracker-build |
 | image_tag         | P-fc-image: the image builder VM's TAP alias                                    | |
 | image_run_root    | /run/P-fc-image                                                                 | |
 | hostcache_libexec | /usr/local/libexec/P-hostcache                                                  | |
@@ -38,7 +39,10 @@ ci-server-uplink-watch, ci-hostcache@); unit files are templates with `{{field}}
 
 A daemon that does not read config.json (fcd, the host caches, the uplink watch, the image builder's helper) reads
 the names its installer wrote beside it: `names.json` in its own directory (installed). Without that file it uses
-the defaults, never another deployment's names.
+the defaults, never another deployment's names. A names.json written before `firecracker_build` existed may lack only
+that field: it is derived from `firecracker_state`, as when config.json does not override it. Overriding it moves the
+image builder's root, for example onto fcd's XFS store (`/var/lib/fcd/image-builder`), where the builder clones by
+reflink only (firecracker_image.py, firecracker_host.py).
 
 Stdlib only, and importable on its own (fcd loads it from beside itself). Every refusal is a NamesError whose
 `code` names it.
@@ -112,6 +116,7 @@ class Names:
     firecracker_unit_prefix: str
     firecracker_tag: str
     firecracker_state: str
+    firecracker_build: str
     image_tag: str
     image_run_root: str
     hostcache_libexec: str
@@ -131,7 +136,9 @@ class Names:
 
 FIELDS = tuple(field.name for field in dataclasses.fields(Names))
 PATH_FIELDS = frozenset(name for name in FIELDS if name == "root" or name.endswith(("_libexec", "_env_file", "_libdir"))
-                        or name in ("fcd_tune_state", "firecracker_state", "image_run_root"))
+                        or name in ("fcd_tune_state", "firecracker_state", "firecracker_build", "image_run_root"))
+# Fields a names.json written before they existed may lack: derive() fills each from the others.
+DERIVED_FIELDS = frozenset(("firecracker_build",))
 
 
 def derive(prefix=DEFAULT_PREFIX, overrides=None):
@@ -169,6 +176,7 @@ def derive(prefix=DEFAULT_PREFIX, overrides=None):
         "firecracker_unit_prefix": f"{prefix}-fc-",
         "firecracker_tag": f"{prefix}-firecracker",
         "firecracker_state": f"/var/lib/{prefix}-firecracker",
+        "firecracker_build": overrides.get("firecracker_state", f"/var/lib/{prefix}-firecracker") + "-build",
         "image_tag": f"{prefix}-fc-image",
         "image_run_root": f"/run/{prefix}-fc-image",
         "hostcache_libexec": f"/usr/local/libexec/{prefix}-hostcache",
@@ -227,7 +235,7 @@ def installed(directory=HERE):
         values = json.loads(text)
     except ValueError as error:
         raise NamesError("invalid_names_file", f"{path} is not JSON: {error}") from None
-    if not isinstance(values, dict) or set(values) != set(FIELDS):
+    if not isinstance(values, dict) or not set(FIELDS) - DERIVED_FIELDS <= set(values) <= set(FIELDS):
         raise NamesError("invalid_names_file", f"{path} must hold every name ({', '.join(FIELDS)})")
     names = derive(values["prefix"], {key: value for key, value in values.items() if key != "prefix"})
     return names

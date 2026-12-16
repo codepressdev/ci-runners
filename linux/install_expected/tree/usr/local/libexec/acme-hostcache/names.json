@@ -7,6 +7,7 @@
   "fcd_tune_state": "/var/lib/acme-fcd-tune",
   "fcd_tune_unit": "acme-fcd-loop-dio.service",
   "fcd_unit": "acme-fcd.service",
+  "firecracker_build": "/var/lib/acme-firecracker-build",
   "firecracker_libexec": "/usr/local/libexec/acme-firecracker",
   "firecracker_state": "/var/lib/acme-firecracker",
   "firecracker_tag": "acme-firecracker",

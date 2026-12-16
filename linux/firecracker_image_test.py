@@ -783,6 +783,163 @@ class SIMULATEDNativeImageTests(unittest.TestCase):
         marker.assert_not_called()
 
 
+class StoreReflinkTests(unittest.TestCase):
+    """#31463: a builder root on fcd's store clones the image by FICLONE (asset install, finalize) and never byte-copies it; a builder root
+    elsewhere copies with cp --reflink=auto as before. The kernel call is faked, so this runs on any filesystem."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="fc-native-reflink-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.calls, self.clones = [], []
+
+    def scope(self, store):
+        build_root = self.root/"fcd"/"image-builder" if store else self.root/"build"
+        build_root.mkdir(parents=True)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for patcher in (patch.object(image, "BUILD_ROOT", build_root), patch.object(image, "STORE", self.root/"fcd"),
+                        patch.object(image, "GIB", 4096), patch.object(image.os, "chown")):
+            stack.enter_context(patcher)
+        return build_root
+
+    def runner(self, argv, timeout=0):
+        self.calls.append(list(argv))
+        if argv[0] == "cp":
+            shutil.copyfile(argv[-2], argv[-1])
+        return SimpleNamespace(stdout=b"", returncode=0)
+
+    def clone_file(self, src, dst):
+        self.clones.append((os.fstat(src).st_ino, os.fstat(dst).st_ino))
+        os.write(dst, os.read(src, 1 << 20))
+
+    def refuse(self, code):
+        return lambda src, dst: (_ for _ in ()).throw(OSError(code, os.strerror(code)))
+
+    def sealed_export(self, build_root):
+        exported = build_root/"builds"/ID/"rootfs.ext4"
+        exported.parent.mkdir(parents=True)
+        exported.write_bytes(os.urandom(4096))
+        receipt = {"id": ID, "artifact": str(exported), "sha256": image.sha(exported), "no_launch_history": True, "process_absent": True,
+                   "cleanup_complete": True, "normal_shutdown": True, "diagnostic_only": False}
+        output = self.root/"out"
+        output.mkdir()
+        cfg = {"rootfs_size_gib": 1, "origin": {"sha256": "c"*64, "kind": "canonical-cloud-image"}, "kernel": {}, "initrd": {}, "firecracker": {}}
+        (output/"verified-inputs.json").write_text(json.dumps({"config": cfg, "signature_proofs": {}}))
+        (output/"sources.json").write_text("{}")
+        (output/"guest-inputs.json").write_text("{}")
+        (output/"builder-seal-receipt.json").write_text(json.dumps(receipt))
+        return exported, output
+
+    def finalize(self, output, clone_file):
+        with patch.object(image, "clone_file", side_effect=clone_file), \
+                patch.object(image, "mounted", side_effect=lambda rootfs, root, action, run: {"ready": True}):
+            return image.finalize(output, output/"builder-seal-receipt.json", run=self.runner)
+
+    def test_on_the_store_finalize_clones_the_export_and_carries_on_past_the_copy(self):
+        exported, output = self.sealed_export(self.scope(store=True))
+        before = exported.read_bytes()
+        result = self.finalize(output, self.clone_file)
+        rootfs = output/"native"/"rootfs.ext4"
+        self.assertEqual(len(self.clones), 1)
+        self.assertEqual(self.clones[0], (exported.stat().st_ino, rootfs.stat().st_ino), "a private clone of the sealed export")
+        self.assertEqual([argv[0] for argv in self.calls], ["e2fsck", "e2fsck"], "fsck, the seal (mounted) and the check ran; no cp")
+        self.assertFalse(any("--reflink=auto" in argv for argv in self.calls))
+        self.assertEqual((rootfs.read_bytes(), exported.read_bytes()), (before, before))
+        manifest = json.loads((output/"native"/"manifest.json").read_text())
+        self.assertEqual(manifest["build"]["id"], ID)
+        self.assertEqual(result["manifest_sha256"], image.sha(output/"native"/"manifest.json"))
+
+    def test_on_the_store_a_refused_export_clone_names_its_errno_and_writes_no_native_image(self):
+        for code, name in ((image.errno.EXDEV, "EXDEV"), (image.errno.EOPNOTSUPP, "EOPNOTSUPP")):
+            with self.subTest(errno=name):
+                build_root = self.scope(store=True)
+                exported, output = self.sealed_export(build_root)
+                with self.assertRaisesRegex(RuntimeError, "^export_reflink_refused:" + name + "$"):
+                    self.finalize(output, self.refuse(code))
+                self.assertFalse((output/"native").exists(), "no native/rootfs.ext4, and no half-made native/ to block a rerun")
+                self.assertEqual(self.calls, [], "no byte copy, no fsck")
+                self.assertTrue(exported.exists())
+                shutil.rmtree(self.root/"fcd")
+                shutil.rmtree(output)
+
+    def test_a_refusal_is_named_eopnotsupp_where_errno_calls_it_enotsup(self):
+        with patch.dict(image.errno.errorcode, {image.errno.EOPNOTSUPP: "ENOTSUP"}):  # Linux: one number, named ENOTSUP
+            self.assertEqual(image.errno_name(image.errno.EOPNOTSUPP), "EOPNOTSUPP")
+            self.assertEqual(image.errno_name(image.errno.EXDEV), "EXDEV")
+
+    def test_on_root_finalize_copies_with_cp_as_before_and_carries_on_past_the_copy(self):
+        exported, output = self.sealed_export(self.scope(store=False))
+        self.finalize(output, lambda src, dst: self.fail("FICLONE off the store"))
+        self.assertEqual(self.calls[0], ["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(output/"native"/"rootfs.ext4")])
+        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck"])
+        self.assertTrue((output/"native"/"manifest.json").is_file())
+
+    def assets_fixture(self, build_root, boot=b"KERNEL"):
+        (build_root/"assets").mkdir()
+        (build_root/"assets/host-policy.json").write_text('{"denied_cidrs": []}')
+        output = self.root/"bundle"
+        output.mkdir()
+        config = {}
+        for name, data in {"kernel": boot, "initrd": b"INITRD", "firecracker": b"FC"}.items():
+            (self.root/name).write_bytes(data)
+            config[name] = {"file": str(self.root/name), "sha256": image.hashlib.sha256(data).hexdigest()}
+        (output/"verified-inputs.json").write_text(json.dumps({"config": config}))
+        (output/"rootfs.ext4").write_bytes(b"ROOTFS")
+        (output/"manifest.json").write_text(json.dumps({"purpose": "image-builder", "rootfs": {"sha256": image.hashlib.sha256(b"ROOTFS").hexdigest()}}))
+        return output
+
+    def test_on_the_store_asset_install_clones_the_rootfs_and_byte_copies_only_the_small_boot_files(self):
+        build_root = self.scope(store=True)
+        output = self.assets_fixture(build_root)
+        stderr = io.StringIO()
+        with patch.object(image, "clone_file", side_effect=self.clone_file), contextlib.redirect_stderr(stderr):
+            image.install_builder_assets(output, run=self.runner, stamp="t1")
+        self.assertEqual(len(self.clones), 1, "rootfs.ext4 only")
+        self.assertEqual((build_root/"assets/rootfs.ext4").read_bytes(), b"ROOTFS")
+        self.assertEqual(sorted(Path(argv[-1]).name for argv in self.calls), ["firecracker", "host-policy.json", "initrd", "manifest.json", "vmlinux"])
+        self.assertTrue(all(argv[:2] == ["cp", "--reflink=never"] for argv in self.calls), "an explicit byte copy, never --reflink=auto")
+        boot = sum(len(data) for data in (b"KERNEL", b"INITRD", b"FC")) + (output/"manifest.json").stat().st_size + len('{"denied_cidrs": []}')
+        self.assertIn("FC_IMAGE_ASSETS rootfs=reflink boot_files_byte_copied=%d" % boot, stderr.getvalue())
+
+    def test_on_the_store_boot_files_over_the_cap_or_a_refused_rootfs_clone_never_replace_the_assets(self):
+        build_root = self.scope(store=True)
+        output = self.assets_fixture(build_root)
+        with patch.object(image, "BOOT_COPY_MAX", 10), patch.object(image, "clone_file", side_effect=self.clone_file), \
+                self.assertRaisesRegex(RuntimeError, "boot_file_copy_over_cap"):
+            image.install_builder_assets(output, run=self.runner, stamp="t1")
+        self.assertEqual((self.calls, self.clones), ([], []))
+        self.assertFalse((build_root/"assets.new-t1").exists())
+        for stamp, code, name in (("t2", image.errno.EXDEV, "EXDEV"), ("t3", image.errno.EOPNOTSUPP, "EOPNOTSUPP")):
+            with self.subTest(errno=name):
+                with patch.object(image, "clone_file", side_effect=self.refuse(code)), \
+                        self.assertRaisesRegex(RuntimeError, "^asset_reflink_refused:" + name + "$"):
+                    image.install_builder_assets(output, run=self.runner, stamp=stamp)
+                self.assertEqual([p.name for p in (build_root/"assets").iterdir()], ["host-policy.json"])
+                self.assertFalse((build_root/("assets.prev-" + stamp)).exists())
+                self.assertFalse((build_root/("assets.new-" + stamp)/"rootfs.ext4").exists())
+                self.assertFalse(any(Path(argv[-1]).name == "rootfs.ext4" or "--reflink=auto" in argv for argv in self.calls),
+                                 "no byte copy of the rootfs after a refused clone")
+
+    def test_the_builder_create_carries_the_store_write_cap_to_the_helper(self):
+        build_root = self.scope(store=True)
+        helper = self.root/"helper"
+        helper.write_text("")
+        output = self.root/"out"
+        output.mkdir()
+        image.save(output/"verified-inputs.json", {"config": {"build_seconds": 60}})
+        (output/"manifest.json").write_text("{}")
+        (build_root/"assets").mkdir()
+        (build_root/"assets/manifest.json").write_text("{}")
+
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            raise subprocess.CalledProcessError(1, argv)
+        with self.assertRaises(subprocess.CalledProcessError):
+            image.build(output, ID, helper, run, clock=lambda: 0, wait=lambda seconds: None, write_bps=80_000_000)
+        self.assertEqual(self.calls[0][1:], ["create", "--id", ID, "--builder", "--write-bps", "80000000"])
+
+
 class SIMULATEDOrchestrationTests(unittest.TestCase):
     """The one-script flow: config, builder-asset install, ordered stages and the guest module check."""
 

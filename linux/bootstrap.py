@@ -163,7 +163,7 @@ def layout(names, work):
     """Every path bootstrap writes outside <work>."""
     state = names.firecracker_state
     return {"libexec": Path(names.firecracker_libexec), "helper": Path(names.firecracker_libexec) / "firecracker_host.py",
-            "build_root": Path(state + "-build"), "pool_assets": Path(state + "-pool") / "assets",
+            "build_root": Path(names.firecracker_build), "pool_assets": Path(state + "-pool") / "assets",
             "slice_unit": Path("/etc/systemd/system") / names.slice,
             "sysctl": Path("/etc/sysctl.d") / ("90-" + names.prefix + "-ip-forward.conf"),
             "work": Path(work)}
