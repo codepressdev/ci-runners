@@ -156,6 +156,12 @@ SCRATCH_MIN_BYTES = 64 * 1024 * 1024
 # the part of `committed` the guests have not written yet, which is the part the tmpfs's free space has to cover.
 ScratchLedger = collections.namedtuple("ScratchLedger", "committed capacity unwritten")
 SAFE_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+# Cold-boot image generations (image_stage, image_activate, ...): which images/<name> new cold boots use, and the
+# one before it, saved under the root so a restart comes up on the activated image. Without the file fcd uses
+# FCD_IMAGE (default `current`), as it always has. An image folder holds these files; initrd is optional.
+IMAGE_STATE_FILE = "image-state.json"
+IMAGE_FILES = ("rootfs.ext4", "vmlinux", "manifest.json")
+IMAGE_OPTIONAL_FILES = ("initrd",)
 HASH_CHUNK = 8 * 1024 * 1024
 API_SOCKET = (
     "api.sock"  # the restored VMM's API socket, relative to its working directory
@@ -1056,6 +1062,12 @@ class VM:
             None  # held until the VMM and all its in-flight work are gone
         )
         self.snapshot_probe = False  # an operator probe, never offered to the scheduler
+        # A cold boot's image: `image_name` names a staged image for an image_test_create (None: the image that is
+        # current when the clone starts). The clone records the folder the VMM boots from and holds the image's
+        # shards (`image_ref`) until destruction has proved the VM gone.
+        self.image_name = None
+        self.image_dir = None
+        self.image_ref = None
         self.standby = False  # a VMM started ahead of time, taken by a create
         self.warm = False  # waiting in the warm pool, unassigned
         self.warm_hit = False  # taken from the warm pool by a create
@@ -1517,8 +1529,19 @@ class SystemHost:
     ):
         self.cfg, self.run = cfg, run
         self.cgroup_root, self.proc = Path(cgroup_root), Path(proc)
-        self.image_dir = cfg.root / "images" / cfg.image
+        # The image new cold boots use (image_dir, its shards and its spare pool, swapped together under
+        # image_switch_lock by an activation) and the one before it; every image fcd has shards for is in
+        # image_sets, and image_refs counts the VMs cloned from each.
+        self.image_name, self.image_previous = self._load_image_state()
+        self.image_dir = cfg.root / "images" / self.image_name
         self.shards = []
+        self.shard_dir = None
+        self.image_sets = {}
+        self.image_refs = collections.Counter()
+        self.image_retired = 0
+        self.image_lock = asyncio.Lock()
+        self.image_switch_lock = threading.Lock()
+        self.image_boot_ids = collections.deque(maxlen=1024)
         self.uid = self.gid = None
         self.pool = ThreadPoolExecutor(
             max_workers=cfg.clone_workers, thread_name_prefix="fcd-io"
@@ -1802,7 +1825,13 @@ class SystemHost:
                     self._trash(entry)
         # A fixed name the trash left in place is never used again: _make_shards then makes a
         # fresh, uniquely named folder (shards.<hex>, spare.<hex>), which the next sweep sets aside too.
-        for parent, name in ((c.root / "images" / c.image, "shards"), (c.root, "spare")):
+        # Every image folder's: a staged, previous or retired image left shards too (image_stage makes them).
+        images = c.root / "images"
+        image_dirs = [images / c.image, images / self.image_name]
+        if images.is_dir():
+            image_dirs += sorted(p for p in images.iterdir() if p.is_dir() and not p.is_symlink())
+        parents = list(dict.fromkeys((d, "shards") for d in image_dirs))
+        for parent, name in (*parents, (c.root, "spare")):
             for entry in sorted(parent.glob(name + ".*")) if parent.is_dir() else []:
                 if HEX32.fullmatch(entry.name[len(name) + 1 :]):
                     self._trash(entry)
@@ -1997,7 +2026,12 @@ class SystemHost:
             ficlone(self.image_dir / "rootfs.ext4", shard, 0o444)
             took.append(round((time.monotonic() - t0) * 1000, 1))
             self.shards.append(shard)
-        log("shards_ready", reflink_ms=took)
+        self.shard_dir = shard_dir
+        self.image_sets[self.image_name] = self._image_entry(
+            self.image_name, self.image_dir, "startup", "ready"
+        )
+        self.image_sets[self.image_name].update(shard_dir=shard_dir, shards=list(self.shards))
+        log("shards_ready", image=self.image_name, reflink_ms=took)
         if max(took) > self.cfg.clone_warn_ms:
             log(
                 "slow_reflink",
@@ -2012,10 +2046,18 @@ class SystemHost:
         return {"ready": len(self.spare), "target": self.cfg.clone_pool}
 
     def _make_spare(self):
-        n, self._spare_n = self._spare_n, self._spare_n + 1
+        # The shards and the pool are read together and the clone joins that pool only if it is still the current
+        # image's: one made from an image that an activation replaced meanwhile goes to the trash instead.
+        with self.image_switch_lock:
+            n, self._spare_n = self._spare_n, self._spare_n + 1
+            shards, pool = self.shards, self.spare
         path = self.spare_dir / f"{os.getpid()}-{n}.ext4"
-        ficlone(self.shards[n % len(self.shards)], path, 0o600)
-        self.spare.append(path)
+        ficlone(shards[n % len(shards)], path, 0o600)
+        with self.image_switch_lock:
+            if pool is self.spare:
+                pool.append(path)
+                return
+        self._trash(path)
 
     async def _quiet(self):
         """Wait while creates are in flight: refilling is background work and never queues ahead of them."""
@@ -2059,6 +2101,396 @@ class SystemHost:
         if self.loop is not None and self.refill_wake is not None:
             with contextlib.suppress(RuntimeError):  # the loop is closing
                 self.loop.call_soon_threadsafe(self.refill_wake.set)
+
+    # -- cold-boot image generations
+    # images/<name>/ belongs to whatever wrote it (the image refresh, install-fcd.sh); fcd only adds a
+    # shards.<hex> folder of FICLONE copies of its rootfs inside it, and later sets that folder aside. Switching
+    # the image new cold boots use is a swap of (image_dir, shards, spare pool): a running VM's disk is its own
+    # reflink and its VMM already read the kernel, so nothing it uses changes.
+
+    def _load_image_state(self):
+        """(current, previous) image names: the saved activation, else FCD_IMAGE and no previous. A saved choice
+        whose folder is gone or not a real image folder is logged and ignored, so the daemon still starts."""
+        path = self.cfg.root / IMAGE_STATE_FILE
+        try:
+            state = json.loads(path.read_text())
+        except FileNotFoundError:
+            return self.cfg.image, None
+        except (OSError, ValueError) as error:
+            log("image_state_ignored", reason="unreadable:" + type(error).__name__)
+            return self.cfg.image, None
+        current = state.get("current") if isinstance(state, dict) else None
+        previous = state.get("previous") if isinstance(state, dict) else None
+        ok = lambda name: (  # noqa: E731
+            isinstance(name, str) and SAFE_NAME.fullmatch(name) and name not in (".", "..")
+        )
+        if not ok(current) or not (previous is None or ok(previous)):
+            log("image_state_ignored", reason="bad_names")
+            return self.cfg.image, None
+        directory = self.cfg.root / "images" / current
+        if directory.is_symlink() or not (directory / "rootfs.ext4").is_file():
+            log("image_state_ignored", reason="image_missing", current=current)
+            return self.cfg.image, None
+        log("image_state_loaded", current=current, previous=previous)
+        return current, previous
+
+    def _save_image_state(self, current, previous):
+        """Write the activation atomically: a crash leaves the old file or the new one, never a torn one."""
+        path = self.cfg.root / IMAGE_STATE_FILE
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+        data = (json.dumps({"current": current, "previous": previous}) + "\n").encode()
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.replace(temporary, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    @staticmethod
+    def _image_name(name):
+        if not isinstance(name, str) or not SAFE_NAME.fullmatch(name) or name in (".", ".."):
+            raise ApiError(
+                "bad_request", "name must be a safe name of 1 to 64 characters"
+            )
+        return name
+
+    @staticmethod
+    def _image_entry(name, directory, origin, state):
+        return {
+            "name": name,
+            "dir": directory,
+            "origin": origin,  # startup (the image fcd started on), stage or rollback
+            "state": state,  # staging, ready or refused
+            "error": None,
+            "import": {"files": 0, "reflinked": 0, "copied": 0, "copied_bytes": 0},
+            "tests": {},  # class -> the last image_test_create of it
+            "shard_dir": None,
+            "shards": [],
+            "testing": 0,  # image_test_create calls in flight
+            "retired": 0,  # order it stopped being current (0: never was)
+        }
+
+    def _image_checked(self, name):
+        """images/<name> as a real folder directly under images/, with the image's files on the store's device;
+        SnapshotRefused names what is wrong. Nothing is written."""
+        images = self.cfg.root / "images"
+        directory = images / name
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            raise SnapshotRefused("image_missing") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise SnapshotRefused("image_not_a_directory")
+        if directory.resolve().parent != images.resolve():
+            raise SnapshotRefused("image_outside_store")
+        store = os.stat(self.cfg.root).st_dev
+        for filename in (*IMAGE_FILES, *IMAGE_OPTIONAL_FILES):
+            try:
+                fst = os.lstat(directory / filename)
+            except FileNotFoundError:
+                if filename in IMAGE_OPTIONAL_FILES:
+                    continue
+                raise SnapshotRefused("image_file_missing:" + filename) from None
+            if not stat.S_ISREG(fst.st_mode):
+                raise SnapshotRefused("image_file_not_regular:" + filename)
+            if fst.st_dev != store:
+                # FICLONE cannot cross devices, and a byte copy of the rootfs is never made.
+                raise SnapshotRefused("image_cross_device:" + filename)
+        return directory
+
+    def _image_shards(self, entry):
+        """FICLONE the image's rootfs into a fresh shards folder, never a byte copy: a FICLONE that fails refuses
+        the image (reflink_failed_same_device:<errno>, as a snapshot import does) and removes what it made."""
+        counts, directory = entry["import"], entry["dir"]
+        shard_dir = fresh_dir(directory, "shards", 0o755)
+        shards, took = [], []
+        try:
+            for k in range(self.cfg.image_shards):
+                shard = shard_dir / f"{k:02d}.ext4"
+                counts["files"] += 1
+                t0 = time.monotonic()
+                try:
+                    ficlone(directory / "rootfs.ext4", shard, 0o444)
+                except OSError as error:
+                    code = _errname(error)
+                    log("image_import_refused", image=entry["name"], shard=k, error=code)
+                    raise SnapshotRefused("reflink_failed_same_device:" + code) from None
+                took.append(round((time.monotonic() - t0) * 1000, 1))
+                counts["reflinked"] += 1
+                shards.append(shard)
+        except BaseException:
+            shutil.rmtree(shard_dir, ignore_errors=True)
+            raise
+        log("image_shards_ready", image=entry["name"], reflink_ms=took)
+        return shard_dir, shards
+
+    async def _image_build(self, name, origin):
+        """A ready entry with shards for images/<name>, recorded in image_sets; ApiError image_refused (with the
+        refused entry recorded, its counts and no shards) when the folder or a FICLONE refuses it."""
+        entry = self._image_entry(name, self.cfg.root / "images" / name, origin, "staging")
+        self.image_sets[name] = entry
+        work = None
+        try:
+            entry["dir"] = self._image_checked(name)
+            work = asyncio.get_running_loop().run_in_executor(
+                self.pool, low_priority_io, self._image_shards, entry
+            )
+            entry["shard_dir"], entry["shards"] = await asyncio.shield(work)
+        except SnapshotRefused as error:
+            entry.update(state="refused", error=str(error))
+            raise ApiError("image_refused", str(error)) from None
+        except BaseException as error:
+            entry.update(state="refused", error="image_stage_error:" + type(error).__name__)
+            if work is not None and entry["shard_dir"] is None:
+                # A lost requester cancels this await, not the clone thread: what the thread made, now or when it
+                # finishes, is set aside, so no shards folder outlives its refused entry (a done work runs it at once).
+                work.add_done_callback(self._image_orphaned)
+            raise
+        entry["state"] = "ready"
+        return entry
+
+    def _image_orphaned(self, work):
+        if work.cancelled() or work.exception() is not None:
+            return  # _image_shards removed its own folder
+        shard_dir, _ = work.result()
+        self._trash(shard_dir)
+        log("image_shards_orphaned", shard_dir=str(shard_dir))
+
+    async def image_stage(self, name):
+        name = self._image_name(name)
+        async with self.image_lock:
+            if name == self.image_name:
+                raise ApiError("image_active", name)
+            existing = self.image_sets.get(name)
+            if existing is not None and existing["state"] != "refused":
+                raise ApiError("image_exists", name)
+            entry = await self._image_build(name, "stage")
+            return {"name": name, "state": entry["state"], "import": dict(entry["import"])}
+
+    def image_staged(self, name):
+        """The ready staged image a test VM boots from."""
+        entry = self.image_sets.get(self._image_name(name))
+        if entry is None or entry["origin"] == "startup":
+            raise ApiError("image_missing", name)
+        if entry["state"] != "ready":
+            raise ApiError("image_not_ready", entry["error"] or entry["state"])
+        return entry
+
+    def image_test_begin(self, name):
+        self.image_staged(name)["testing"] += 1
+
+    def image_test_end(self, name, klass, result):
+        entry = self.image_sets.get(name)
+        if entry is not None:
+            entry["testing"] -= 1
+            entry["tests"][klass] = result
+
+    async def image_activate(self, name):
+        name = self._image_name(name)
+        async with self.image_lock:
+            if name == self.image_name:  # idempotent: a refresh that lost the reply asks again
+                return self._image_reply()
+            entry = self.image_staged(name)
+            tests = entry["tests"]
+            failed = sorted(k for k, t in tests.items() if not t.get("ok"))
+            if not tests or failed:
+                raise ApiError(
+                    "image_untested",
+                    "failed image_test_create: " + ",".join(failed)
+                    if failed
+                    else "no passing image_test_create recorded",
+                )
+            self._image_switch(entry)
+            return self._image_reply()
+
+    async def image_rollback(self):
+        async with self.image_lock:
+            previous = self.image_previous
+            if previous is None:
+                raise ApiError("image_missing", "no previous image")
+            entry = self.image_sets.get(previous)
+            if entry is None or entry["state"] != "ready":
+                # fcd restarted since it served it: its shards are made again, by FICLONE only.
+                entry = await self._image_build(previous, "rollback")
+            self._image_switch(entry)
+            return self._image_reply()
+
+    def _image_switch(self, entry):
+        """Save the choice, then swap what new cold boots use. A VM already cloned keeps its disk and
+        kernel; the old image's spare clones go to the trash and the pool refills from the new shards."""
+        old = self.image_name
+        try:
+            self._save_image_state(entry["name"], old)
+        except OSError as error:
+            raise ApiError("image_state_unwritable", _errname(error)) from None
+        with self.image_switch_lock:
+            spares = self.spare
+            self.image_dir, self.shards = entry["dir"], list(entry["shards"])
+            self.shard_dir, self.spare = entry["shard_dir"], collections.deque()
+            self.image_name, self.image_previous = entry["name"], old
+            self.image_retired += 1
+            if old in self.image_sets:
+                self.image_sets[old]["retired"] = self.image_retired
+        while True:
+            try:
+                self._trash(spares.popleft())
+            except IndexError:
+                break
+        self._wake_refill()
+        log("image_activated", current=self.image_name, previous=old)
+
+    def _image_reply(self):
+        return {"current": self.image_name, "previous": self.image_previous}
+
+    async def image_reclaim(self, keep=1):
+        """Set aside the shards of images that are neither current nor previous (nor among the keep - 1 retired
+        before it), that no VM was cloned from and that no stage or test is using. Never an images/<name>/ folder."""
+        if type(keep) is not int or keep < 0:
+            raise ApiError("bad_request", "keep must be a nonnegative integer")
+        async with self.image_lock:
+            with self.image_switch_lock:
+                retired = sorted(
+                    (
+                        e
+                        for n, e in self.image_sets.items()
+                        if n not in (self.image_name, self.image_previous) and e["retired"]
+                    ),
+                    key=lambda e: e["retired"],
+                    reverse=True,
+                )
+                # images/<FCD_IMAGE> (current) is what install-fcd.sh writes and a fresh start uses: always kept.
+                protected = {self.image_name, self.image_previous, self.cfg.image}
+                protected.update(e["name"] for e in retired[: max(0, keep - 1)])
+                reclaimed, retained = [], []
+                for name, entry in list(self.image_sets.items()):
+                    if (
+                        name in protected
+                        or self.image_refs[name]
+                        or entry["testing"]
+                        or entry["state"] == "staging"
+                    ):
+                        retained.append(name)
+                        continue
+                    if entry["shard_dir"] is not None and self._trash(entry["shard_dir"]) not in (
+                        "moved",
+                        "gone",
+                    ):
+                        retained.append(name)
+                        continue
+                    del self.image_sets[name]
+                    self.image_refs.pop(name, None)
+                    reclaimed.append(name)
+            return {"keep": keep, "reclaimed": reclaimed, "retained": retained}
+
+    def image_status(self):
+        return {
+            "current": self.image_name,
+            "previous": self.image_previous,
+            "staged": {
+                name: {
+                    "state": entry["state"],
+                    "error": entry["error"],
+                    "import": dict(entry["import"]),
+                    "tests": dict(entry["tests"]),
+                }
+                for name, entry in self.image_sets.items()
+                if entry["origin"] != "startup"
+            },
+        }
+
+    def _image_for_clone(self, vm):
+        """(shards, spare pool or None, folder) a cold boot of `vm` clones and boots from, holding the image."""
+        with self.image_switch_lock:
+            name = vm.image_name or self.image_name
+            if name == self.image_name and vm.image_name is None:
+                found = (self.shards, self.spare, self.image_dir)
+            else:
+                entry = self.image_sets.get(name)
+                if entry is None or entry["state"] != "ready":
+                    raise HostError("image_missing:" + name)
+                # A test VM clones straight from the staged shards; spares are the current image's alone.
+                found = (entry["shards"], collections.deque(), entry["dir"])
+            if vm.image_ref is None:
+                vm.image_ref = name
+                self.image_refs[name] += 1
+        vm.image_dir = found[2]
+        return found
+
+    def image_release(self, vm):
+        if vm.image_ref is not None:
+            with self.image_switch_lock:
+                self.image_refs[vm.image_ref] -= 1
+                if self.image_refs[vm.image_ref] <= 0:
+                    del self.image_refs[vm.image_ref]
+            vm.image_ref = None
+
+    async def image_checks(self, vm):
+        """The checks an image test VM must pass once its agent is ready: ARP (the host's neighbour entry for the
+        slot is cleared, the guest is pinged once, and must answer from its slot's TAP with the slot's MAC) and
+        identity (the guest reports its slot's address and gateway and a boot id no earlier test VM had)."""
+        c, slot = self.cfg, vm.slot
+        problems = []
+        flushed, _, _ = await self.run(
+            [self._bin("ip"), "neigh", "flush", "dev", slot.tap], timeout=10, check=False
+        )
+        ping = shutil.which("ping", path=SAFE_PATH)
+        if ping is not None:  # the ping itself is dropped by the host's rules; the ARP exchange is the point
+            await self.run(
+                [ping, "-c", "1", "-W", "2", "-n", slot.guest_ip], timeout=10, check=False
+            )
+        else:
+            problems.append("missing_command:ping")
+        _, out, _ = await self.run(
+            [self._bin("ip"), "-j", "neigh", "show", "dev", slot.tap], timeout=10, check=False
+        )
+        try:
+            neighbours = json.loads(out or "[]")
+        except ValueError:
+            neighbours = []
+        entry = next((n for n in neighbours if n.get("dst") == slot.guest_ip), None)
+        if flushed:
+            problems.append(f"could not clear the neighbour table of {slot.tap}")
+        if entry is None or {"FAILED", "INCOMPLETE"} & set(entry.get("state") or []):
+            problems.append(f"{slot.guest_ip} on {slot.tap} did not answer ARP")
+        elif entry.get("lladdr") != slot.mac:
+            problems.append(f"{slot.guest_ip} answered as {entry.get('lladdr')}, not {slot.mac}")
+        arp = {"ok": not problems, "problems": problems}
+        problems = []
+        try:
+            info = await self.guest(vm, "info", c.ready_deadline)
+        except HostError as error:
+            info = {}
+            problems.append("info failed: " + str(error)[:100])
+        network = info.get("network") or {}
+        boot_id = info.get("boot_id")
+        if info and network.get("address") != f"{slot.guest_ip}/30":
+            problems.append(f"address {network.get('address')}, not {slot.guest_ip}/30")
+        if info and network.get("gateway") != slot.gateway:
+            problems.append(f"gateway {network.get('gateway')}, not {slot.gateway}")
+        if info and (not isinstance(boot_id, str) or not boot_id):
+            problems.append("no boot_id")
+        elif boot_id in self.image_boot_ids:
+            problems.append("boot_id repeats an earlier test VM's")
+        if isinstance(boot_id, str) and boot_id:
+            self.image_boot_ids.append(boot_id)
+        identity = {
+            "ok": not problems,
+            "problems": problems,
+            "address": network.get("address"),
+            "boot_id": boot_id,
+        }
+        return {"arp": arp, "identity": identity}
 
     # -- RAM scratch (FCD_SCRATCH)
 
@@ -2358,8 +2790,9 @@ class SystemHost:
         if vm.snapshot is not None:
             step = self.pool.submit(self._restore_clone_into, vm)
         else:
-            shard = self.shards[vm.slot.index % len(self.shards)]
-            step = self.pool.submit(self._clone_into, vm, shard)
+            shards, pool, _ = self._image_for_clone(vm)
+            shard = shards[vm.slot.index % len(shards)]
+            step = self.pool.submit(self._clone_into, vm, shard, pool)
         self._track(vm, step)
         await asyncio.wrap_future(step)
 
@@ -3383,11 +3816,13 @@ class SystemHost:
         finally:
             self._wake_refill()
 
-    def _clone_into(self, vm, shard):
+    def _clone_into(self, vm, shard, pool=None):
+        """The VM's disk: a spare from `pool` (default: the current image's) renamed into place, else a
+        reflink of `shard` made now."""
         os.mkdir(vm.dir, 0o700)
         try:
             try:
-                spare = self.spare.popleft()
+                spare = (self.spare if pool is None else pool).popleft()
             except IndexError:
                 vm.disk_source = "reflink"
                 try:
@@ -3410,13 +3845,14 @@ class SystemHost:
     async def start(self, vm):
         c = self.cfg
         if vm.snapshot is None:
-            initrd = self.image_dir / "initrd"
+            image_dir = vm.image_dir or self.image_dir  # the image its disk was cloned from
+            initrd = image_dir / "initrd"
             vm.config.write_text(
                 json.dumps(
                     vm_config(
                         c,
                         vm,
-                        self.image_dir / "vmlinux",
+                        image_dir / "vmlinux",
                         initrd if initrd.is_file() else None,
                     )
                 )
@@ -3844,6 +4280,7 @@ class SystemHost:
         if vm.dir.exists():
             raise HostError("vm_dir_present")
         self.snapshot_release(vm)
+        self.image_release(vm)
 
     async def _flush_conntrack(self, vm):
         """The next VM on this slot reuses its IP and MAC; drop the old flows so late
@@ -3989,6 +4426,11 @@ class Fcd:
             "snapshot_activate": (self.op_snapshot_activate, {"gen", "classes"}),
             "snapshot_rollback": (self.op_snapshot_rollback, {"class"}),
             "snapshot_reclaim": (self.op_snapshot_reclaim, {"keep"}),
+            "image_stage": (self.op_image_stage, {"name"}),
+            "image_test_create": (self.op_image_test_create, {"name", "class"}),
+            "image_activate": (self.op_image_activate, {"name"}),
+            "image_rollback": (self.op_image_rollback, set()),
+            "image_reclaim": (self.op_image_reclaim, {"keep"}),
         }
 
     async def start(self):
@@ -4424,8 +4866,97 @@ class Fcd:
             raise ApiError("shutting_down")
         return await self.host.snapshot_reclaim(req.get("keep", 1))
 
+    # -- cold-boot image generations: fcd stages, tests, activates and rolls back the image every cold boot
+    # (medium-lite, fast, and the fallback of every class) clones, without a restart.
+
+    async def op_image_stage(self, req, conn):
+        if self.closing:
+            raise ApiError("shutting_down")
+        return await self.host.image_stage(req.get("name"))
+
+    async def op_image_test_create(self, req, conn):
+        """Cold boot one test VM of `class` from the staged image (admitted like any create, never listed or
+        assignable), check agent-ready, ARP and identity, destroy it, and record the result: an image is
+        activatable only while its recorded tests pass."""
+        klass = req.get("class")
+        if not isinstance(klass, str) or klass not in CLASSES:
+            raise ApiError("bad_class", f"expected one of {sorted(CLASSES)}")
+        if self.closing:
+            raise ApiError("shutting_down")
+        name = self.host._image_name(req.get("name"))
+        self.host.image_test_begin(name)  # image_missing / image_not_ready; holds the shards against reclaim
+        t0, vm = self.loop.time(), None
+        result = {"ok": False, "error": "cancelled"}
+        try:
+            try:
+                vm = await self._provision(klass, conn, probe=True, image=name)
+            except ApiError as e:
+                result = {"ok": False, "error": f"{e.code}: {e.detail[:200]}".rstrip(": ")}
+                raise ApiError("image_test_failed", result["error"]) from None
+            checks = await self.host.image_checks(vm)
+            phases = self._ms(vm)
+            problems = [
+                f"{check}: {problem}"
+                for check, verdict in checks.items()
+                for problem in verdict["problems"]
+            ]
+            result = {
+                "ok": not problems,
+                "error": "; ".join(problems)[:300] or None,
+                "vm": vm.id,
+                "slot": vm.slot.index,
+                "shape": {"vcpus": vm.vcpu, "memory_gib": vm.memory_gib},
+                "agent_ready": True,
+                "checks": checks,
+                "phases_ms": phases,
+            }
+            if problems:
+                raise ApiError("image_test_failed", result["error"])
+        finally:
+            # Recorded before any await, so a cancelled request still records its (failed) test and releases the
+            # image; the VM itself holds the image's shards until it is proved destroyed.
+            result["total_ms"] = round((self.loop.time() - t0) * 1000, 1)
+            self.host.image_test_end(name, klass, result)
+            self.log("image_test", image=name, ok=result["ok"], error=result.get("error"), **{"class": klass})
+            if vm is not None:
+                task = self._start_destroy(vm, "image_test")
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), self.cfg.destroy_reply)
+                except asyncio.TimeoutError:  # destroy keeps retrying; the test does not pass on a VM still there
+                    result.update(ok=False, error="destroy_incomplete: " + vm.id)
+                    raise ApiError("image_test_failed", result["error"]) from None
+        return {"name": name, "class": klass, "boot": "cold", "destroyed": True, **result}
+
+    async def op_image_activate(self, req, conn):
+        if self.closing:
+            raise ApiError("shutting_down")
+        return self._image_switched(await self.host.image_activate(req.get("name")))
+
+    def _image_switched(self, result):
+        for klass in CLASSES:
+            self._warm_alive(klass)
+        self.warm_wake.set()
+        return result
+
+    async def op_image_rollback(self, req, conn):
+        if self.closing:
+            raise ApiError("shutting_down")
+        return self._image_switched(await self.host.image_rollback())
+
+    async def op_image_reclaim(self, req, conn):
+        if self.closing:
+            raise ApiError("shutting_down")
+        return await self.host.image_reclaim(req.get("keep", 1))
+
     async def _provision(
-        self, klass, conn=None, warm=False, scratch=None, snapshot=None, probe=False
+        self,
+        klass,
+        conn=None,
+        warm=False,
+        scratch=None,
+        snapshot=None,
+        probe=False,
+        image=None,
     ):
         """Build one VM to `ready`: restore the class snapshot when there is a usable one,
         else cold boot. `conn` is the requester (None for the warm pool's own builds);
@@ -4443,8 +4974,9 @@ class Fcd:
         else:
             vm = VM(self.cfg, klass, slot, self.loop.time(), snapshot)
         vm.snapshot_probe = probe
+        vm.image_name = image
         getattr(self.host, "snapshot_acquire", lambda vm: None)(vm)
-        if snapshot is None:
+        if snapshot is None and image is None:
             vm.restore_error = self._restore_skipped(klass)
         if self.cfg.scratch:
             # Decided and registered with no await between, so two creates cannot both be granted the
@@ -4609,11 +5141,14 @@ class Fcd:
     def _warm_alive(self, klass):
         pool = self.warm[klass]
         snapshot = self.host.snapshot_for(klass)
+        image = getattr(self.host, "image_name", None)
         for vm in list(pool):
             if (
                 vm.destroy_task is not None
                 or vm.state != "ready"
                 or vm.snapshot is not snapshot
+                # a warm cold boot of an image an activation or rollback replaced
+                or (vm.snapshot is None and image is not None and vm.image_ref != image)
             ):
                 pool.remove(vm)
                 if vm.destroy_task is None and vm.state == "ready" and vm.warm:
@@ -4978,7 +5513,11 @@ class Fcd:
             "version": VERSION,
             "pid": os.getpid(),
             "uptime_s": round(self.loop.time() - self.started, 1),
-            "image": self.cfg.image,
+            "image": getattr(
+                self.host,
+                "image_status",
+                lambda: {"current": self.cfg.image, "previous": None, "staged": {}},
+            )(),
             "slots": self._slot_counts(),
             "clone_pool": getattr(self.host, "clone_pool", lambda: None)(),
             "restore": self._restore_report(),
@@ -5178,7 +5717,7 @@ async def serve(cfg):
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stopping)
     notify("READY=1")
-    log("serving", socket=cfg.socket, slots=len(fcd.slots), image=cfg.image)
+    log("serving", socket=cfg.socket, slots=len(fcd.slots), image=getattr(host, "image_name", cfg.image))
     # Serving comes first; the old VMs' disks, which sweep only set aside, go now.
     host.purge_task = asyncio.ensure_future(host.purge_trash())
     await stop.wait()

@@ -1636,7 +1636,7 @@ COMMIT
         loop = asyncio.get_running_loop()
 
         def slow_clone(
-            vm_, shard
+            vm_, shard, pool=None
         ):  # runs in the pool; cancelling the await cannot stop it
             os.mkdir(vm_.dir)
             loop.call_soon_threadsafe(started.set)
@@ -4717,10 +4717,13 @@ class TrashNoFollowTest(SystemHostTest):
             await self.host.sweep()
         self.assertEqual(sorted(e["reason"] for e in self.events("trash_left")), ["rename:ENOSPC"] * 2)
         made = []
+        # No saved image choice: fcd uses images/<FCD_IMAGE> (current) exactly as before, and saves nothing.
+        self.assertEqual((self.host.image_name, self.host.image_previous, self.host.image_dir), ("current", None, image))
         with patch.object(fcd, "ficlone", lambda src, dst, mode=0o600: (made.append(dst), Path(dst).write_text("c"))):
-            self.host.image_dir = image
             self.host._make_shards()
             self.host._make_spare()
+        self.assertEqual(self.host.image_status(), {"current": "current", "previous": None, "staged": {}})
+        self.assertFalse((self.cfg.root / fcd.IMAGE_STATE_FILE).exists())
         self.assertEqual((image / "shards" / "00.ext4").read_text(), "old shard")
         self.assertTrue((self.cfg.root / "spare").is_symlink())
         self.assertRegex(self.host.spare_dir.name, r"^spare\.[a-f0-9]{32}$")

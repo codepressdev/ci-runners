@@ -67,6 +67,17 @@ done
 # Every class is checked before fcd stops or anything changes, and again just before the stop; replacing a link is not supported
 # yet, so the install is refused. A class already on the same manifest is not replaced, but a link is never
 # called a separate copy. Prints the first refusal and returns 1; prints nothing when there is no snapshot to install.
+# fcd's saved image choice (<root>/image-state.json, written only by fcd's image_activate and image_rollback) decides
+# which images/<name> cold boots use, not FCD_IMAGE. The installer never changes it, and it does not rewrite an image
+# under it: FCD_REPLACE_IMAGE=1 then refuses, before fcd stops or anything changes. Prints the refusal and returns 1.
+image_refusal() {
+  local state=$root/image-state.json current
+  [[ -e $state || -L $state ]] || return 0
+  [[ ${FCD_REPLACE_IMAGE:-} == 1 ]] || return 0
+  current=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["current"])' "$state" 2>/dev/null) || current=unreadable
+  echo "fcd has a saved image choice (current: $current, in $state, set by image_activate); FCD_REPLACE_IMAGE=1 would overwrite images/$image under it and that choice is not the installer's to change. Stage the new image with fcd's image_stage, image_test_create and image_activate instead"
+  return 1
+}
 snapshot_refusal() {
   [[ -n ${FCD_SNAPSHOTS_FROM:-} ]] || return 0
   local class from to odd p
@@ -89,6 +100,7 @@ snapshot_refusal() {
   done
 }
 if ! refusal=$(snapshot_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
+if ! refusal=$(image_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
 for tool in mkfs.xfs xfs_info blkid truncate findmnt lsblk losetup systemd-escape systemd-run systemctl \
   ip iptables iptables-restore ip6tables python3 runuser; do
   command -v "$tool" >/dev/null || die "missing command: $tool"
@@ -220,6 +232,7 @@ real_vms() {
 }
 # Again, now that the store is mounted (a store started above shows its snapshots only now) and right before fcd is stopped.
 if ! refusal=$(snapshot_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
+if ! refusal=$(image_refusal); then die "$refusal; refused before fcd stopped or anything changed"; fi
 was_active=0 stopped=0 vms=0
 if systemctl is-active --quiet "$fcd_unit"; then
   was_active=1
@@ -253,7 +266,9 @@ dest=$root/images/$image
 max_extents=${FCD_MAX_IMAGE_EXTENTS:-256}
 data_extents() { xfs_bmap "$1" | awk 'NR > 1 && !/hole/' | wc -l; }
 rewrite=0
-if [[ -f $dest/rootfs.ext4 && $image_copy == full ]]; then
+if [[ -f $dest/rootfs.ext4 && $image_copy == full && -e $root/image-state.json ]]; then
+  echo "install-fcd: fcd has a saved image choice ($root/image-state.json); images/$image is kept as it is" >&2
+elif [[ -f $dest/rootfs.ext4 && $image_copy == full ]]; then
   have=$(data_extents "$dest/rootfs.ext4")
   if ((have > max_extents)); then
     echo "install-fcd: the installed rootfs has $have extents (> $max_extents); rewriting it contiguously"

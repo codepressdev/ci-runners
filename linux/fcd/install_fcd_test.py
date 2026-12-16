@@ -611,5 +611,29 @@ if [[ $1 == -c && $2 == %s ]]; then wc -c <"$3" | tr -d " "; else exec /usr/bin/
                 self.assertEqual(self.image(), {name: f"{build} {name}".encode()
                                                 for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json")})
 
+    def test_a_saved_image_choice_refuses_a_replaced_image_and_is_never_changed(self):
+        self.portable_image_copy()
+        for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json"):
+            (self.host / "assets" / name).write_text(f"first {name}")
+        result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before = self.image()
+        state = self.root / "image-state.json"
+        state.write_text('{"current": "img-2", "previous": "current"}\n')
+        for name in ("rootfs.ext4", "vmlinux", "initrd", "manifest.json"):
+            (self.host / "assets" / name).write_text(f"newer {name}")
+        self.calls.write_text("")
+        result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0", FCD_REPLACE_IMAGE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("saved image choice (current: img-2", result.stderr)
+        self.assertIn("refused before fcd stopped or anything changed", result.stderr)
+        self.assertNotIn("systemctl stop", self.calls.read_text())
+        self.assertEqual(self.image(), before)
+        # Without FCD_REPLACE_IMAGE the install goes on and keeps both the image and the choice.
+        result = self.run_install(FCD_VOLUME_DEVICE=str(self.device), FAKE_SIGNATURE="0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.image(), before)
+        self.assertEqual(state.read_text(), '{"current": "img-2", "previous": "current"}\n')
+
 if __name__ == "__main__":
     unittest.main()
