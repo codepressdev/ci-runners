@@ -24,8 +24,8 @@ import tempfile
 import tomllib
 
 BASE = Path("/opt/ci/terminal-rust-base")
-TARGET = Path("apps/terminal/src-tauri/target")
-TARGETS = {"target": TARGET, "pty-target": Path("apps/terminal/pty-broker/target")}
+TARGET = Path("apps/app/src-tauri/target")
+TARGETS = {"target": TARGET, "pty-target": Path("apps/app/pty-broker/target")}
 TREES = (*TARGETS, "registry", "git")
 
 
