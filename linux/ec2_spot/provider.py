@@ -110,6 +110,13 @@ NUMBERS = ("hello_timeout_s", "exit_grace_s", "sweep_s", "describe_grace_s", "te
            "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "aws_retry_s",
            "aws_timeout_s")
 VERSION_PREFIX = "ci-runners launch "  # + deployment: the VersionDescription of every per-launch template version
+# GitHub's job API can lag the webhook that announced a job by a second or two, answering 404 meanwhile. A job read
+# back as not found is read again after each of these delays (seconds, from the previous read) before it is held for
+# launch_backoff_s: the plan pass that follows each delay (the scheduler plans every tick) reads it again.
+CONFIRM_RECHECK_S = (1, 2, 4, 8)
+# The most surplus launches (a second launch for a job that already has an instance) one job may cause while it is
+# queued, whatever the reason: past it, no launch is started for that job again until it leaves the queue.
+SURPLUS_CAP_PER_JOB = 2
 
 
 class SettingsError(ValueError):
@@ -281,6 +288,8 @@ class Ec2SpotFleet:
     """The fleet providers.py's contract asks for, over single-use EC2 instances. Subclass it to override a hook."""
 
     request_timeout_s = 30.0
+    confirm_recheck_s = CONFIRM_RECHECK_S  # a subclass may set its own schedule
+    surplus_cap_per_job = SURPLUS_CAP_PER_JOB
 
     def __init__(self, ctx, ec2=None, env=None):
         self.ctx = ctx
@@ -294,6 +303,8 @@ class Ec2SpotFleet:
         self.by_job = {}  # job id -> instance id of the one instance that serves it
         self.confirmed = set()  # job ids the GitHub API confirmed
         self.refused = {}  # job id -> when it may be confirmed again
+        self.not_found = collections.Counter()  # job id -> GitHub reads in a row that found no such job
+        self.surplus_by_job = collections.Counter()  # job id -> surplus launches while it is queued
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
         self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
         self.counters = collections.Counter()
@@ -467,6 +478,9 @@ class Ec2SpotFleet:
         if jobs is not None:
             queued = {job.id for job in jobs if job.status == "queued"}
             self.confirmed &= queued
+            for table in (self.not_found, self.surplus_by_job):
+                for job_id in [job_id for job_id in table if job_id not in queued]:
+                    del table[job_id]
         for job_id, until in list(self.refused.items()):
             if now >= until:
                 del self.refused[job_id]
@@ -477,11 +491,27 @@ class Ec2SpotFleet:
             self.template_sweeping = True
             self.spawn(self.sweep_templates())
 
+    def release_moved(self, bound):
+        """Forget an instance as the one serving the job it was launched for once its runner took another job:
+        GitHub gives a runner any queued job whose labels match, so the job it was launched for is unserved again
+        and gets a launch of its own (not a surplus one). `bound`: instance id -> the job its runner took."""
+        for job_id, instance_id in list(self.by_job.items()):
+            serving = bound.get(instance_id)
+            if serving is not None and serving.id != job_id:
+                del self.by_job[job_id]
+                self.counters["job_instance_moved"] += 1
+                self.log("job_instance_moved", job=job_id, instance=instance_id, bound_job=serving.id)
+
+    def serving(self, job_id):
+        """The live instance launched for `job_id` that still serves it (after release_moved), or None."""
+        instance = self.instances.get(self.by_job.get(job_id))
+        return instance if instance is not None and not instance.gone else None
+
     def plan(self, wanted, oldest, tools_wanted=None):
         now = self.clock()
         creates = []
         jobs = self.jobs()
-        bound = self.bound(jobs)
+        self.release_moved(self.bound(jobs))
         queued = collections.defaultdict(list)
         for job in jobs or ():
             if job.status == "queued" and job.trusted and job.kind in self.settings["classes"]:
@@ -506,12 +536,9 @@ class Ec2SpotFleet:
                     self.start_launch(None, class_)
                 continue
             covered = {launch["job_id"] for launch in self.pending.values()}
-            for job_id, instance_id in self.by_job.items():
-                instance = self.instances.get(instance_id)
-                serving = bound.get(instance_id)
-                if instance is not None and not instance.gone and (serving is None or serving.id == job_id):
-                    covered.add(job_id)
-            candidates = sorted((job for job in queued[class_] if job.id not in covered and job.id not in self.refused),
+            covered.update(job_id for job_id in self.by_job if self.serving(job_id) is not None)
+            candidates = sorted((job for job in queued[class_] if job.id not in covered and job.id not in self.refused
+                                 and self.surplus_by_job[job.id] < self.surplus_cap_per_job),
                                 key=lambda job: (job.queued_at or job.seen_at, job.id))
             for job in candidates[:min(need, room)]:
                 self.start_launch(job, class_)
@@ -570,6 +597,7 @@ class Ec2SpotFleet:
             "classes": classes, "strays": sum(1 for i in self.strays.values() if not i.gone),
             "interrupts": len(self.interrupts), "launch_failure_streak": self.failure_streak,
             "capacity_miss_streak": self.capacity_streak,
+            "jobs_rechecking": len(self.not_found), "jobs_with_surplus": len(self.surplus_by_job),
             "last_sweep_age_s": None if self.last_sweep_ok is None else round(now - self.last_sweep_ok, 1),
             "last_error": self.last_error, "counters": dict(self.counters),
         }
@@ -589,7 +617,9 @@ class Ec2SpotFleet:
     async def confirm(self, job, class_):
         """Whether `job` may have an instance: in webhook mode with confirm_webhook_jobs (the default), GitHub's
         API must say it exists, is queued and asks for the class's labels. A refusal holds the job for
-        launch_backoff_s; an API error holds it too, without counting it refused."""
+        launch_backoff_s; an API error holds it too, without counting it refused. A job GitHub does not know yet
+        (its API lags the webhook) is held only for the next delay of confirm_recheck_s and read again; it is
+        refused once every one of those reads found nothing."""
         if (job is None or not self.settings["confirm_webhook_jobs"] or getattr(self.ctx.cfg, "polling", False)
                 or job.id in self.confirmed):
             return True
@@ -606,6 +636,14 @@ class Ec2SpotFleet:
             return False
         why = None
         if record is None:
+            attempt = self.not_found[job.id]
+            self.not_found[job.id] += 1
+            if attempt < len(self.confirm_recheck_s):
+                delay = self.confirm_recheck_s[attempt]
+                self.refused[job.id] = self.clock() + delay
+                self.counters["confirm_rechecks"] += 1
+                self.log("confirm_recheck", job=job.id, kind=class_, attempt=attempt + 1, retry_s=delay)
+                return False
             why = "not_found"
         elif record.get("status") != "queued":
             why = "not_queued"
@@ -616,6 +654,7 @@ class Ec2SpotFleet:
             self.counters["confirm_refused"] += 1
             self.log("confirm_refused", job=job.id, reason=why, kind=class_)
             return False
+        self.not_found.pop(job.id, None)
         self.confirmed.add(job.id)
         return True
 
@@ -711,11 +750,16 @@ class Ec2SpotFleet:
         job_id = None if job is None else job.id
         instance = Instance(id=instance_id, class_=class_, job_id=job_id, launched_at=self.clock(), market=market,
                             token_hash=token_hash, instance_type=instance_type)
-        current = self.instances.get(self.by_job.get(job_id)) if job_id is not None else None
-        if current is not None and not current.gone:
+        if job_id is not None:
+            self.release_moved(self.bound(self.jobs()))  # the same view of "serves the job" as plan()
+        if job_id is not None and self.serving(job_id) is not None:
             # Two launches for one job: the first keeps the job; this one gets no config and the reaper takes it.
             instance.surplus = True
             self.counters["surplus_launches"] += 1
+            self.surplus_by_job[job_id] += 1
+            if self.surplus_by_job[job_id] == self.surplus_cap_per_job:
+                self.counters["surplus_capped"] += 1
+                self.log("surplus_capped", job=job_id, kind=class_, surplus=self.surplus_by_job[job_id])
         elif job_id is not None:
             self.by_job[job_id] = instance_id
         self.instances[instance_id] = instance

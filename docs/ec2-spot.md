@@ -11,8 +11,9 @@ The `ec2_spot` provider runs each GitHub Actions job of its classes on its own s
 ## How a job runs
 
 1. A trusted job of an `ec2_spot` class is queued. The scheduler wants a runner for it.
-2. In webhook mode, the provider first reads the job back from GitHub (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}`). The job must exist, be queued and ask for the class's labels; otherwise nothing is launched (`confirm_webhook_jobs`). This defends against a leaked webhook secret. The webhook's HMAC check is unchanged.
+2. In webhook mode, the provider first reads the job back from GitHub (`GET /repos/{owner}/{repo}/actions/jobs/{job_id}`). The job must exist, be queued and ask for the class's labels; otherwise nothing is launched (`confirm_webhook_jobs`). This defends against a leaked webhook secret. The webhook's HMAC check is unchanged. GitHub's job API can lag the webhook by a second or two, so a job it does not find yet is read again 1, 2, 4 and 8 s later (`confirm_rechecks`, log `ec2_confirm_recheck`) before it is refused and held for `launch_backoff_s` (`confirm_refused`). A job that is not queued or asks for other labels is refused at once.
 3. The provider launches one instance for the job: a `CreateFleet` of type `instant` for one instance, spot with `price-capacity-optimized` over every instance type and subnet of the class. When no spot pool has capacity, it repeats the launch on-demand. The instance's user data carries a random per-instance token; the controller keeps only its SHA-256, as an instance tag.
+   GitHub gives a runner any queued job whose labels match, so the runner of the instance launched for one job may take another. The job it was launched for is then unserved again (log `ec2_job_instance_moved`) and gets a launch of its own. A second launch for a job whose instance still serves it is surplus: it gets no runner config and the reaper takes it (`surplus_launches`). One job causes at most 2 surplus launches while it is queued (`surplus_capped`).
 4. The instance becomes one capacity provider, `<provider>:<instance id>`, with one VM slot. The scheduler mints a just-in-time runner config for it.
 5. The agent on the instance posts `/host/hello` with its token and receives the runner config, once. It runs the runner as an unprivileged user.
 6. If AWS schedules a spot reclaim, the agent posts `/host/interrupt` once. The provider records the notice with the job and instance (`fleet.interrupts`, the `on_interrupt` hook) and hands it to the scheduler, which re-runs the job on-demand if it fails (see Re-running jobs lost to a reclaim).
@@ -401,7 +402,7 @@ def create(ctx):
 | `launch_failures` | `failure_threshold` launches in a row failed (an AWS error other than capacity) |
 | `capacity_miss`   | `failure_threshold` launches in a row found no capacity in any market           |
 
-It also reports per-class instance counts, strays, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
+It also reports per-class instance counts, strays, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
 
 ## Security model
 

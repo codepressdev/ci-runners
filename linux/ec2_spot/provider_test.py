@@ -234,25 +234,71 @@ class LaunchTests(FleetCase):
 class ConfirmTests(FleetCase):
     async def test_a_job_github_does_not_confirm_launches_nothing(self):
         cases = {
-            "not_found": None,
             "not_queued": {"status": "in_progress", "labels": LABELS},
             "labels": {"status": "queued", "labels": OTHER_LABELS},
         }
         for index, (reason, record) in enumerate(cases.items(), 1):
             with self.subTest(reason=reason):
                 self.jobs[index] = job(index)
-                if record is not None:
-                    self.gh.records[index] = {"id": index, **record}
+                self.gh.records[index] = {"id": index, **record}
                 await self.plan({KIND: 1})
-                self.assertIn(index, self.gh.reads)
+                self.assertEqual(self.gh.reads.count(index), 1)  # refused at once: no re-read
                 self.assertEqual(self.ec2.actions(), [])
                 self.assertIn(("ec2_confirm_refused", {"job": index, "reason": reason, "kind": KIND}), self.logs)
                 del self.jobs[index]
-        self.assertEqual(self.fleet.counters["confirm_refused"], 3)
+        self.assertEqual(self.fleet.counters["confirm_refused"], 2)
+        self.assertEqual(self.fleet.counters["confirm_rechecks"], 0)
         # A refused job is not asked about again until launch_backoff_s has passed.
         self.jobs[1] = job(1)
         await self.plan({KIND: 1})
         self.assertEqual(self.gh.reads.count(1), 1)
+
+    async def plan_every_second(self, seconds, readable_at=None, record=None):
+        """The scheduler's loop: a tick and a plan pass every tick_s (1 s) for `seconds`; GitHub's API starts answering for
+        job 1 at `readable_at` (seconds from now). The time of each GitHub read, from now."""
+        start, reads = self.clock(), []
+        for _ in range(seconds):
+            if readable_at is not None and self.clock() - start >= readable_at:
+                self.gh.records[1] = record
+            before = len(self.gh.reads)
+            await self.tick()  # scheduler.step: the provider's tick, then its plan
+            await self.plan({KIND: 1})
+            reads += [self.clock() - start] * (len(self.gh.reads) - before)
+            self.clock.advance(1)
+        return reads
+
+    async def test_a_job_the_api_does_not_know_yet_launches_within_seconds_once_it_does(self):
+        # The webhook delivered job 1; GitHub's job API answers 404 for it for 2 s, then has it.
+        self.jobs[1] = job(1)
+        reads = await self.plan_every_second(10, readable_at=2,
+                                             record={"id": 1, "status": "queued", "labels": LABELS})
+        [instance] = self.fleet.instances.values()
+        self.assertLessEqual(instance.launched_at - T0, 5)  # not launch_backoff_s (60 s) later
+        self.assertEqual(reads, [0, 1, 3])  # read at once, again 1 s later, then 2 s after that: found
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+        self.assertEqual((self.fleet.counters["confirm_rechecks"], self.fleet.counters["confirm_refused"]), (2, 0))
+        self.assertIn(("ec2_confirm_recheck", {"job": 1, "kind": KIND, "attempt": 1, "retry_s": 1}), self.logs)
+        self.assertEqual(self.fleet.not_found, {})
+        self.assertFalse(self.fleet.instances[instance.id].surplus)
+
+    async def test_a_job_the_api_never_finds_is_refused_after_the_rechecks_and_never_launches(self):
+        self.jobs[1] = job(1)
+        reads = await self.plan_every_second(20)
+        self.assertEqual(reads, [0, 1, 3, 7, 15])  # each recheck delay (1, 2, 4, 8 s) after the read before
+        self.assertEqual(self.ec2.actions("CreateFleet"), [])
+        self.assertEqual((self.fleet.counters["confirm_rechecks"], self.fleet.counters["confirm_refused"]), (4, 1))
+        self.assertIn(("ec2_confirm_refused", {"job": 1, "reason": "not_found", "kind": KIND}), self.logs)
+        # Held for launch_backoff_s, then read once more: still unknown, refused at once (no second schedule).
+        reads = await self.plan_every_second(60)
+        self.assertEqual(reads, [55])  # refused at 15 s, held 60 s: read at 75 s, 55 s into this window
+        self.assertEqual(self.ec2.actions("CreateFleet"), [])
+        self.assertEqual(self.fleet.counters["confirm_refused"], 2)
+        # A job that leaves the queue is forgotten.
+        self.assertEqual(self.fleet.health()["jobs_rechecking"], 1)
+        self.jobs[1].status = "completed"
+        await self.tick()
+        self.assertEqual(self.fleet.not_found, {})
+        self.assertEqual(self.fleet.health()["jobs_rechecking"], 0)
 
     async def test_a_confirmed_job_launches_and_is_not_read_again_and_polling_mode_reads_nothing(self):
         self.queue(1)
@@ -338,6 +384,80 @@ class HelloTests(FleetCase):
         self.assertEqual(self.ec2.instances[extra.id]["state"], "terminated")
         self.assertEqual(self.ec2.instances[first.id]["state"], "pending")
         self.assertEqual(self.fleet.counters["reaped_hello_timeout"], 1)
+
+    async def test_a_job_whose_instance_ran_another_job_gets_its_own_handed_launch(self):
+        # Instance A is launched for job 1 and handed over; GitHub gives its runner job 2 instead, a job of the same
+        # labels that arrived meanwhile. Job 1 is unserved again.
+        a = await self.launch_one()
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        self.jobs[2] = job(2, status="in_progress")
+        self.jobs[2].vm = vm
+        await self.tick()
+        await self.plan({KIND: 1})
+        [b] = [i for i in self.ec2.instances if i != a]
+        self.assertFalse(self.fleet.instances[b].surplus)
+        self.assertEqual(self.fleet.by_job, {1: b})
+        self.assertIn(("ec2_job_instance_moved", {"job": 1, "instance": a, "bound_job": 2}), self.logs)
+        # The next pass hands B over, and nothing more is launched for job 1.
+        self.assertEqual(await self.plan({KIND: 1}), [(KIND, f"{PROVIDER}:{b}")])
+        for _ in range(5):
+            await self.plan({KIND: 1})
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 2)
+        self.assertEqual(self.fleet.counters["surplus_launches"], 0)
+        # A's end does not touch job 1's new instance.
+        await self.providers[name].destroy(vm)
+        self.assertEqual(self.fleet.by_job, {1: b})
+
+    async def test_a_launch_that_lands_after_a_restart_names_an_instance_now_running_another_job_is_not_surplus(self):
+        # After a restart, the sweep reads back a restored instance A tagged for job 1 (sync: by_job[1] = A) while
+        # a launch for job 1 is on the way, and A's runner has taken job 2. No plan pass runs in between: the
+        # landing launch must itself see that A no longer serves job 1.
+        self.queue(1)
+        self.fleet.restore(types.SimpleNamespace(id="i-a", kind=KIND, job_id=1, created_t=T0))
+        self.jobs[2] = job(2, status="in_progress")
+        self.jobs[2].vm = types.SimpleNamespace(id="i-a")
+        self.fleet.by_job[1] = "i-a"  # what sync() does for a restored instance tagged for job 1
+        self.fleet.launched(self.jobs[1], KIND, "f" * 64, "i-b", provider.SPOT, "m7i.large")
+        self.assertFalse(self.fleet.instances["i-b"].surplus)
+        self.assertEqual(self.fleet.by_job, {1: "i-b"})
+        self.assertEqual(self.fleet.counters["surplus_launches"], 0)
+
+    async def test_surplus_launches_for_one_job_are_capped_whatever_plan_believes(self):
+        class Blind(provider.Ec2SpotFleet):
+            """A plan that never sees the instance serving the job: every launch it starts comes out surplus."""
+
+            def plan(self, *args):
+                self.blind = True
+                try:
+                    return super().plan(*args)
+                finally:
+                    self.blind = False
+
+            def serving(self, job_id):
+                return None if getattr(self, "blind", False) else super().serving(job_id)
+
+        wide = {**settings(self.ec2.url), "classes": {KIND: {"max_instances": 20, "instance_types": ["m7i.large"]},
+                                                      OTHER: {"max_instances": 1, "vcpus": 4}}}
+        fleet = self.make(Blind, ctx=self.context(settings=wide))
+        self.queue(1)
+        for _ in range(10):
+            await self.plan({KIND: 1}, fleet)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1 + provider.SURPLUS_CAP_PER_JOB)
+        self.assertEqual(fleet.counters["surplus_launches"], provider.SURPLUS_CAP_PER_JOB)
+        self.assertEqual(fleet.counters["surplus_capped"], 1)
+        self.assertIn(("ec2_surplus_capped", {"job": 1, "kind": KIND, "surplus": 2}), self.logs)
+        # The reaper takes the surplus instances; the cap holds while the job stays queued.
+        self.clock.advance(601)
+        await self.tick(fleet)
+        for _ in range(5):
+            await self.plan({KIND: 1}, fleet)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1 + provider.SURPLUS_CAP_PER_JOB)
+        self.assertEqual(fleet.health()["jobs_with_surplus"], 1)
+        self.jobs[1].status = "completed"
+        await self.tick(fleet)
+        self.assertEqual(fleet.surplus_by_job, {})
+        self.assertEqual(fleet.health()["jobs_with_surplus"], 0)
 
     async def test_an_instance_handed_over_but_never_configured_is_reaped_and_the_scheduler_told(self):
         instance_id = await self.launch_one()
@@ -709,7 +829,7 @@ class SchedulerTests(providers_test.PluginCase):
         self.sched.on_webhook("workflow_job", payload(2, "queued", labels=LABELS, run_id=8))
         await self.settle()
         self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
-        self.assertEqual(self.fleet.counters["confirm_refused"], 1)
+        self.assertEqual(self.fleet.counters["confirm_rechecks"], 1)  # read again shortly: the API may lag
         [instance_id] = self.ec2.instances
         [vm] = self.sched.vms
         self.assertEqual((vm.provider, vm.id, vm.state), (f"{PROVIDER}:{instance_id}", instance_id, "assigned"))
@@ -730,6 +850,12 @@ class SchedulerTests(providers_test.PluginCase):
         self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
         self.assertEqual(self.sched.vms, [])
         self.assertEqual(len(self.ec2.params("CreateFleet")), 1)  # single use: nothing launched after it
+        # Job 2 stays unknown to the API through every recheck: refused, never launched.
+        for _ in range(20):
+            self.clock.advance(1)
+            await self.settle(passes=1)
+        self.assertEqual(self.fleet.counters["confirm_refused"], 1)
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
 
 
 if __name__ == "__main__":
