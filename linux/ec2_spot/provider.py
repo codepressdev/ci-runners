@@ -19,7 +19,10 @@ How a job runs:
 2. The instance's agent (agent/agent.py) posts /host/hello with its token and gets the config, once.
 3. It runs the job, posts /host/exit and powers off (InstanceInitiatedShutdownBehavior=terminate). A spot notice is
    posted to /host/interrupt first, recorded (`interrupts`) and handed to the scheduler (`ctx.interrupted`), whose
-   reclaim retry (reclaim_retry.py) re-runs the job on-demand if it failed; then `on_interrupt`.
+   reclaim retry (reclaim_retry.py) re-runs the job on-demand if it failed; then `on_interrupt`. A notice that
+   came while no job was bound is handed over again, once, for the job GitHub gives the runner later
+   (late_bound(), from tick()): that job dies with the instance just the same. An instance with a notice gets no
+   runner config (/host/hello answers 403), and the reaper takes it while it has none ("interrupted_unconfigured").
 4. The scheduler retires the VM (destroy() terminates the instance). The reaper terminates whatever is left: an
    instance with no config hello_timeout_s after launch (a duplicate launch for a job gets none), one
    exit_grace_s after its job ended, and one tagged for this deployment that the provider does not know. It also
@@ -76,6 +79,7 @@ TAG_MARKET = TAG + "market"  # spot | on-demand, as launched
 TAG_TOKEN = TAG + "token-sha256"  # SHA-256 of the instance's token, so a restarted scheduler can check it
 TAG_CONFIGURED = TAG + "configured"  # set (to the epoch second) once the instance has had its runner config
 TAG_INTERRUPTED = TAG + "interrupted"  # set once the instance posted a spot interruption notice
+TAG_NOTICE_JOB = TAG + "notice-job"  # the job a spot notice was handed to the scheduler for (late binding included)
 TAG_WARM = TAG + "warm"  # "true" on a warm pool instance, launched for no job (a class's min_idle)
 SPOT, ON_DEMAND = "spot", "on-demand"
 # CreateFleet error codes that mean "no capacity in this pool", which falls back to on-demand.
@@ -315,6 +319,7 @@ class Instance:
     exit: dict | None = None
     job_done_at: float | None = None  # its runner's job ended (an exit, or the scheduler saw the job complete)
     interrupted_at: float | None = None
+    notice_job: int | None = None  # the job its spot notice was handed to the scheduler for (TAG_NOTICE_JOB)
     state: str = "pending"  # EC2's state as last seen; "gone" once terminated
     gone_at: float | None = None
     reason: str | None = None  # why it was terminated
@@ -524,7 +529,9 @@ class Ec2SpotFleet:
         config (the scheduler retires a restored VM whose runner never comes online). An idle warm instance (not
         handed yet): at once after a spot notice ("warm_interrupted"); hello_timeout_s after launch with no hello
         ("hello_timeout"); its class's max_idle_s after launch ("warm_expired"). A handed warm instance's
-        hello_timeout_s counts from when it was handed."""
+        hello_timeout_s counts from when it was handed. Any other instance with a spot notice and no runner config
+        yet, at once ("interrupted_unconfigured"): /host/hello refuses it, and the job it was launched for gets a
+        launch of its own. A restored one is left for the same reason as for hello_timeout."""
         if not instance.known:
             return "unknown"
         if not instance.synced:
@@ -539,6 +546,8 @@ class Ec2SpotFleet:
             if cls is not None and now - instance.launched_at >= cls["max_idle_s"]:
                 return "warm_expired"
             return None
+        if instance.interrupted_at is not None and instance.configured_at is None and not instance.restored:
+            return "interrupted_unconfigured"
         if (instance.adopted and instance.runner_idle_since is not None
                 and now - instance.runner_idle_since >= s["hello_timeout_s"]):
             return "adopted_idle"
@@ -646,6 +655,8 @@ class Ec2SpotFleet:
             job = self.job_of(instance, jobs, bound, named)
             if instance.job_done_at is None and job is not None and job.status == "completed":
                 instance.job_done_at = now
+            if job is not None:
+                self.late_bound(instance, job)
         for instance in [*self.instances.values(), *self.strays.values()]:
             if instance.gone or instance.terminating:
                 continue
@@ -687,6 +698,36 @@ class Ec2SpotFleet:
             room = cls["max_instances"] - len(self.active(class_)) - self.inflight(class_)
             for _ in range(min(short, room)):
                 self.start_launch(None, class_, warm=True)
+
+    def late_bound(self, instance, job):
+        """`instance`'s runner took `job` (its VM, or its runner's name, says so in the scheduler's view). When the
+        instance already had a spot notice that was not handed over for this job (it came while no job was bound,
+        or the runner took another job since), hand it over now, once per (instance, job): the job runs on an
+        instance EC2 is about to reclaim, so the reclaim retry must treat it as interrupted. The record has
+        interrupt()'s shape, with `at` the notice's own time and `late_bound` true. It waits for the job's run id,
+        without which the reclaim retry can do nothing with it. TAG_NOTICE_JOB keeps a restart from handing it
+        over again."""
+        if (instance.interrupted_at is None or not instance.synced or job.id == instance.notice_job
+                or job.run_id is None or (instance.warm and not instance.handed)):
+            return
+        instance.notice_job = job.id
+        notice = next((r for r in reversed(self.interrupts)
+                       if r["instance"] == instance.id and not r.get("late_bound")), {})
+        record = {"instance": instance.id, "class": instance.class_, "market": instance.market, "job_id": job.id,
+                  "run_id": job.run_id, "run_attempt": getattr(job, "run_attempt", None),
+                  "job_name": getattr(job, "name", None), "action": notice.get("action"),
+                  "action_time": notice.get("action_time"), "at": instance.interrupted_at, "late_bound": True}
+        self.interrupts.append(record)
+        self.counters["interrupts_late_bound"] += 1
+        self.log("interrupt_late_bound", instance=instance.id, job=job.id, run=job.run_id,
+                 attempt=record["run_attempt"], notice_at=instance.interrupted_at)
+        if not instance.gone:
+            self.tag(instance, {TAG_NOTICE_JOB: str(job.id)})
+        if self.ctx.interrupted is not None:
+            try:
+                self.ctx.interrupted(dict(record))  # the scheduler's reclaim retry, as for a notice on a bound job
+            except Exception as error:  # noqa: BLE001 - recorded here whatever the scheduler does
+                self.note_error("interrupted", error)
 
     def release_moved(self, bound):
         """Forget an instance as the one serving the job it was launched for once its runner took another job:
@@ -1260,6 +1301,8 @@ class Ec2SpotFleet:
         instance.launched_at = item["launch_time"] or instance.launched_at
         if tags.get(TAG_JOB, "").isdigit():
             instance.job_id = int(tags[TAG_JOB])
+        if tags.get(TAG_NOTICE_JOB, "").isdigit():
+            instance.notice_job = int(tags[TAG_NOTICE_JOB])
         for tag, field in ((TAG_CONFIGURED, "configured_at"), (TAG_INTERRUPTED, "interrupted_at")):
             if tags.get(tag):
                 try:
@@ -1434,7 +1477,8 @@ class Ec2SpotFleet:
 
     def hello(self, payload, authorization):
         """The instance asks for its runner config: 200 {jitconfig, runner_name} once, 202 while the scheduler
-        has not minted it yet, 403 for a wrong token, a second hello, or an instance that will never have one."""
+        has not minted it yet, 403 for a wrong token, a second hello, an instance that had a spot notice (its
+        runner would only take a job EC2 is about to kill; the reaper takes it), or one that will never have one."""
         instance, refusal = self.authenticate(payload, authorization)
         if refusal:
             return refusal
@@ -1444,6 +1488,10 @@ class Ec2SpotFleet:
             self.counters["hello_repeated"] += 1
             self.log("hello_refused", instance=instance.id, reason="already_configured")
             return 403, {"error": "already_configured"}
+        if instance.interrupted_at is not None:
+            self.counters["hello_interrupted"] += 1
+            self.log("hello_refused", instance=instance.id, reason="interrupted")
+            return 403, {"error": "interrupted"}
         if instance.surplus or instance.terminating or (instance.jit is None and instance.restored):
             self.counters["hello_no_runner"] += 1
             return 403, {"error": "no_runner"}
@@ -1455,7 +1503,8 @@ class Ec2SpotFleet:
         return 200, {"jitconfig": jit, "runner_name": self.ctx.runner_prefix + instance.id}
 
     def interrupt(self, payload, authorization):
-        """A spot interruption notice: recorded once per instance, with its job, then on_interrupt."""
+        """A spot interruption notice: recorded once per instance, with its job, then on_interrupt. With no job
+        bound yet, late_bound() hands it over for the job the runner takes later."""
         instance, refusal = self.authenticate(payload, authorization)
         if refusal:
             return refusal
@@ -1472,7 +1521,11 @@ class Ec2SpotFleet:
         self.interrupts.append(record)
         self.counters["interrupts"] += 1
         self.log("interrupt", **record)
-        self.tag(instance, {TAG_INTERRUPTED: str(int(now))})
+        tags = {TAG_INTERRUPTED: str(int(now))}
+        if job is not None:
+            instance.notice_job = job.id
+            tags[TAG_NOTICE_JOB] = str(job.id)
+        self.tag(instance, tags)
         idle_warm = instance.warm and not instance.handed  # no job on it: the reaper takes it, nothing to re-run
         if self.ctx.interrupted is not None and not idle_warm:
             try:

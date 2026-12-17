@@ -1,6 +1,7 @@
 """The instance agent (agent.py) against a fake IMDSv2 and a fake controller, both real HTTP servers on 127.0.0.1,
 with a fake runner. The reclaim poll's pause is a pair of semaphores the fake runner drives: no real waiting."""
 
+import http.client
 import http.server
 import json
 import threading
@@ -77,7 +78,10 @@ class FakeController:
         payload = json.loads(body)
         self.posts.append((path, payload))
         if path == "/host/hello":
-            status, answer = self.hello.pop(0) if len(self.hello) > 1 else self.hello[0]
+            if callable(self.hello):
+                status, answer = self.hello()
+            else:
+                status, answer = self.hello.pop(0) if len(self.hello) > 1 else self.hello[0]
             return status, json.dumps(answer).encode()
         if path == "/host/interrupt":
             self.interrupted.set()
@@ -176,6 +180,46 @@ class AgentTests(AgentCase):
         self.controller.hello = [(403, {"error": "no_runner"})]
         self.assertEqual(self.make(lambda jit, config: self.fail("ran")).run(), 1)
         self.assertEqual((self.controller.paths(), self.poweroffs), (["/host/hello"], [True]))
+
+    def test_a_reclaim_scheduled_while_hello_waits_is_posted_before_the_next_hello_and_the_refusal_powers_off(self):
+        # The config is not minted yet (202). AWS schedules the reclaim during that wait; once the notice is posted,
+        # the controller refuses the config, as the provider does.
+        hellos = []
+
+        def hello():
+            hellos.append(True)
+            if self.controller.interrupted.is_set():
+                return 403, {"error": "interrupted"}
+            if len(hellos) > 2:  # an agent that never reports the notice gets a config: ends the test, failing it
+                return 200, {"jitconfig": "jit-config"}
+            self.imds.action = {"action": "terminate", "time": "2027-01-15T08:00:00Z"}
+            return 202, {"retry_after_s": 3}
+
+        self.controller.hello = hello
+        self.assertEqual(self.make(lambda jit, config: self.fail("ran")).run(), 1)
+        self.assertEqual(self.controller.paths(), ["/host/hello", "/host/interrupt", "/host/hello"])
+        self.assertEqual(self.controller.posts[1][1], {"instance": INSTANCE, "action": "terminate",
+                                                       "time": "2027-01-15T08:00:00Z"})
+        self.assertEqual(self.poweroffs, [True])
+
+    def test_a_spot_poll_that_fails_while_hello_waits_does_not_stop_the_agent(self):
+        self.controller.hello = [(202, {"retry_after_s": 3}), (200, {"jitconfig": "jit-late"})]
+        def runner(jit, config):
+            self.assertTrue(self.checked.acquire(timeout=DEADLOCK_GUARD_S))  # the watcher's poll failed too, and went on
+            return 0
+
+        instance = self.make(runner)
+        read = instance.imds
+
+        def imds(path):
+            if path == agent.SPOT_ACTION:
+                raise http.client.IncompleteRead(b"")  # an HTTPException, not an OSError
+            return read(path)
+
+        instance.imds = imds
+        self.assertEqual(instance.run(), 0)
+        self.assertEqual(self.controller.paths(), ["/host/hello", "/host/hello", "/host/exit"])
+        self.assertEqual(self.poweroffs, [True])
 
 
 if __name__ == "__main__":

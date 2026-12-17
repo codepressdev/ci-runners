@@ -556,6 +556,165 @@ class HelloTests(FleetCase):
         await self.fleet.settle()
         self.assertIn(provider.TAG_INTERRUPTED, self.ec2.instances[instance_id]["tags"])
 
+    async def test_an_instance_with_a_notice_gets_no_runner_config_and_its_job_is_launched_again(self):
+        # What the agent does: hello (no config yet), the reclaim notice it reads while waiting, hello again.
+        instance_id = await self.launch_one()
+        token = self.token(instance_id)
+        self.assertEqual(await self.call("/host/hello", instance_id, token), (202, {"retry_after_s": 3}))
+        [(_, name)] = await self.plan({KIND: 1})
+        await self.hand_over(name, "jit-1")  # minted meanwhile, not fetched yet
+        self.assertEqual(await self.call("/host/interrupt", instance_id, token, action="terminate"),
+                         (200, {"recorded": True}))
+        self.assertEqual(await self.call("/host/hello", instance_id, token), (403, {"error": "interrupted"}))
+        instance = self.fleet.instances[instance_id]
+        self.assertIsNone(instance.configured_at)
+        self.assertEqual(self.fleet.reap_policy(instance, self.clock()), "interrupted_unconfigured")
+        await self.tick()
+        self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
+        self.assertEqual(self.fleet.counters["reaped_interrupted_unconfigured"], 1)
+        self.assertIn((name, instance_id, "interrupted_unconfigured", None), self.gone)
+        # Job 1 is unserved again and gets a launch of its own.
+        await self.plan({KIND: 1})
+        [again] = [i for i in self.ec2.instances if i != instance_id]
+        self.assertEqual(self.fleet.by_job, {1: again})
+        self.assertEqual(self.ec2.instances[again]["tags"][TAG_JOB], "1")
+
+    async def test_a_configured_instance_with_a_notice_is_not_reaped_for_it(self):
+        instance_id = await self.launch_one()
+        token = self.token(instance_id)
+        [(_, name)] = await self.plan({KIND: 1})
+        await self.hand_over(name)
+        self.assertEqual((await self.call("/host/hello", instance_id, token))[0], 200)
+        await self.call("/host/interrupt", instance_id, token, action="terminate")
+        await self.tick()
+        self.assertEqual(self.ec2.actions("TerminateInstances"), [])
+
+
+class LateBoundNoticeTests(FleetCase):
+    """A spot notice that came while the instance's runner had no job, then GitHub gives the runner a job."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.forwarded = []  # what the scheduler's reclaim retry is handed (ctx.interrupted)
+        self.ctx = self.context(interrupted=self.forwarded.append)
+        self.fleet = self.make()
+
+    async def configured(self):
+        """An instance launched for job 1, configured, its runner idle: (instance id, token, vm)."""
+        self.queue(1)
+        await self.plan({KIND: 1})
+        [instance_id] = self.ec2.instances
+        [(_, name)] = await self.plan({KIND: 1})
+        vm = await self.hand_over(name)
+        token = self.token(instance_id)
+        self.assertEqual((await self.call("/host/hello", instance_id, token))[0], 200)
+        return instance_id, token, vm
+
+    def bind(self, job_id, vm):
+        """The scheduler sees the runner take `job_id` (scheduler.observe's job_bound)."""
+        self.jobs[job_id] = job(job_id, status="in_progress")
+        self.jobs[job_id].vm = vm
+
+    def late_logs(self):
+        return [fields for event, fields in self.logs if event == "ec2_interrupt_late_bound"]
+
+    async def test_the_job_bound_after_the_notice_gets_the_notice_once(self):
+        instance_id, token, vm = await self.configured()
+        noticed_at = self.clock()
+        self.assertEqual(await self.call("/host/interrupt", instance_id, token, action="terminate",
+                                         time="2027-01-15T08:00:00Z"), (200, {"recorded": True}))
+        [unbound] = self.forwarded
+        self.assertEqual((unbound["job_id"], unbound["run_id"]), (1, None))  # the reclaim retry drops this one
+        self.clock.advance(6)
+        self.bind(2, vm)
+        await self.tick()
+        self.assertEqual(len(self.forwarded), 2)
+        late = self.forwarded[1]
+        self.assertEqual(late, {"instance": instance_id, "class": KIND, "market": "spot", "job_id": 2, "run_id": 70,
+                                "run_attempt": 1, "job_name": "build 2", "action": "terminate",
+                                "action_time": "2027-01-15T08:00:00Z", "at": noticed_at, "late_bound": True})
+        self.assertEqual(self.late_logs(), [{"instance": instance_id, "job": 2, "run": 70, "attempt": 1,
+                                             "notice_at": noticed_at}])
+        self.assertEqual(self.fleet.counters["interrupts_late_bound"], 1)
+        self.assertEqual(list(self.fleet.interrupts)[-1], late)
+        self.assertEqual(self.ec2.instances[instance_id]["tags"][provider.TAG_NOTICE_JOB], "2")
+        # Later passes, and the instance leaving, hand it over no more.
+        for _ in range(3):
+            self.clock.advance(5)
+            await self.tick()
+        await self.providers[f"{PROVIDER}:{instance_id}"].destroy(vm)
+        await self.tick()
+        self.assertEqual(len(self.forwarded), 2)
+
+    async def test_a_job_bound_to_an_instance_with_no_notice_forwards_nothing(self):
+        instance_id, _token, vm = await self.configured()
+        self.bind(2, vm)
+        for _ in range(3):
+            await self.tick()
+        self.assertEqual(self.forwarded, [])
+        self.assertEqual(self.late_logs(), [])
+        self.assertNotIn(provider.TAG_NOTICE_JOB, self.ec2.instances[instance_id]["tags"])
+
+    async def test_a_notice_while_a_job_is_bound_forwards_exactly_one_notice_for_it(self):
+        instance_id, token, vm = await self.configured()
+        self.bind(1, vm)
+        await self.tick()
+        await self.call("/host/interrupt", instance_id, token, action="terminate")
+        for _ in range(3):
+            await self.tick()
+        [record] = self.forwarded
+        self.assertEqual((record["job_id"], record["run_id"], record["run_attempt"], record["job_name"]),
+                         (1, 70, 1, "build 1"))
+        self.assertNotIn("late_bound", record)
+        self.assertEqual(self.late_logs(), [])
+        self.assertEqual(self.ec2.instances[instance_id]["tags"][provider.TAG_NOTICE_JOB], "1")
+        # After a restart, the job bound again to the restored instance is not handed over a second time.
+        fleet, forwarded = self.restarted(instance_id)
+        self.jobs[1].vm = types.SimpleNamespace(id=instance_id)
+        for _ in range(3):
+            self.clock.advance(30)
+            await self.tick(fleet)
+        self.assertIsNotNone(fleet.instances[instance_id].interrupted_at)
+        self.assertEqual(forwarded, [])
+
+    def restarted(self, instance_id):
+        """A restarted scheduler: a fresh fleet, the instance's saved VM row restored. (fleet, its forwards)."""
+        forwarded = []
+        self.providers.clear()
+        fleet = self.make(ctx=self.context(interrupted=forwarded.append))
+        fleet.restore(scheduler.Vm(kind=KIND, created_t=T0, id=instance_id, provider=f"{PROVIDER}:{instance_id}",
+                                   state="assigned"))
+        return fleet, forwarded
+
+    async def test_a_bind_replayed_after_a_restart_forwards_nothing_more(self):
+        instance_id, token, vm = await self.configured()
+        await self.call("/host/interrupt", instance_id, token, action="terminate")
+        self.bind(2, vm)
+        await self.tick()
+        self.assertEqual(len(self.forwarded), 2)
+        fleet, forwarded = self.restarted(instance_id)
+        self.jobs[2].vm = types.SimpleNamespace(id=instance_id)  # the scheduler binds the job to the VM row again
+        for _ in range(3):
+            self.clock.advance(30)
+            await self.tick(fleet)  # the first one's sweep reads the tags back
+        self.assertTrue(fleet.instances[instance_id].synced)
+        self.assertIsNotNone(fleet.instances[instance_id].interrupted_at)
+        self.assertEqual(forwarded, [])
+
+    async def test_a_restart_between_the_notice_and_the_bind_still_forwards_once(self):
+        instance_id, token, _vm = await self.configured()
+        await self.call("/host/interrupt", instance_id, token, action="terminate")
+        await self.fleet.settle()
+        fleet, forwarded = self.restarted(instance_id)
+        await self.tick(fleet)  # the sweep reads back the interrupted tag
+        self.bind(2, types.SimpleNamespace(id=instance_id))
+        for _ in range(3):
+            self.clock.advance(30)
+            await self.tick(fleet)
+        [late] = forwarded
+        self.assertEqual((late["job_id"], late["run_id"], late["late_bound"], late["action"]), (2, 70, True, None))
+        self.assertEqual(late["at"], float(int(T0)))  # the notice's time, from its tag
+
 
 class RestartTests(FleetCase):
     async def test_live_tagged_instances_are_readopted_and_unknown_ones_terminated(self):

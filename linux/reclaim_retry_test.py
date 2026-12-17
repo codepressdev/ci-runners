@@ -219,6 +219,42 @@ class ReclaimRetryTests(providers_test.PluginCase):
         await self.settle()
         self.assertEqual(len(self.api.posts), 1)
 
+    async def test_a_job_given_to_a_runner_after_its_instances_notice_is_rerun_once_on_demand(self):
+        # The instance launched for job 1 is configured; its runner is idle when the spot notice comes, so the notice
+        # names no run. GitHub then gives the runner job 2 (same labels), which dies with the instance.
+        self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS}
+        self.deliver(1, "queued", name="lint")
+        await self.settle()
+        [instance_id] = self.ec2.instances
+        token = self.tokens()[self.ec2.instances[instance_id]["tags"][TAG_TOKEN]]
+        vm = next(vm for vm in self.sched.vms if vm.id == instance_id)
+        self.assertEqual((await self.post("/host/hello", instance_id, token))[0], 200)
+        self.assertEqual(await self.post("/host/interrupt", instance_id, token, action="terminate"),
+                         (200, {"recorded": True}))
+        self.assertEqual(self.sched.status()["retry"]["interrupts_unbound"], 1)
+        self.gh.jobs[2] = {"id": 2, "status": "queued", "labels": LABELS}
+        self.deliver(2, "queued", name="build")
+        self.clock.advance(6)
+        self.deliver(2, "in_progress", name="build", runner=vm.runner_name)
+        await self.settle()
+        self.assertIs(self.sched.jobs[2].vm, vm)
+        self.assertEqual(self.fleet.counters["interrupts_late_bound"], 1)
+        self.assertEqual(self.sched.retry.interrupts[2]["run_id"], RUN)
+        self.complete_run(1, [{"id": 2, "name": "build", "conclusion": "failure"},
+                              {"id": 1, "name": "lint", "conclusion": "success"}])
+        self.deliver(2, "completed", name="build", runner=vm.runner_name, conclusion="failure")
+        await self.settle()
+        self.assertEqual(self.api.posts, [f"/repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs"])
+        markets = self.launches()
+        await self.start(3, attempt=2, name="build")
+        self.assertEqual(self.launches(), [*markets, "on-demand"])
+        self.assertIs(self.sched.jobs[3].retry, True)
+        self.clock.advance(600)
+        await self.settle()
+        self.assertEqual(len(self.api.posts), 1)
+        status = self.sched.status()["retry"]
+        self.assertEqual((status["interrupts"], status["reruns"]), (1, 1))
+
     async def test_a_failed_job_with_no_interrupt_record_is_not_rerun(self):
         instance_id, token, vm = await self.start(1)
         self.complete_run(1, [{"id": 1, "name": "build", "conclusion": "failure"}])

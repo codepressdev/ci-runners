@@ -13,8 +13,9 @@ rest of the package, so the image needs only this file.
    "not minted yet"; 403 means this instance will never get one, and it powers off). Then it runs the Actions
    runner (`run.sh --jitconfig ...`) as the unprivileged job user, with that user's own groups (whether it is in
    the docker group is the image profile's choice).
-3. Reclaim notice. While the runner runs, it polls spot/instance-action every poll_s seconds (5) and posts
-   /host/interrupt once when AWS schedules the reclaim.
+3. Reclaim notice. Before each /host/hello, and every poll_s seconds (5) while the runner runs, it reads
+   spot/instance-action and posts /host/interrupt once when AWS schedules the reclaim. A notice posted before the
+   config is handed out makes the controller refuse it (403), and the agent powers off.
 4. Finish. Posts /host/exit with the runner's exit status, then powers off. The launch sets
    InstanceInitiatedShutdownBehavior=terminate, so powering off terminates the instance.
 
@@ -139,6 +140,9 @@ class Agent:
         """The runner's JIT config. Raises Refused when the controller says never, or the deadline passes."""
         deadline = self.clock() + self.config["hello_deadline_s"]
         while self.clock() < deadline:
+            # A reclaim scheduled while this waits is reported first: the controller then refuses the config (403),
+            # so no runner registers on an instance EC2 is about to take back.
+            self.check_interrupt()
             status, answer = self.post("/host/hello", {})
             if status == 200 and answer.get("jitconfig"):
                 return answer["jitconfig"]
@@ -153,7 +157,7 @@ class Agent:
             return
         try:
             body = self.imds(SPOT_ACTION)
-        except (OSError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - a failed poll (a truncated IMDS answer, say) never stops the agent
             log("spot_poll_failed", error=f"{type(error).__name__}: {error}")
             return
         if body is None:
