@@ -110,6 +110,12 @@
       "default": 300,
       "description": "health() says healthy: false (reason aws_api_error or aws_credentials) once every listing for this long has failed."
     },
+    "stall_after_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 300,
+      "description": "The stall check: a class that for this long has had queued demand the scheduler asked for, room (max_instances above its live instances), no launch backoff and no launch attempt (one started, or a launch or a confirm answered, a refusal included) is stalled. The scheduler then logs one scheduler_stall line with a state snapshot, answers /health 503 with {\"stalled\": true} and exits non-zero, so systemd restarts it with fresh state. A second stall within 900 seconds of a stall restart keeps /health at 503 and the scheduler up, for an off-host check to act on. 0 turns the check off."
+    },
     "failure_threshold": {
       "type": "integer",
       "minimum": 1,

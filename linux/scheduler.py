@@ -105,6 +105,16 @@ RUNNER_HEALTH_WINDOWS_S = (300, *LATENCY_WINDOWS_S)
 # A failure more than this long after the class's previous one starts a new failure_streak run: a lone
 # failure, a quiet class, then another failure hours later is two transient failures, not a sustained one.
 FAILURE_RUN_GAP_S = 600.0
+# A plugin fleet that stalls (its optional stalled(), providers.py): the scheduler exits with this status, and
+# systemd (Restart=always) starts it again with fresh state. EX_TEMPFAIL: a temporary failure, try again.
+STALL_EXIT_CODE = 75
+# A stall this soon after a stall exit (sched/stall-exit.json) does not exit again: /health stays 503 and the process
+# stays up, for an off-host check or the Auto Scaling group to act on. No restart loop.
+STALL_REPEAT_S = 900.0
+STALL_RECORD = "stall-exit.json"
+# After a stall exit is decided, the normal shutdown gets this long; then the process exits regardless (a worker
+# thread stuck in a call is one way a fleet stalls, and would otherwise hold the interpreter's exit).
+STALL_EXIT_GRACE_S = 20.0
 
 
 def log(event, **fields):
@@ -1138,6 +1148,9 @@ class GitHub:
         self.classes = cfg.classes
         self.memo = {}  # path -> (ETag, parsed body, last used)
         self.rate_remaining = None  # from the last response that said
+        # {"last": {"status", "path", "detail", "at"}}: the last request that failed, for the scheduler_stall line.
+        # One dict for every repository's client (for_repository copies the reference).
+        self.errors = {"last": None}
         self.unreadable_runs = set()  # runs whose job listing failed in the last active_jobs()
 
     def for_repository(self, repository):
@@ -1236,9 +1249,15 @@ class GitHub:
                     detail = error.reason
                 reset_at = self.rate_limit_reset(error.code, getattr(error, "headers", None), detail)
                 self.limit.note(reset_at, self.now())
+                self.note_error(error.code, path, detail)
                 raise GithubError(error.code, detail, path, reset_at=reset_at) from None
             except TRANSPORT_ERRORS as error:
+                self.note_error(None, path, repr(error))
                 raise GithubError(None, repr(error), path) from None
+
+    def note_error(self, status, path, detail):
+        text = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
+        self.errors["last"] = {"status": status, "path": path.split("?", 1)[0], "detail": text[:200], "at": self.now()}
 
     def pages(self, path, key, memo=False, per_page=100):
         joiner = "&" if "?" in path else "?"
@@ -1795,6 +1814,9 @@ class Scheduler:
                              "active_vcpus": 0}
         self.host_record_due = False
         self.state_path = None
+        self.stall_path = None  # sched/stall-exit.json: when the last stall exit was (watch_stall); None: not kept
+        self.stall = None  # the plugin fleet's current stall ({"since", "classes", "action"}), while it lasts
+        self.exit_code = None  # set to stop the main loop and exit with it (a stall exit)
         self.callers_path = None  # sched/callers.json when serving; None writes nothing (most tests)
         self.callers_written = (None, -float("inf"))  # (callers, when) of the last write
         self.repository_ids = {}  # owner/name (lower case) -> GitHub's repository id, as webhooks and runs report it
@@ -2360,6 +2382,7 @@ class Scheduler:
             if self.retry is not None:
                 self.retry.tick(now)
         self.plan(now)
+        self.watch_stall(now)
         self.record_host(now)
         self.reap(now)
         if not limited:
@@ -4733,10 +4756,74 @@ class Scheduler:
             }
         return view
 
+    def watch_stall(self, now):
+        """The plugin fleet's stall check (its optional stalled(now), providers.py), after each plan. A stall is
+        logged once, as one `scheduler_stall` line with the fleet's snapshot and the last GitHub error; /health
+        answers 503 from then on. Then the scheduler exits with STALL_EXIT_CODE (run() stops, serve_forever exits)
+        and systemd starts it again with fresh state, which reads demand again as at boot. Unless the last stall
+        exit (stall_path) was under STALL_REPEAT_S ago: then it stays up at 503 ("held") so that something off the
+        host acts, rather than looping restarts. A held stall that clears (the fleet acts again) is logged and
+        /health answers 200 again."""
+        check = getattr(self.remote, "stalled", None) if self.remote is not None else None
+        if check is None or self.exit_code is not None:
+            return
+        snapshot = check(now)
+        if snapshot is None:
+            if self.stall is not None:
+                log("scheduler_stall_cleared", since=self.stall["since"], stalled_s=round(now - self.stall["since"], 1),
+                    classes=self.stall["classes"])
+                self.stall = None
+            return
+        if self.stall is not None:
+            return
+        last_exit = self.last_stall_exit()
+        held = last_exit is not None and 0 <= now - last_exit < STALL_REPEAT_S
+        action = "held" if held else "restart"
+        self.stall = {"since": now, "classes": list(snapshot.get("stalled_classes") or ()), "action": action}
+        self.counters["scheduler_stall"] += 1
+        github = getattr(self.github, "errors", None)
+        log("scheduler_stall", **{
+            **{key: value for key, value in snapshot.items() if key != "event"},
+            "action": action, "last_stall_exit_at": last_exit, "exit_code": None if held else STALL_EXIT_CODE,
+            "github": {"last_error": github.get("last") if isinstance(github, dict) else None,
+                       "rate_remaining": getattr(self.github, "rate_remaining", None)},
+        })
+        if held:
+            return
+        self.record_stall_exit(now)
+        self.exit_code = STALL_EXIT_CODE
+
+    def last_stall_exit(self):
+        """When the last stall exit was (stall_path's `exited_at`), or None: never, no path, or unreadable."""
+        try:
+            at = json.loads(self.stall_path.read_text()).get("exited_at")
+        except (AttributeError, OSError, ValueError):
+            return None
+        return at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+
+    def record_stall_exit(self, now):
+        if self.stall_path is None:
+            return
+        tmp = self.stall_path.with_name(self.stall_path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"exited_at": now, "classes": self.stall["classes"]}))
+            os.replace(tmp, self.stall_path)
+        except OSError as error:  # a full disk must not keep the restart from happening: it may loop, logged
+            log("scheduler_stall_record_failed", error=repr(error)[:200])
+
+    def health_response(self):
+        """(HTTP status, body) for /health: 503 while the plugin fleet is stalled (watch_stall), else 200."""
+        return (503 if self.stall is not None else 200), self.health()
+
     def health(self):
         """What /health tells anyone, tunnel included: how long since the main loop
         last ran. The off-host guard unsets the routes when this stops advancing."""
         health = {"v": 1, "heartbeat_age_s": round(max(0.0, self.clock() - self.heartbeat_at), 1)}
+        if self.stall is not None:
+            # Answered 503 (health_response). Class names and times only: /health is public.
+            health["stalled"] = True
+            health["stall"] = {"since": self.stall["since"], "classes": self.stall["classes"],
+                               "action": self.stall["action"]}
         if self.cfg.classes_refused is not None:
             # Running the last good registry: say so where the guard looks. /health is public, so it names
             # no config text; the reason is in /status.json (local callers only) and the journal.
@@ -4955,6 +5042,8 @@ class Scheduler:
         while not stop.is_set():
             self.heartbeat_at = self.clock()
             self.step()
+            if self.exit_code is not None:
+                return self.exit_code  # a stall exit (watch_stall): stop as on SIGTERM, then exit with it
             if self.clock() - self.sampled_at >= self.cfg.sample_s:
                 self.spawn(self.sample())
             self.wake.clear()
@@ -4984,6 +5073,7 @@ def serve_forever(cfg):
             host_sink=host_samples.HostSamples(cfg.root, cfg.dynamic_admission["sample_s"], cfg.dynamic_admission["retention_s"]),
         )
         sched.state_path = sched_dir / "state.json"
+        sched.stall_path = sched_dir / STALL_RECORD
         sched.callers_path = sched_dir / "callers.json"
         ci_classes.write_last_good(sched_dir / ci_classes.LAST_GOOD, cfg.classes)
         history = tail_records(sched_dir / "timelines.jsonl", None, SEED_BYTES)
@@ -5012,7 +5102,7 @@ def serve_forever(cfg):
 
         def health():
             async def view():
-                return sched.health()
+                return sched.health_response()
 
             return asyncio.run_coroutine_threadsafe(view(), loop).result(5)
 
@@ -5040,17 +5130,31 @@ def serve_forever(cfg):
         log("serving", port=cfg.port, repo=cfg.repo, repositories=list(sched.repositories), warm=cfg.warm,
             **({"mode": "polling", "queued_poll_s": cfg.queued_poll_s, "place": cfg.public_url is not None}
                if cfg.polling else {}))
+        code = None
         try:
-            await sched.run(stop)
+            code = await sched.run(stop)
         finally:
+            if code is not None:
+                exit_deadline(code)
             server.shutdown()
             for task in list(sched.tasks):
                 task.cancel()  # a cancelled create or assign is destroyed by fcd
             sched.save()
             await asyncio.to_thread(sched.oidc_executor.shutdown, wait=True, cancel_futures=True)
-            log("stopped")
+            log("stopped", **({"exit_code": code} if code is not None else {}))
+        return code
 
-    asyncio.run(main())
+    return asyncio.run(main()) or 0
+
+
+def exit_deadline(code, grace_s=STALL_EXIT_GRACE_S):
+    """A stall exit's deadline: the shutdown gets `grace_s`, then the process exits with `code` regardless, so that
+    a worker thread stuck in a call cannot keep systemd from starting a fresh scheduler. A daemon timer, so it never
+    holds the exit itself."""
+    deadline = threading.Timer(grace_s, os._exit, (code,))
+    deadline.daemon = True
+    deadline.start()
+    return deadline
 
 
 def start_listener(cfg, sched, intake, status, page, health, serve=github_app.serve):
@@ -5144,8 +5248,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path(args.root)
     if args.command == "run":
-        serve_forever(load_config(args.config or root / "config.json", root=root))
-        return 0
+        return serve_forever(load_config(args.config or root / "config.json", root=root))
     groups = summarize(read_records(args.timelines or root / "sched" / "timelines.jsonl"))
     print(json.dumps(groups, indent=2) if args.json else render_summary(groups))
     return 0

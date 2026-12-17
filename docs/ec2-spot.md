@@ -478,6 +478,27 @@ def create(ctx):
 
 It also reports per-class instance counts, strays, adopted instances, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `adopted`, `launched_warm`, `warm_handed`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
 
+### Stall check
+
+A controller can stay healthy and still stop launching: its heartbeat ticks and `/health` answers 200 while jobs wait. The stall check catches that. A class is stalled when, for `stall_after_s` (default 300 seconds):
+
+- the scheduler has asked the provider for runners of it (queued demand it has no runner for);
+- it has room: `max_instances` is above its live instances (launches still on the way are not subtracted, so a launch whose answer never comes cannot hide a stall);
+- it is outside its `launch_backoff_s`;
+- and the provider has made no launch attempt for it: none started, and no launch or job read-back answered, a refusal or a capacity miss included. Handing a booted instance to the scheduler counts too.
+
+Demand the scheduler holds back on purpose (untrusted jobs, its own backoffs, a class at `max_instances`) is not demand here, and capacity misses back the class off, so none of those trip the check however long they last.
+
+When a class stalls, the scheduler:
+
+1. logs one `scheduler_stall` line to the journal: `stalled_classes`; per class its `demand`, `live`, `room`, `launching`, `backoff_until`, `quiet_since`, `last_attempt` (`at`, `outcome`) and `last_error`; the pending launches (`pending.count` and the oldest 50 with class, job and age); the provider's `tasks`, its worker pool's `executor.threads` and `executor.queued`; `last_sweep_age_s`; `last_aws_error`; `last_github_error` and the scheduler's own `github.last_error` and `github.rate_remaining`; the counters; `action` (`restart` or `held`) and `exit_code`;
+2. answers `/health` with 503 and `{"stalled": true, "stall": {"since", "classes", "action"}, ...}`. The off-host probe reads a 503 as a stale server;
+3. exits with status 75. systemd's `Restart=always` starts it again 2 seconds later, with fresh state: it reads demand again as it does at boot, and re-adopts its instances. The exit is recorded in `<root>/sched/stall-exit.json`. A shutdown that takes longer than 20 seconds is cut short, so a stuck worker thread cannot keep the process up.
+
+A second stall within 900 seconds of a stall exit does not exit again: the scheduler logs it (`action: held`), stays up and keeps `/health` at 503, so an off-host check or the Auto Scaling group can replace the controller. If the provider starts launching again, the scheduler logs `scheduler_stall_cleared` and `/health` answers 200. A crash loop is still bounded by the unit's start limit and `scheduler_recover.py`.
+
+Set `stall_after_s` to 0 to turn the check off.
+
 ## Security model
 
 - **Runner config, once, to its own instance.** Each instance has a random 256-bit token in its user data. `/host/hello` answers only that token, compared in constant time against the SHA-256 the controller keeps, and it hands out the runner config only once. A wrong token, a second hello, or an instance with no runner (such as a duplicate launch) gets 403.

@@ -15,6 +15,8 @@ import threading
 import types
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 import ci_classes
 import importlib
@@ -1283,6 +1285,98 @@ class OverrideTests(FleetCase):
         self.assertEqual(seen, [(instance_id, None)])
 
 
+def leak_launch(fleet, job_id, kind=KIND):
+    """A pending launch that never answers (the bookkeeping of a launch whose call never returned): plan() counts it
+    as on the way, so it starts nothing for the job, and no launch attempt follows."""
+    fleet.pending["leaked"] = {"class_": kind, "job_id": job_id, "at": fleet.clock(), "warm": False}
+
+
+class StallTests(FleetCase):
+    """stalled(): demand, room, no backoff and no launch attempt for stall_after_s. Driven as the scheduler drives
+    it: tick, plan with the scheduler's wanted counts, then the check, every `step` seconds."""
+
+    def remake(self, **over):
+        self.fleet = self.make(ctx=self.context(settings=settings(self.ec2.url, **over)))
+
+    async def drive(self, wanted, seconds, step=60):
+        """Every stalled() answer that was not None over `seconds`, one pass every `step`."""
+        found = []
+        end = self.clock() + seconds
+        while self.clock() < end:
+            await self.tick()
+            if wanted:
+                await self.plan(wanted)
+            stall = self.fleet.stalled(self.clock())
+            if stall is not None:
+                found.append((self.clock() - T0, stall))
+            self.clock.advance(step)
+        return found
+
+    async def test_demand_with_room_and_no_launch_attempt_for_stall_after_s_is_a_stall_with_a_snapshot(self):
+        self.queue(1)
+        leak_launch(self.fleet, 1)
+        [(at, stall), *_] = await self.drive({KIND: 1}, 400)
+        self.assertEqual(at, 300)  # stall_after_s, the default
+        self.assertEqual(self.ec2.params("CreateFleet"), [])
+        self.assertEqual((stall["stalled_classes"], stall["stall_after_s"]), ([KIND], 300))
+        cls = stall["classes"][KIND]
+        self.assertEqual((cls["demand"], cls["live"], cls["room"], cls["launching"], cls["backoff_until"],
+                          cls["quiet_since"], cls["last_attempt"]), (1, 0, 2, 1, None, T0, None))
+        self.assertEqual(stall["classes"][OTHER]["demand"], 0)
+        self.assertEqual(stall["pending"], {"count": 1, "oldest": [
+            {"class": KIND, "job_id": 1, "warm": False, "age_s": 300.0}]})
+        self.assertNotIn("leaked", json.dumps(stall))  # pending launches are keyed by token hash: never logged
+        for key in ("last_aws_error", "last_github_error", "executor", "tasks", "last_sweep_age_s", "counters"):
+            self.assertIn(key, stall)
+        json.dumps(stall)  # one JSON line
+
+    async def test_a_launch_attempt_restarts_the_count(self):
+        self.queue(1, 2)
+        leak_launch(self.fleet, 1)
+        self.assertEqual(await self.drive({KIND: 1}, 240), [])
+        # The scheduler wants a second runner: the fleet launches for job 2, an attempt.
+        self.assertEqual(await self.drive({KIND: 2}, 60), [])
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+        self.assertEqual(self.fleet.last_attempt[KIND], {"at": T0 + 240, "outcome": "launched"})
+        [(at, _), *_] = await self.drive({KIND: 1}, 600)
+        self.assertEqual(self.fleet.last_attempt[KIND], {"at": T0 + 300, "outcome": "handed"})
+        self.assertEqual(at, 300 + 300)  # stall_after_s after the instance was handed to the scheduler
+
+    async def test_demand_in_backoff_never_stalls(self):
+        self.remake(launch_backoff_s=100_000, on_demand_fallback=False)
+        self.ec2.spot_capacity = False
+        self.queue(1)
+        self.assertEqual(await self.drive({KIND: 1}, 7200), [])
+        self.assertEqual(self.fleet.counters["capacity_misses"], 1)  # one miss, then backing off throughout
+
+    async def test_demand_at_max_instances_never_stalls(self):
+        self.remake(hello_timeout_s=100_000)
+        self.queue(1, 2, 3)
+        await self.drive({KIND: 3}, 60)  # max_instances 2: two launches
+        self.assertEqual(len(self.ec2.instances), 2)
+        self.assertEqual(await self.drive({KIND: 1}, 7200), [])  # the third job waits for room
+        self.assertEqual(len(self.ec2.params("CreateFleet")), 2)
+
+    async def test_launches_refused_for_capacity_again_and_again_never_stall(self):
+        self.remake(on_demand_fallback=False)
+        self.ec2.spot_capacity = False
+        self.queue(1)
+        self.assertEqual(await self.drive({KIND: 1}, 7200, step=30), [])
+        self.assertGreater(self.fleet.counters["capacity_misses"], 50)
+
+    async def test_no_demand_never_stalls(self):
+        self.queue(1)  # queued, but the scheduler asks for nothing (a hold of its own, say)
+        leak_launch(self.fleet, 1)
+        self.assertEqual(await self.drive({}, 7200), [])
+        self.assertEqual(await self.drive({OTHER: 0}, 600), [])
+
+    async def test_stall_after_s_0_turns_the_check_off(self):
+        self.remake(stall_after_s=0)
+        self.queue(1)
+        leak_launch(self.fleet, 1)
+        self.assertEqual(await self.drive({KIND: 1}, 7200), [])
+
+
 class SchedulerTests(providers_test.PluginCase):
     """The provider inside the real scheduler and its real listener: a webhook's job gets an instance, the
     instance's hello gets the runner config the scheduler minted, and its exit terminates it."""
@@ -1413,6 +1507,116 @@ class SchedulerTests(providers_test.PluginCase):
         await self.settle()
         self.assertEqual(self.ec2.instances[instance_id]["state"], "terminated")
         self.assertEqual(self.fleet.counters["reaped_exit_grace"], 1)
+
+    def get(self, server, path):
+        try:
+            response = urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}", timeout=10)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.loads(response.read())
+
+    def stall_lines(self, logged):
+        return [fields for event, fields in (call.args[:1] + (call.kwargs,) for call in logged.call_args_list)
+                if event == "scheduler_stall"]
+
+    async def stalled_fleet(self, logged):
+        """Job 1 queued and wanted, with a launch for it that never answers: the fleet acts on nothing."""
+        before = len(self.stall_lines(logged))
+        leak_launch(self.fleet, 1)
+        # A full record: a restarted scheduler takes the webhook for a late one and reads the job back.
+        self.gh.jobs[1] = {"id": 1, "status": "queued", "labels": LABELS, "run_id": 7, "run_attempt": 1}
+        self.sched.on_webhook("workflow_job", payload(1, "queued", labels=LABELS))
+        await self.settle()
+        self.clock.advance(299)
+        await self.settle(passes=1)
+        self.assertEqual((len(self.stall_lines(logged)), self.sched.exit_code, self.sched.health_response()[0]),
+                         (before, None, 200))
+
+    async def test_a_stall_logs_one_scheduler_stall_line_answers_503_and_exits_non_zero(self):
+        (self.tmp / "sched").mkdir(exist_ok=True)
+        self.sched.stall_path = self.tmp / "sched" / scheduler.STALL_RECORD
+        # A stall exit 16 minutes ago is not "soon after a stall restart": this one restarts too.
+        self.sched.stall_path.write_text(json.dumps({"exited_at": self.clock() - 960}))
+        server = self.listen(health=self.sched.health_response, **self.sched.listener_options())
+        with mock.patch.object(scheduler, "log") as logged:
+            await self.stalled_fleet(logged)
+            self.assertEqual(self.get(server, "/health")[0], 200)
+            self.clock.advance(2)
+            exit_code = await self.sched.run(asyncio.Event())  # one pass: the stall stops the main loop
+            self.assertEqual(exit_code, scheduler.STALL_EXIT_CODE)
+            [line] = self.stall_lines(logged)
+        self.assertEqual(self.ec2.params("CreateFleet"), [])
+        self.assertEqual((line["action"], line["exit_code"], line["stalled_classes"]),
+                         ("restart", scheduler.STALL_EXIT_CODE, [KIND]))
+        self.assertEqual((line["classes"][KIND]["demand"], line["classes"][KIND]["room"], line["pending"]["count"]),
+                         (1, 2, 1))
+        self.assertIn("last_error", line["github"])
+        json.dumps(line)
+        code, body = self.get(server, "/health")
+        self.assertEqual((code, body["stalled"], body["stall"]["classes"], body["stall"]["action"]),
+                         (503, True, [KIND], "restart"))
+        self.assertNotIn("pending", body)  # /health is public: the snapshot stays in the journal
+        self.assertEqual(json.loads(self.sched.stall_path.read_text())["exited_at"], self.clock())
+        # The process's exit status is the scheduler's.
+        with mock.patch.object(scheduler, "serve_forever", return_value=exit_code), \
+                mock.patch.object(scheduler, "load_config"):
+            self.assertEqual(scheduler.main(["run", "--root", str(self.tmp)]), scheduler.STALL_EXIT_CODE)
+        # The shutdown has a deadline: a daemon timer that exits the process with the stall's status, so a worker
+        # thread stuck in a call cannot hold the exit (and the timer itself never does).
+        timers = []
+
+        class Timer:
+            def __init__(self, interval, function, args):
+                self.interval, self.function, self.args, self.daemon, self.started = interval, function, args, False, False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+        with mock.patch.object(scheduler.threading, "Timer", Timer):
+            scheduler.exit_deadline(exit_code)
+        [timer] = timers
+        self.assertEqual((timer.interval, timer.function, timer.args, timer.daemon, timer.started),
+                         (scheduler.STALL_EXIT_GRACE_S, os._exit, (scheduler.STALL_EXIT_CODE,), True, True))
+
+    async def test_a_second_stall_soon_after_a_stall_restart_stays_up_at_503(self):
+        (self.tmp / "sched").mkdir(exist_ok=True)
+        record = self.tmp / "sched" / scheduler.STALL_RECORD
+        self.sched.stall_path = record
+        with mock.patch.object(scheduler, "log") as logged:
+            await self.stalled_fleet(logged)
+            self.clock.advance(2)
+            await self.settle(passes=1)
+            self.assertEqual(self.sched.exit_code, scheduler.STALL_EXIT_CODE)
+            # systemd starts a fresh scheduler 2 s later; the fleet stalls the same way.
+            self.clock.advance(2)
+            self.sched = self.make()
+            self.fleet = self.sched.remote
+            self.addCleanup(self.fleet.executor.shutdown)
+            self.sched.stall_path = record
+            server = self.listen(health=self.sched.health_response, **self.sched.listener_options())
+            await self.stalled_fleet(logged)
+            self.clock.advance(2)
+            await self.settle(passes=1)
+            first, second = self.stall_lines(logged)
+            self.assertEqual((first["action"], second["action"], second["exit_code"]), ("restart", "held", None))
+            self.assertIsNone(self.sched.exit_code)
+            self.assertEqual(self.get(server, "/health")[0], 503)
+            # It stays up at 503, and logs nothing more, however long the stall lasts.
+            for _ in range(30):
+                self.clock.advance(60)
+                await self.settle(passes=1)
+            self.assertEqual((len(self.stall_lines(logged)), self.sched.exit_code), (2, None))
+            code, body = self.get(server, "/health")
+            self.assertEqual((code, body["stalled"], body["stall"]["action"]), (503, True, "held"))
+            # The fleet acts again: /health is 200 again.
+            del self.fleet.pending["leaked"]
+            await self.settle()
+            self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+            self.assertIn("scheduler_stall_cleared", [call.args[0] for call in logged.call_args_list])
+        code, body = self.get(server, "/health")
+        self.assertEqual((code, "stalled" in body), (200, False))
 
 
 if __name__ == "__main__":

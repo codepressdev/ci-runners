@@ -495,6 +495,9 @@ class StatusPageAndHealthTests(unittest.TestCase):
 
         self.assertEqual(self.get(self.serve(health=stuck), "/health")[0], 500)
         self.assertEqual(self.get(self.serve(), "/health")[0], 404)
+        # A (status, body) answer: the scheduler's 503 while its fleet is stalled.
+        code, headers, _ = self.get(self.serve(health=lambda: (503, {"v": 1, "stalled": True})), "/health")
+        self.assertEqual((code, headers["Content-Type"]), (503, "application/json"))
 
 
 if __name__ == "__main__":

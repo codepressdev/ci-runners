@@ -37,6 +37,11 @@ GitHub lists as busy, is running a job: it is adopted (counter `adopted`, log ec
 reaped exit_grace_s after its job ends, or once GitHub has listed its runner idle for hello_timeout_s. The rest
 (booting, or never configured) are strays and are terminated.
 
+The stall check (stalled(), stall_after_s, 300 by default, 0: off). A class that for stall_after_s has had demand
+the scheduler asked plan() for, room under max_instances, no launch backoff and no launch attempt is stalled: the
+scheduler logs the snapshot (scheduler_stall), answers /health 503 and exits so that systemd restarts it with fresh
+state (scheduler.py's watch_stall).
+
 A deployment changes any of this by subclassing Ec2SpotFleet in its own module and naming that module in config
 (docs/ec2-spot.md, "Override hooks"). The hooks are the methods under "Override hooks" below; every launch and
 every reap goes through them.
@@ -100,6 +105,7 @@ DEFAULTS = {
     "forget_after_s": 3600,
     "launch_backoff_s": 60,
     "unhealthy_after_s": 300,
+    "stall_after_s": 300,
     "failure_threshold": 3,
     "confirm_webhook_jobs": True,
     "on_demand_fallback": True,
@@ -126,8 +132,8 @@ CLASS_DEFAULTS = {
     "max_idle_s": 1800,
 }
 NUMBERS = ("hello_timeout_s", "exit_grace_s", "sweep_s", "describe_grace_s", "template_sweep_s",
-           "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "aws_retry_s",
-           "aws_timeout_s")
+           "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "stall_after_s",
+           "aws_retry_s", "aws_timeout_s")
 VERSION_PREFIX = "ci-runners launch "  # + deployment: the VersionDescription of every per-launch template version
 # GitHub's job API can lag the webhook that announced a job by a second or two, answering 404 meanwhile. A job read
 # back as not found is read again after each of these delays (seconds, from the previous read) before it is held for
@@ -394,6 +400,15 @@ class Ec2SpotFleet:
         self.last_error = None  # {"code", "detail", "at", "where"}
         self.failure_streak = 0  # launches in a row that failed (not for capacity)
         self.capacity_streak = 0  # launches in a row that found no capacity in any market
+        self.last_github_error = None  # {"code", "detail", "at", "where"}: the last failed read of GitHub
+        # The stall check (stalled()). wanted: {class: count} the scheduler asked for in this pass's plan(), cleared
+        # by tick(). last_attempt: class -> {"at", "outcome"}, the last launch attempt (started, or a confirm, a
+        # launch or a refusal answered) or hand-over. quiet_since: class -> since when it has had demand, room, no
+        # backoff and no attempt.
+        self.wanted = {}
+        self.last_attempt = {}
+        self.quiet_since = {}
+        self.class_errors = {}  # class -> {"code", "detail", "at"}: its last failed launch, capacity miss or confirm
         self.started_at = self.clock()
 
     def make_client(self, env):
@@ -538,6 +553,17 @@ class Ec2SpotFleet:
         self.counters[f"aws_error_{where}"] += 1
         self.log("aws_error", where=where, code=code, detail=str(error)[:300])
 
+    def note_github_error(self, where, error):
+        code = getattr(error, "status", None) or getattr(error, "code", None) or type(error).__name__
+        self.last_github_error = {"code": code, "detail": str(error)[:300], "at": self.clock(), "where": where}
+
+    def note_attempt(self, class_, outcome):
+        """A launch attempt for `class_` (one started, or a confirm or a launch answered, a refusal included) or a
+        hand-over: the class is not stalled (stalled())."""
+        now = self.clock()
+        self.last_attempt[class_] = {"at": now, "outcome": outcome}
+        self.quiet_since[class_] = now
+
     def jobs(self):
         return list(self.ctx.jobs()) if self.ctx.jobs is not None else None
 
@@ -582,6 +608,7 @@ class Ec2SpotFleet:
     # ---------------------------------------------------------------- the contract
 
     def tick(self, now):
+        self.wanted = {}  # this pass's plan() says it again, if the scheduler still wants runners
         jobs = self.jobs()
         bound, named = self.bound(jobs), self.named(jobs)
         for instance in self.instances.values():
@@ -649,6 +676,8 @@ class Ec2SpotFleet:
     def plan(self, wanted, oldest, tools_wanted=None):
         now = self.clock()
         creates = []
+        self.wanted = {class_: count for class_, count in wanted.items()
+                       if class_ in self.settings["classes"] and count > 0}
         jobs = self.jobs()
         self.release_moved(self.bound(jobs))
         queued = collections.defaultdict(list)
@@ -683,6 +712,7 @@ class Ec2SpotFleet:
 
     def hand(self, instance, creates, job=None):
         instance.handed, instance.handed_at = True, self.clock()
+        self.note_attempt(instance.class_, "handed")
         if job is not None:
             instance.job_id = job.id
             self.by_job[job.id] = instance.id
@@ -736,6 +766,7 @@ class Ec2SpotFleet:
         if job.id in self.confirming:
             return
         self.confirming.add(job.id)
+        self.note_attempt(class_, "confirm_started")
 
         async def run():
             try:
@@ -809,6 +840,60 @@ class Ec2SpotFleet:
             "last_error": self.last_error, "counters": dict(self.counters),
         }
 
+    def stalled(self, now):
+        """The stall check (providers.py's optional `stalled`), called by the scheduler after each pass's plan():
+        None, or the state snapshot it logs as `scheduler_stall` before it restarts. A class is stalled once, for
+        stall_after_s, it has had demand (the scheduler asked plan() for runners of it), room (max_instances above
+        its live instances; launches on the way are not subtracted, so a launch that never answers cannot hide a
+        stall), no launch backoff, and no launch attempt (note_attempt). stall_after_s 0 turns the check off."""
+        after = self.settings["stall_after_s"]
+        stalled = []
+        for class_, cls in self.settings["classes"].items():
+            room = cls["max_instances"] - len(self.active(class_))
+            if after <= 0 or self.wanted.get(class_, 0) <= 0 or room <= 0 or now < self.backoff_until[class_]:
+                self.quiet_since.pop(class_, None)
+                continue
+            if now - self.quiet_since.setdefault(class_, now) >= after:
+                stalled.append(class_)
+        if not stalled:
+            return None
+        return {"stalled_classes": stalled, "stall_after_s": after, **self.stall_snapshot(now)}
+
+    def stall_snapshot(self, now, limit=50):
+        """What the scheduler_stall line carries, so a stall can be diagnosed from the journal alone: per class
+        its demand, live instances, room, backoff, last attempt and last error; the pending-launch bookkeeping (the
+        `limit` oldest launches not answered yet); the fleet's tasks and worker queue; the last AWS and GitHub
+        errors. No token or token hash."""
+        classes = {}
+        for class_, cls in self.settings["classes"].items():
+            live = len(self.active(class_))
+            classes[class_] = {
+                "demand": self.wanted.get(class_, 0), "live": live, "room": cls["max_instances"] - live,
+                "max_instances": cls["max_instances"], "launching": self.inflight(class_),
+                "idle_warm": len(self.idle(class_)),
+                "backoff_until": self.backoff_until[class_] or None,
+                "quiet_since": self.quiet_since.get(class_), "last_attempt": self.last_attempt.get(class_),
+                "last_error": self.class_errors.get(class_),
+            }
+        pending = sorted(self.pending.values(), key=lambda launch: launch["at"])
+        queue = getattr(self.executor, "_work_queue", None)
+        return {
+            "classes": classes,
+            "pending": {"count": len(pending),
+                        "oldest": [{"class": launch["class_"], "job_id": launch["job_id"], "warm": launch["warm"],
+                                    "age_s": round(now - launch["at"], 1)} for launch in pending[:limit]]},
+            "by_job": len(self.by_job), "confirming": len(self.confirming), "refused": len(self.refused),
+            "jobs_rechecking": len(self.not_found), "jobs_with_surplus": dict(self.surplus_by_job),
+            "tasks": len(self.tasks),
+            "executor": {"threads": len(getattr(self.executor, "_threads", ()) or ()),
+                         "queued": queue.qsize() if queue is not None else None},
+            "sweeping": self.sweeping,
+            "last_sweep_age_s": None if self.last_sweep_ok is None else round(now - self.last_sweep_ok, 1),
+            "healthy": self.healthy(now)[0],
+            "last_aws_error": self.last_error, "last_github_error": self.last_github_error,
+            "counters": dict(self.counters),
+        }
+
     def routes(self):
         return {"/host/hello": self.route(self.hello), "/host/interrupt": self.route(self.interrupt),
                 "/host/exit": self.route(self.exit)}
@@ -821,6 +906,7 @@ class Ec2SpotFleet:
         token_hash = digest(token)
         self.pending[token_hash] = {"class_": class_, "job_id": None if job is None else job.id, "at": self.clock(),
                                     "warm": warm}
+        self.note_attempt(class_, "launch_started")
         self.spawn(self.launch(job, class_, token, token_hash, warm=warm))
 
     async def confirm(self, job, class_):
@@ -838,6 +924,9 @@ class Ec2SpotFleet:
         except Exception as error:  # noqa: BLE001 - any failure to read the job back: no launch now
             self.refused[job.id] = hold
             self.counters["confirm_failed"] += 1
+            self.note_github_error("confirm", error)
+            self.note_attempt(class_, "confirm_failed")
+            self.class_errors[class_] = {**self.last_github_error, "code": "confirm_failed"}
             self.log("confirm_failed", job=job.id, error=f"{type(error).__name__}: {str(error)[:200]}")
             return False
         why = None
@@ -848,6 +937,7 @@ class Ec2SpotFleet:
                 delay = self.confirm_recheck_s[attempt]
                 self.refused[job.id] = self.clock() + delay
                 self.counters["confirm_rechecks"] += 1
+                self.note_attempt(class_, "confirm_recheck")
                 self.log("confirm_recheck", job=job.id, kind=class_, attempt=attempt + 1, retry_s=delay)
                 return False
             why = "not_found"
@@ -858,10 +948,12 @@ class Ec2SpotFleet:
         if why is not None:
             self.refused[job.id] = hold
             self.counters["confirm_refused"] += 1
+            self.note_attempt(class_, "confirm_refused")
             self.log("confirm_refused", job=job.id, reason=why, kind=class_)
             return False
         self.not_found.pop(job.id, None)
         self.confirmed.add(job.id)
+        self.note_attempt(class_, "confirmed")
         return True
 
     async def launch(self, job, class_, token, token_hash, warm=False):
@@ -883,9 +975,11 @@ class Ec2SpotFleet:
             if result is None:
                 self.capacity_streak += 1
                 self.counters["capacity_misses"] += 1
+                self.note_attempt(class_, "capacity_miss")
                 self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
                 self.last_error = {"code": "capacity", "detail": f"no capacity for {class_} in any market",
                                    "at": self.clock(), "where": "launch"}
+                self.class_errors[class_] = self.last_error
                 self.log("capacity_miss", kind=class_, job=self.job_key(job), warm=warm)
                 return
             self.launched(job, class_, token_hash, *result, warm=warm)
@@ -949,11 +1043,14 @@ class Ec2SpotFleet:
         self.failure_streak += 1
         self.counters["launch_failures"] += 1
         self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
+        self.note_attempt(class_, "launch_failed")
         self.note_error("launch", error)
+        self.class_errors[class_] = self.last_error
 
     def launched(self, job, class_, token_hash, instance_id, market, instance_type, warm=False):
         self.failure_streak = self.capacity_streak = 0
         self.counters[f"launched_{market}"] += 1
+        self.note_attempt(class_, "launched")
         if warm:
             self.counters["launched_warm"] += 1
         job_id = None if job is None else job.id
@@ -1112,6 +1209,7 @@ class Ec2SpotFleet:
         except Exception as error:  # noqa: BLE001 - any failure (an outage, a rate limit): adopt by the tags alone
             self.runner_list_failed = True
             self.counters["runner_list_failed"] += 1
+            self.note_github_error("runner_list", error)
             self.log("runner_list_failed", status=getattr(error, "status", None),
                      error=f"{type(error).__name__}: {str(error)[:200]}")
             return None

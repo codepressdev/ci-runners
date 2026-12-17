@@ -215,7 +215,8 @@ def serve(
     request that came through the tunnel, which the page must keep names out of
     (the tunnel's ingress decides whether /status is forwarded at all).
     `health()`, if given, is served at /health to anyone, tunnel included: a small
-    JSON object that must reveal nothing about jobs (the off-host guard reads it).
+    JSON object that must reveal nothing about jobs (the off-host guard reads it), answered
+    200, or a (status, JSON object) pair (the scheduler answers 503 while its fleet is stalled).
     `place(payload, authorization)`, if given, handles POST /place and returns
     (status, JSON object); it authenticates independently of webhook HMACs.
     `store` and `secret` None (polling mode, no webhook configured): every delivery POST answers 404, unread.
@@ -316,12 +317,14 @@ def serve(
                 return
             if self.path == "/health" and health:
                 try:
-                    body = json.dumps(health()).encode()
+                    answer = health()
+                    code, value = answer if isinstance(answer, tuple) else (200, answer)
+                    body = json.dumps(value).encode()
                 except Exception:  # noqa: BLE001 - a stuck scheduler answers 500, not 200
                     self.send_response(500)
                     self.end_headers()
                     return
-                self.send_response(200)
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")

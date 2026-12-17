@@ -37,6 +37,11 @@ What the scheduler calls on the fleet:
 - `routes()` -> {path: fn(payload, authorization) -> (HTTP status, JSON object)}: the endpoints its machines call
   on the scheduler's listener (github_app.serve). Every path starts with "/host/"; fn runs on a listener thread.
 - optional `public_health()` -> dict: merged into /health, which anyone can read. Never put a secret in it.
+- optional `stalled(now)` -> dict or None: called every planning pass, after `plan`. A dict says the fleet has demand
+  it has stopped acting on; it carries {"stalled_classes": [...], ...} and a state snapshot for the journal (local
+  only, never /health). The scheduler logs it once (`scheduler_stall`), answers /health 503 and exits non-zero so
+  that systemd restarts it with fresh state; a second stall soon after such a restart keeps it up at 503
+  (scheduler.py's watch_stall).
 - optional `request_timeout_s`: the listener's client socket timeout (default cfg.host_request_timeout_s).
 
 An out-of-package remote-host fleet adapts like this. Its token settings (key set URL, issuer, environment,
