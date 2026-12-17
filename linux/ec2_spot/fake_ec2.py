@@ -4,8 +4,12 @@ makes with recorded-shape XML, and keeps its instances in memory. No test calls 
 Every request must be SigV4-signed with the test credentials (the fake checks the signature with aws.sign over
 the same request). `calls` records (action, params) in order; `fail` queues (status, code) answers for the next
 requests, and `fail_actions` {action: [(status, code)]} for the next requests of one action; `spot_capacity`
-False answers every spot pool with InsufficientInstanceCapacity. `versions` is {template id: {number:
-{"description", "create_time", "default"}}}, with version 1 the template's default.
+False answers every spot pool with InsufficientInstanceCapacity, and `no_spot_types` does so for the spot pools of
+those instance types only; `fleet_errors` [[code, ...]] answers the next CreateFleets with only those errors.
+CreateFleet answers a repeated ClientToken with its first answer (no second instance), or
+IdempotentParameterMismatch when the parameters differ, and an on-demand request whose overrides carry Priority
+launches the lowest one ("prioritized"). `versions` is {template id: {number: {"description", "create_time",
+"default"}}}, with version 1 the template's default.
 
 For the image builder (build_ami.py) it also keeps `subnets` {subnet id: vpc id}, `security_groups` {id: {name,
 vpc_id, tags}}, `images` {id: {state, name, architecture, root_device_name, tags, instance_id, snapshot_id}}, `snapshots` {id:
@@ -59,7 +63,10 @@ class FakeEc2:
         self.fail = []
         self.fail_actions = {}
         self.spot_capacity = True
+        self.no_spot_types = set()  # instance types with no spot capacity in any pool
         self.on_demand_capacity = True
+        self.fleet_tokens = {}  # CreateFleet ClientToken -> (params, answer)
+        self.fleet_errors = []  # [[error code, ...]]: the next CreateFleets answer 200 with only these errors
         self.instances = {}  # id -> {"state", "tags", "launch_time", "type", "lifecycle"}
         self.versions = {}  # template id -> {version number -> {"description", "create_time", "default"}}
         self.subnets = {}  # subnet id -> vpc id
@@ -222,10 +229,35 @@ class FakeEc2:
                      f"</launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>")
 
     def CreateFleet(self, params):
+        token = params.get("ClientToken")
+        if token in self.fleet_tokens:
+            seen, answer = self.fleet_tokens[token]
+            if seen != params:
+                return 400, self.error("IdempotentParameterMismatch", f"ClientToken {token} was used with other "
+                                       "parameters")
+            return answer
+        answer = self.create_fleet(params)
+        if token:
+            self.fleet_tokens[token] = (params, answer)
+        return answer
+
+    def create_fleet(self, params):
         market = params["TargetCapacitySpecification.DefaultTargetCapacityType"]
+        if self.fleet_errors:  # an answer of only these error codes, launching nothing
+            errors = "".join(f"<item><lifecycle>{market}</lifecycle><errorCode>{code}</errorCode><errorMessage>"
+                             f"injected</errorMessage></item>" for code in self.fleet_errors.pop(0))
+            return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet>{errors}</errorSet>"
+                         f"<fleetInstanceSet/></CreateFleetResponse>")
+        pools = indexed(params, "LaunchTemplateConfigs.1.Overrides")
         overrides = [key for key in params if key.startswith("LaunchTemplateConfigs.1.Overrides.")
                      and key.endswith(".SubnetId")]
         has = self.spot_capacity if market == "spot" else self.on_demand_capacity
+        if market == "spot" and self.no_spot_types:
+            pools = [pool for pool in pools if pool.get("InstanceType", "m7i.large") not in self.no_spot_types]
+            has = has and bool(pools)
+        elif market == "on-demand" and pools and any("Priority" in pool for pool in pools):
+            # "prioritized": the pool with the lowest Priority that has capacity, as EC2 does for on-demand.
+            pools = sorted(pools, key=lambda pool: float(pool.get("Priority", "inf")))
         if not has:
             errors = "".join(f"<item><lifecycle>{market}</lifecycle><errorCode>InsufficientInstanceCapacity"
                              f"</errorCode><errorMessage>no {market} capacity</errorMessage></item>"
@@ -238,9 +270,9 @@ class FakeEc2:
                 keys = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Key")}
                 values = {k.split(".")[1]: v for k, v in spec.items() if k.startswith("Tag.") and k.endswith(".Value")}
                 tags = {keys[i]: values.get(i, "") for i in keys}
-        # The first override is the pool that has capacity. Its image, when the fake knows it, must run on its
-        # instance type's architecture, as EC2 checks.
-        [first, *_] = indexed(params, "LaunchTemplateConfigs.1.Overrides") or [{}]
+        # The first override with capacity (on-demand prioritized: the lowest Priority) is the pool that launches.
+        # Its image, when the fake knows it, must run on its instance type's architecture, as EC2 checks.
+        [first, *_] = pools or [{}]
         kind = first.get("InstanceType", "m7i.large")
         image = self.images.get(first.get("ImageId"))
         if image is not None and image["architecture"] != aws.instance_arch(kind):

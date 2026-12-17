@@ -11,9 +11,11 @@ How a job runs:
 
 1. plan() sees a queued, trusted job of one of its classes with no instance on the way, and launches one instance
    for it (launch(): one CreateFleet of type `instant` for one instance, spot `price-capacity-optimized`, on-demand
-   when no spot pool has capacity). Each instance gets a random token in its user data; only the token's SHA-256 is
-   kept, as an instance tag. The instance becomes one capacity provider, "<provider>:<instance id>", with one VM
-   slot, and the next plan() hands that slot to the scheduler, which mints its JIT runner config (assign()).
+   when no spot pool has capacity; a class with type_order "strict" sends one spot CreateFleet per instance type,
+   in list order, before its on-demand one, see type_groups). Each instance gets a random token in its user data;
+   only the token's SHA-256 is kept, as an instance tag. The instance becomes one capacity provider,
+   "<provider>:<instance id>", with one VM slot, and the next plan() hands that slot to the scheduler, which
+   mints its JIT runner config (assign()).
 2. The instance's agent (agent/agent.py) posts /host/hello with its token and gets the config, once.
 3. It runs the job, posts /host/exit and powers off (InstanceInitiatedShutdownBehavior=terminate). A spot notice is
    posted to /host/interrupt first, recorded (`interrupts`) and handed to the scheduler (`ctx.interrupted`), whose
@@ -130,7 +132,11 @@ CLASS_DEFAULTS = {
     "tags": {},
     "min_idle": 0,
     "max_idle_s": 1800,
+    "type_order": "any",
 }
+# A class's type_order: "any" lets AWS pick among its instance types (one CreateFleet, price-capacity-optimized);
+# "strict" tries them on spot one at a time in list order, then on-demand with "prioritized" (type_groups).
+TYPE_ORDERS = ("any", "strict")
 NUMBERS = ("hello_timeout_s", "exit_grace_s", "sweep_s", "describe_grace_s", "template_sweep_s",
            "template_version_max_age_s", "forget_after_s", "launch_backoff_s", "unhealthy_after_s", "stall_after_s",
            "aws_retry_s", "aws_timeout_s")
@@ -231,6 +237,11 @@ def parse_settings(raw, class_names):
         if (isinstance(entry["max_idle_s"], bool) or not isinstance(entry["max_idle_s"], (int, float))
                 or entry["max_idle_s"] <= 0):
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_idle_s must be a number > 0")
+        if entry["type_order"] not in TYPE_ORDERS:
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}.type_order must be one of {list(TYPE_ORDERS)}")
+        if entry["type_order"] == "strict" and not entry["instance_types"]:
+            raise SettingsError("ec2_invalid_setting", f"classes.{name}: type_order strict needs instance_types (an "
+                                                       "order to follow), not vcpus and memory_mib")
         entry["arch"] = class_arch(name, entry, settings, own_image)
         parsed[name] = entry
     settings["classes"] = parsed
@@ -445,16 +456,36 @@ class Ec2SpotFleet:
         return json.dumps({"v": 1, "controller_url": self.settings["controller_url"], "token": instance_token,
                            "class": class_, **agent}, sort_keys=True)
 
-    def launch_request(self, job, class_, market):
+    def type_groups(self, class_, market):
+        """The CreateFleet requests one launch of `class_` sends in `market`, in the order they are tried: a list
+        with one item per request, each a list of instance types for launch_request's `instance_types`, or None
+        for one request over the class's own types (or vcpus and memory_mib). The next request is sent only when
+        every error of the one before is a capacity error (CAPACITY_ERRORS); any other error fails the launch at
+        once. Default: [None], one request, except for a class with type_order "strict" on spot: one request per
+        instance type, in the class's list order ([[first], [second], ...]). A strict class's on-demand launch
+        stays one request: launch_request makes it "prioritized" in list order."""
+        cls = self.settings["classes"][class_]
+        if market == SPOT and cls["type_order"] == "strict":
+            return [[kind] for kind in cls["instance_types"]]
+        return [None]
+
+    def launch_request(self, job, class_, market, instance_types=None):
         """The launch for `job` of `class_` in `market`: {"template": {LaunchTemplateId, SourceVersion},
         "template_data": LaunchTemplateData names for the per-launch template version, "fleet": CreateFleet
         parameters as nested EC2 names}. The provider adds the user data to template_data, and to "fleet" the
-        version's LaunchTemplateSpecification and its own tags (instance_tags' doc)."""
+        version's LaunchTemplateSpecification and its own tags (instance_tags' doc). `instance_types`, one group
+        from type_groups, limits the request to those types, over every subnet of the class; the provider passes
+        it only for a group that is not None, so an override that takes no `instance_types` keeps working for a
+        class whose type_order is "any". A class with type_order "strict" asks on-demand with "prioritized", each
+        type's Priority its place in the list (0 first), so EC2 launches the first type it can."""
         cls = self.settings["classes"][class_]
         base = {"SubnetId": None, **({"ImageId": cls["image_id"]} if cls["image_id"] else {})}
-        if cls["instance_types"]:
-            overrides = [{**base, "SubnetId": subnet, "InstanceType": kind}
-                         for kind in cls["instance_types"] for subnet in cls["subnets"]]
+        types = cls["instance_types"] if instance_types is None else list(instance_types)
+        strict_on_demand = cls["type_order"] == "strict" and market == ON_DEMAND
+        if types:
+            overrides = [{**base, "SubnetId": subnet, "InstanceType": kind,
+                          **({"Priority": priority} if strict_on_demand else {})}
+                         for priority, kind in enumerate(types) for subnet in cls["subnets"]]
         else:
             requirements = {"VCpuCount": {"Min": cls["vcpus"], "Max": cls["vcpus"]},
                             "MemoryMiB": {"Min": cls["memory_mib"] or cls["vcpus"] * 2048}}
@@ -472,7 +503,7 @@ class Ec2SpotFleet:
                     "TotalTargetCapacity": 1, "DefaultTargetCapacityType": capacity_type,
                     ("SpotTargetCapacity" if capacity_type == SPOT else "OnDemandTargetCapacity"): 1},
                 "SpotOptions": {"AllocationStrategy": "price-capacity-optimized"},
-                "OnDemandOptions": {"AllocationStrategy": "lowest-price"},
+                "OnDemandOptions": {"AllocationStrategy": "prioritized" if strict_on_demand else "lowest-price"},
                 "LaunchTemplateConfigs": [{"Overrides": overrides}],
                 "TagSpecification": [{"ResourceType": "instance", "Tag": tags},
                                      {"ResourceType": "volume", "Tag": tags}],
@@ -963,15 +994,22 @@ class Ec2SpotFleet:
             if not await self.confirm(job, class_):
                 return
             market = self.market_for(job)
-            requests = [(market, self.launch_request(job, class_, market))]
-            if market == SPOT and self.settings["on_demand_fallback"]:
-                requests.append((ON_DEMAND, self.launch_request(job, class_, ON_DEMAND)))
+            markets = [market] + ([ON_DEMAND] if market == SPOT and self.settings["on_demand_fallback"] else [])
+            groups, requests = [], []
+            for each in markets:
+                for group in self.type_groups(class_, each):
+                    extra = {} if group is None else {"instance_types": list(group)}
+                    groups.append(group)
+                    requests.append((each, self.launch_request(job, class_, each, **extra)))
             user_data = base64.b64encode(self.user_data(token, class_).encode()).decode()
+            misses = []  # indexes into requests that answered only capacity errors, filled on the worker thread
             try:
-                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash, warm)
+                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash, warm, misses)
             except aws.AwsError as error:
                 self.launch_failed(class_, error)
                 return
+            finally:
+                self.type_misses(job, class_, requests, groups, misses, warm)
             if result is None:
                 self.capacity_streak += 1
                 self.counters["capacity_misses"] += 1
@@ -986,11 +1024,42 @@ class Ec2SpotFleet:
         finally:
             self.pending.pop(token_hash, None)
 
-    def send_launch(self, requests, user_data, class_, token_hash, warm=False):
+    def type_misses(self, job, class_, requests, groups, misses, warm):
+        """One ec2_type_capacity_miss line per spot request of named instance types (a type_groups group) that
+        answered only capacity errors, so a deployment sees how often a strict class falls back."""
+        for index in misses:
+            market, group = requests[index][0], groups[index]
+            if market != SPOT or group is None:
+                continue
+            self.counters["type_capacity_misses"] += 1
+            self.log("type_capacity_miss", kind=class_, type=",".join(group), job=self.job_key(job),
+                     **({"warm": True} if warm else {}))
+
+    @staticmethod
+    def client_tokens(requests, token_hash):
+        """The ClientToken of each request of one launch: deterministic for the launch, distinct per request and at
+        most 64 characters. The first 48 hex digits of the token hash, then "-sp" or "-od", and the request's place
+        among its market's requests when that market has more than one ("-sp0", "-sp1", ...). A lost answer retried
+        with the same token gets the same fleet back, never a second instance."""
+        counts = collections.Counter(market for market, _ in requests)
+        seen = collections.Counter()
+        tokens = []
+        for market, _ in requests:
+            suffix = "od" if market == ON_DEMAND else "sp"
+            if counts[market] > 1:
+                suffix += str(seen[market])
+            seen[market] += 1
+            tokens.append(f"{token_hash[:48]}-{suffix}")
+        return tokens
+
+    def send_launch(self, requests, user_data, class_, token_hash, warm=False, misses=None):
         """On the worker thread: each (market, request) in turn until one gives an instance. (instance id,
-        market, instance type), or None when every market answered only capacity errors."""
-        for market, request in requests:
-            result = self.create_fleet(request, user_data, class_, market, token_hash, warm)
+        market, instance type), or None when every request answered only capacity errors. Any other error raises
+        at once, and no later request is sent. `misses`, a list, gets the index of each request that answered only
+        capacity errors."""
+        tokens = self.client_tokens(requests, token_hash)
+        for index, ((market, request), client_token) in enumerate(zip(requests, tokens, strict=True)):
+            result = self.create_fleet(request, user_data, class_, market, token_hash, warm, client_token=client_token)
             if result["instances"]:
                 first, *extra = result["instances"]
                 if extra:  # one instance was asked for; never keep more
@@ -1000,9 +1069,11 @@ class Ec2SpotFleet:
             if not codes or not codes <= CAPACITY_ERRORS:
                 raise aws.AwsError(sorted(codes)[0] if codes else "no_instance",
                                    "; ".join(error["message"] for error in result["errors"])[:300], 200)
+            if misses is not None:
+                misses.append(index)
         return None
 
-    def create_fleet(self, request, user_data, class_, market, token_hash, warm=False):
+    def create_fleet(self, request, user_data, class_, market, token_hash, warm=False, client_token=None):
         template = request["template"]
         data = {**request.get("template_data", {}), "UserData": user_data}
         self.used_templates.add(template["LaunchTemplateId"])
@@ -1011,7 +1082,7 @@ class Ec2SpotFleet:
         try:
             fleet = copy.deepcopy(request["fleet"])
             # A retried CreateFleet (a lost answer) must not launch a second instance.
-            fleet["ClientToken"] = f"{token_hash[:48]}-{'od' if market == ON_DEMAND else 'sp'}"
+            fleet["ClientToken"] = client_token or f"{token_hash[:48]}-{'od' if market == ON_DEMAND else 'sp'}"
             spec = {"LaunchTemplateId": template["LaunchTemplateId"], "Version": str(version)}
             for config in fleet.get("LaunchTemplateConfigs") or []:
                 config["LaunchTemplateSpecification"] = spec

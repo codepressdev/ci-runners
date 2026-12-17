@@ -240,6 +240,12 @@
             "exclusiveMinimum": 0,
             "default": 1800,
             "description": "A warm instance that no job has taken this long after its launch is terminated, and replaced while min_idle asks for it. It also lengthens the agent's hello_deadline_s for a class with a warm pool to at least max_idle_s + hello_timeout_s."
+          },
+          "type_order": {
+            "type": "string",
+            "enum": ["any", "strict"],
+            "default": "any",
+            "description": "How a launch picks among instance_types. any: one spot CreateFleet over every type and subnet with price-capacity-optimized, so AWS picks the type. strict: one spot CreateFleet per type, in list order, each over every subnet; the next type is asked for only when the one before answered only capacity errors, and any other error fails the launch. After every type has no spot capacity, the on-demand fallback (and an on-demand launch such as the reclaim retry) is one CreateFleet with prioritized, the first type at priority 0. strict needs instance_types (not vcpus and memory_mib), and costs at most one extra CreateFleet per listed type per launch."
           }
         }
       }

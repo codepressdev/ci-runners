@@ -35,7 +35,7 @@ sudo ./install.sh --config /etc/acme-ci/config.json     # installs everything; s
 - [docs/sizing.md](docs/sizing.md): what to set on a 16 GiB machine, a 64 GiB machine and a large server.
 - [docs/upgrade-and-uninstall.md](docs/upgrade-and-uninstall.md): upgrades, image rebuilds, custom profiles and removal.
 - [docs/mac-pool.md](docs/mac-pool.md): the Tart pool for Apple-silicon machines.
-- [docs/ec2-spot.md](docs/ec2-spot.md): one single-use EC2 spot instance per job, with on-demand fallback, on x86_64 or arm64 (AWS Graviton) instance types (an optional provider plugin).
+- [docs/ec2-spot.md](docs/ec2-spot.md): one single-use EC2 spot instance per job, with on-demand fallback, on x86_64 or arm64 (AWS Graviton) instance types, either picked by AWS or tried in the class's own order (`type_order`, see Instance type order there) (an optional provider plugin).
 - [SECURITY.md](SECURITY.md): who the runtime is for, its known limits, and how to report a vulnerability.
 
 `schemas/` holds versioned JSON Schemas for the files the runtime writes (`/status.json`, the job timelines and the route guard's state and flips).

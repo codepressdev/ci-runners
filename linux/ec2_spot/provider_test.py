@@ -1291,6 +1291,254 @@ def leak_launch(fleet, job_id, kind=KIND):
     fleet.pending["leaked"] = {"class_": kind, "job_id": job_id, "at": fleet.clock(), "warm": False}
 
 
+class TypeOrderTests(FleetCase):
+    """A class's type_order: "any" (the default) lets AWS pick among its types in one CreateFleet; "strict" asks for
+    them on spot one at a time in list order, then on-demand with "prioritized"."""
+
+    FIRST, SECOND = "m7i.large", "m6i.large"  # the KIND class's instance_types, in order
+
+    def strict(self, **extra):
+        raw = settings(self.ec2.url)
+        raw["classes"][KIND] = {**raw["classes"][KIND], "type_order": "strict", **extra}
+        self.fleet = self.make(ctx=self.context(settings=raw))
+        return self.fleet
+
+    def fleets(self):
+        """(market, [instance types], ClientToken) of each CreateFleet, in order."""
+        out = []
+        for params in self.ec2.params("CreateFleet"):
+            overrides = fake_ec2.indexed(params, "LaunchTemplateConfigs.1.Overrides")
+            out.append((params["TargetCapacitySpecification.DefaultTargetCapacityType"],
+                        list(dict.fromkeys(o["InstanceType"] for o in overrides)), params["ClientToken"]))
+        return out
+
+    def misses(self):
+        return [fields for event, fields in self.logs if event == "ec2_type_capacity_miss"]
+
+    def expected_tokens(self, suffixes):
+        [token_hash] = {item["tags"][TAG_TOKEN] for item in self.ec2.instances.values()}  # the one launch's
+        return [f"{token_hash[:48]}-{suffix}" for suffix in suffixes]
+
+    async def test_an_any_class_sends_exactly_the_createfleet_it_sent_before(self):
+        # Pinned from the provider before type_order existed: unset or "any", nothing in the request changes.
+        for order in (None, "any"):
+            with self.subTest(type_order=order):
+                self.ec2.calls.clear()
+                raw = settings(self.ec2.url)
+                if order:
+                    raw["classes"][KIND]["type_order"] = order
+                fleet = self.make(ctx=self.context(settings=raw))
+                self.ec2.spot_capacity = False  # the on-demand fallback too
+                self.queue(1)
+                await self.plan({KIND: 1}, fleet=fleet)
+                spot, on_demand = self.ec2.params("CreateFleet")
+                token_hash = spot["TagSpecification.1.Tag.7.Value"]
+                tags = [("cost-center", "ci"), ("Name", "acme-ci-spot-x"), (TAG_DEPLOYMENT, DEPLOYMENT),
+                        (TAG_CLASS, KIND), (TAG_JOB, "1")]
+                for market, params, capacity in (("spot", spot, "SpotTargetCapacity"),
+                                                 ("on-demand", on_demand, "OnDemandTargetCapacity")):
+                    pinned = {
+                        "Type": "instant", "ClientToken": f"{token_hash[:48]}-{'sp' if market == 'spot' else 'od'}",
+                        "TargetCapacitySpecification.TotalTargetCapacity": "1",
+                        "TargetCapacitySpecification.DefaultTargetCapacityType": market,
+                        f"TargetCapacitySpecification.{capacity}": "1",
+                        "SpotOptions.AllocationStrategy": "price-capacity-optimized",
+                        "OnDemandOptions.AllocationStrategy": "lowest-price",
+                        "LaunchTemplateConfigs.1.LaunchTemplateSpecification.LaunchTemplateId": "lt-0abc",
+                        "LaunchTemplateConfigs.1.LaunchTemplateSpecification.Version":
+                            params["LaunchTemplateConfigs.1.LaunchTemplateSpecification.Version"],
+                    }
+                    for n, (kind, subnet) in enumerate([(self.FIRST, "subnet-a"), (self.FIRST, "subnet-b"),
+                                                        (self.SECOND, "subnet-a"), (self.SECOND, "subnet-b")], 1):
+                        pinned.update({f"LaunchTemplateConfigs.1.Overrides.{n}.ImageId": "ami-0123",
+                                       f"LaunchTemplateConfigs.1.Overrides.{n}.InstanceType": kind,
+                                       f"LaunchTemplateConfigs.1.Overrides.{n}.SubnetId": subnet})
+                    for spec, (resource, extra) in enumerate([
+                            ("instance", [(TAG_MARKET, market), (TAG_TOKEN, token_hash)]), ("volume", [])], 1):
+                        pinned[f"TagSpecification.{spec}.ResourceType"] = resource
+                        for n, (key, value) in enumerate(tags + extra, 1):
+                            pinned.update({f"TagSpecification.{spec}.Tag.{n}.Key": key,
+                                           f"TagSpecification.{spec}.Tag.{n}.Value": value})
+                    self.assertEqual(params, pinned)
+                self.assertEqual(self.misses(), [])
+                self.ec2.spot_capacity = True
+                self.jobs.clear()
+
+    async def test_strict_asks_for_the_second_type_only_when_the_first_has_no_spot_capacity(self):
+        self.strict()
+        self.ec2.no_spot_types = {self.FIRST}
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST]), ("spot", [self.SECOND])])
+        [(instance_id, item)] = self.ec2.instances.items()
+        self.assertEqual((item["type"], item["lifecycle"]), (self.SECOND, "spot"))
+        self.assertEqual((self.fleet.by_job[1], self.fleet.instances[instance_id].instance_type),
+                         (instance_id, self.SECOND))
+        launched = [fields for event, fields in self.logs if event == "ec2_launched"]
+        self.assertEqual([(f["type"], f["market"]) for f in launched], [(self.SECOND, "spot")])
+        self.assertEqual(self.misses(), [{"kind": KIND, "type": self.FIRST, "job": "1"}])
+        # Each request covers every subnet for its one type.
+        for params in self.ec2.params("CreateFleet"):
+            overrides = fake_ec2.indexed(params, "LaunchTemplateConfigs.1.Overrides")
+            self.assertEqual([o["SubnetId"] for o in overrides], ["subnet-a", "subnet-b"])
+            self.assertEqual(params["SpotOptions.AllocationStrategy"], "price-capacity-optimized")
+            self.assertNotIn("LaunchTemplateConfigs.1.Overrides.1.Priority", params)
+        # Distinct tokens of at most 64 characters, derived from the launch's token hash.
+        self.assertEqual([f[2] for f in self.fleets()], self.expected_tokens(["sp0", "sp1"]))
+        self.assertTrue(all(len(f[2]) <= 64 for f in self.fleets()))
+
+    async def test_strict_never_asks_for_the_second_type_when_the_first_launches(self):
+        self.strict()
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST])])
+        [item] = self.ec2.instances.values()
+        self.assertEqual(item["type"], self.FIRST)
+        self.assertEqual(self.misses(), [])
+
+    async def test_strict_fails_at_once_on_an_error_that_is_not_capacity(self):
+        self.strict()
+        self.ec2.fail_actions["CreateFleet"] = [(403, "UnauthorizedOperation")]
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST])])  # no second type, no on-demand
+        self.assertEqual(self.ec2.instances, {})
+        self.assertEqual((self.fleet.counters["launch_failures"], self.fleet.counters["capacity_misses"]), (1, 0))
+        self.assertEqual(self.fleet.last_error["code"], "UnauthorizedOperation")
+        self.assertEqual(self.misses(), [])
+        # The same for an error EC2 answers inside a 200 (the fake refuses an image of another architecture).
+        self.ec2.calls.clear()
+        self.ec2.add_image("ami-0123", architecture="arm64")
+        self.clock.advance(61)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST])])
+        self.assertEqual(self.fleet.counters["launch_failures"], 2)
+        # An answer that mixes a capacity error with another error is not a capacity miss either.
+        self.ec2.images.clear()
+        self.ec2.calls.clear()
+        self.ec2.fleet_errors = [["InsufficientInstanceCapacity", "UnauthorizedOperation"]]
+        self.clock.advance(61)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST])])
+        self.assertEqual(self.fleet.counters["launch_failures"], 3)
+        self.assertEqual(self.misses(), [])
+
+    async def test_strict_with_no_spot_capacity_for_any_type_falls_back_to_one_prioritized_on_demand_request(self):
+        self.strict()
+        self.ec2.no_spot_types = {self.FIRST, self.SECOND}
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST]), ("spot", [self.SECOND]),
+                                                         ("on-demand", [self.FIRST, self.SECOND])])
+        on_demand = self.ec2.params("CreateFleet")[2]
+        self.assertEqual(on_demand["OnDemandOptions.AllocationStrategy"], "prioritized")
+        overrides = fake_ec2.indexed(on_demand, "LaunchTemplateConfigs.1.Overrides")
+        self.assertEqual([(o["InstanceType"], o["SubnetId"], o["Priority"]) for o in overrides],
+                         [(self.FIRST, "subnet-a", "0"), (self.FIRST, "subnet-b", "0"),
+                          (self.SECOND, "subnet-a", "1"), (self.SECOND, "subnet-b", "1")])
+        [item] = self.ec2.instances.values()
+        self.assertEqual((item["type"], item["lifecycle"]), (self.FIRST, "on-demand"))
+        self.assertEqual([m["type"] for m in self.misses()], [self.FIRST, self.SECOND])
+        tokens = [f[2] for f in self.fleets()]
+        self.assertEqual(tokens, self.expected_tokens(["sp0", "sp1", "od"]))
+        self.assertEqual(len(set(tokens)), 3)
+        self.assertTrue(all(len(token) <= 64 for token in tokens))
+        # The same launch gives the same tokens.
+        requests = [("spot", {}), ("spot", {}), ("on-demand", {})]
+        self.assertEqual(provider.Ec2SpotFleet.client_tokens(requests, "f" * 64),
+                         provider.Ec2SpotFleet.client_tokens(requests, "f" * 64))
+
+    async def test_strict_without_on_demand_fallback_is_a_capacity_miss_after_every_type(self):
+        raw = settings(self.ec2.url, on_demand_fallback=False)
+        raw["classes"][KIND]["type_order"] = "strict"
+        self.fleet = self.make(ctx=self.context(settings=raw))
+        self.ec2.no_spot_types = {self.FIRST, self.SECOND}
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST]), ("spot", [self.SECOND])])
+        self.assertEqual(self.ec2.instances, {})
+        self.assertEqual(self.fleet.counters["capacity_misses"], 1)
+        self.assertEqual([event for event, _ in self.logs if event.endswith("capacity_miss")],
+                         ["ec2_type_capacity_miss", "ec2_type_capacity_miss", "ec2_capacity_miss"])
+
+    async def test_a_strict_on_demand_launch_such_as_the_reclaim_retry_is_one_prioritized_request(self):
+        self.strict()
+        self.jobs[1] = job(1)
+        self.jobs[1].retry = True  # the reclaim retry's mark: market_for answers on-demand
+        self.gh.records[1] = {"status": "queued", "labels": LABELS}
+        await self.plan({KIND: 1})
+        [params] = self.ec2.params("CreateFleet")
+        self.assertEqual(params["TargetCapacitySpecification.DefaultTargetCapacityType"], "on-demand")
+        self.assertEqual(params["OnDemandOptions.AllocationStrategy"], "prioritized")
+        overrides = fake_ec2.indexed(params, "LaunchTemplateConfigs.1.Overrides")
+        self.assertEqual([(o["InstanceType"], o["Priority"]) for o in overrides],
+                         [(self.FIRST, "0"), (self.FIRST, "0"), (self.SECOND, "1"), (self.SECOND, "1")])
+        self.assertEqual(self.fleets()[0][2], self.expected_tokens(["od"])[0])
+        self.assertEqual(self.misses(), [])
+
+    async def test_a_lost_answer_retried_for_one_type_launches_no_second_instance(self):
+        self.strict()
+        self.ec2.drop_reply["CreateFleet"] = 1  # the answer that launched the first type is lost, then retried
+        self.queue(1)
+        await self.plan({KIND: 1})
+        self.assertEqual([f[2] for f in self.fleets()], self.expected_tokens(["sp0", "sp0"]))
+        self.assertEqual(len(self.ec2.instances), 1)
+        self.assertEqual(self.fleet.counters["launched_spot"], 1)
+        # A lost capacity answer for the first type is retried with its own token, then the second type is asked.
+        self.ec2.calls.clear()
+        self.ec2.instances.clear()
+        self.ec2.no_spot_types = {self.FIRST}
+        self.ec2.drop_reply["CreateFleet"] = 1
+        self.queue(2)
+        await self.plan({KIND: 2})
+        self.assertEqual([f[2] for f in self.fleets()], self.expected_tokens(["sp0", "sp0", "sp1"]))
+        self.assertEqual(len(self.ec2.instances), 1)
+        self.assertEqual([m["type"] for m in self.misses()], [self.FIRST])
+
+    async def test_a_warm_launch_of_a_strict_class_follows_the_same_order(self):
+        self.strict(min_idle=1)
+        self.ec2.no_spot_types = {self.FIRST}
+        await self.tick()
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST]), ("spot", [self.SECOND])])
+        [item] = self.ec2.instances.values()
+        self.assertEqual((item["type"], item["tags"][provider.TAG_WARM]), (self.SECOND, "true"))
+        self.assertEqual(self.misses(), [{"kind": KIND, "type": self.FIRST, "job": "demand", "warm": True}])
+
+    async def test_type_order_is_checked_when_the_settings_load(self):
+        base = settings(self.ec2.url)
+        cases = {
+            "invalid value": {KIND: {**base["classes"][KIND], "type_order": "fastest"}},
+            "strict by vcpus": {OTHER: {**base["classes"][OTHER], "type_order": "strict"}},
+        }
+        for name, classes in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(provider.SettingsError) as caught:
+                    provider.parse_settings({**base, "classes": {**base["classes"], **classes}},
+                                            REGISTRY.of_provider(PROVIDER))
+                self.assertEqual(caught.exception.code, "ec2_invalid_setting")
+                self.assertIn("type_order", str(caught.exception))
+        parsed = provider.parse_settings(base, REGISTRY.of_provider(PROVIDER))
+        self.assertEqual(parsed["classes"][KIND]["type_order"], "any")
+
+    async def test_a_subclass_can_reorder_the_groups_and_an_old_launch_request_override_still_works(self):
+        class Reversed(provider.Ec2SpotFleet):
+            def type_groups(self, class_, market):
+                return [[kind] for kind in reversed(self.settings["classes"][class_]["instance_types"])]
+
+        class OldHook(provider.Ec2SpotFleet):
+            def launch_request(self, job, class_, market):  # the signature before instance_types
+                return super().launch_request(job, class_, market)
+
+        self.ec2.no_spot_types = {self.SECOND}
+        self.queue(1)
+        await self.plan({KIND: 1}, fleet=self.make(cls=Reversed))
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.SECOND]), ("spot", [self.FIRST])])
+        self.ec2.calls.clear()
+        self.queue(2)
+        await self.plan({KIND: 1}, fleet=self.make(cls=OldHook))
+        self.assertEqual([f[:2] for f in self.fleets()], [("spot", [self.FIRST, self.SECOND])])
+
+
 class StallTests(FleetCase):
     """stalled(): demand, room, no backoff and no launch attempt for stall_after_s. Driven as the scheduler drives
     it: tick, plan with the scheduler's wanted counts, then the check, every `step` seconds."""
