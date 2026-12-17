@@ -1155,6 +1155,66 @@ class WarmPoolTests(FleetCase):
         [second] = [i for i in self.ec2.instances if i != first]
         self.assertEqual(await self.plan({KIND: 1}), [(KIND, f"{PROVIDER}:{second}")])  # the refill takes the job
 
+    async def two_warm(self, cls=None, **jobs):
+        """A class with min_idle 2 (max_instances 3) and its two warm instances idle, then the queued `jobs`
+        (id -> retry), confirmed by GitHub. The warm instance ids."""
+        raw = settings(self.ec2.url)
+        raw["classes"][KIND] = {**raw["classes"][KIND], "min_idle": 2, "max_instances": 3}
+        self.fleet = self.make(cls=cls, ctx=self.context(settings=raw))
+        await self.tick()
+        warm = set(self.ec2.instances)
+        self.assertEqual([self.fleet.instances[i].market for i in warm], ["spot", "spot"])
+        for job_id, retry in jobs.items():
+            self.queue(int(job_id))
+            self.jobs[int(job_id)].retry = retry
+            self.fleet.confirmed.add(int(job_id))
+        return warm
+
+    def launches(self):
+        """(job tag, market) of every launch after the two warm ones."""
+        return [(self.fleet_tags(p)[TAG_JOB], p["TargetCapacitySpecification.DefaultTargetCapacityType"])
+                for p in self.ec2.params("CreateFleet")[2:]]
+
+    async def test_a_reclaim_retry_launches_on_demand_instead_of_taking_a_warm_spot_instance(self):
+        warm = await self.two_warm(**{"1": True})
+        self.assertEqual(await self.plan({KIND: 1}), [])
+        self.assertEqual(self.launches(), [("1", "on-demand")])  # exactly one launch, in its own market
+        self.assertEqual(self.fleet.counters["warm_handed"], 0)
+        self.assertEqual({i.id for i in self.fleet.idle(KIND)}, warm)
+        launched = self.fleet.instances[self.fleet.by_job[1]]
+        self.assertEqual((launched.id in warm, launched.market), (False, "on-demand"))
+        # The next pass hands it its on-demand instance, as before the warm pool, and launches nothing more.
+        self.assertEqual(await self.plan({KIND: 1}), [(KIND, f"{PROVIDER}:{launched.id}")])
+        self.assertEqual(self.launches(), [("1", "on-demand")])
+
+    async def test_a_job_that_is_not_a_retry_still_takes_a_warm_instance(self):
+        warm = await self.two_warm(**{"1": False})
+        [(_, name)] = await self.plan({KIND: 1})
+        self.assertIn(self.fleet.by_job[1], warm)
+        self.assertEqual(name, f"{PROVIDER}:{self.fleet.by_job[1]}")
+        self.assertEqual(self.launches(), [])
+        self.assertTrue(any(event == "ec2_warm_handed" and fields["job"] == 1 for event, fields in self.logs))
+
+    async def test_in_a_mixed_queue_the_normal_job_takes_a_warm_instance_and_the_retry_launches_on_demand(self):
+        warm = await self.two_warm(**{"1": True, "2": False})  # the retry is the oldest job
+        [(_, name)] = await self.plan({KIND: 2})
+        handed = self.fleet.by_job[2]
+        self.assertIn(handed, warm)
+        self.assertEqual(name, f"{PROVIDER}:{handed}")
+        self.assertEqual(self.launches(), [("1", "on-demand")])
+        self.assertEqual(self.fleet.instances[self.fleet.by_job[1]].market, "on-demand")
+        self.assertEqual({i.id for i in self.fleet.idle(KIND)}, warm - {handed})  # the other one stays idle
+
+    async def test_a_subclass_whose_market_for_picks_spot_for_a_retry_gives_it_a_warm_instance(self):
+        class SpotRetries(provider.Ec2SpotFleet):
+            def market_for(self, job):
+                return provider.SPOT
+
+        warm = await self.two_warm(cls=SpotRetries, **{"1": True})
+        self.assertEqual(await self.plan({KIND: 1}), [(KIND, f"{PROVIDER}:{self.fleet.by_job[1]}")])
+        self.assertIn(self.fleet.by_job[1], warm)
+        self.assertEqual(self.launches(), [])
+
     async def test_min_idle_and_max_idle_s_are_checked(self):
         for extra in ({"min_idle": -1}, {"min_idle": 3}, {"min_idle": True}, {"min_idle": 1, "max_idle_s": 0}):
             with self.subTest(extra), self.assertRaises(provider.SettingsError) as caught:

@@ -699,11 +699,13 @@ class Ec2SpotFleet:
         """Give up to `wanted` of the class's idle warm instances to its queued jobs, oldest job first, those that
         have said hello first. Each goes to one job GitHub has confirmed, and then serves it as a launch for it
         would; a job not confirmed yet is read back first (start_confirm), and keeps a warm instance meanwhile. With
-        no job view (jobs is None) they go to the demand as it is. How many slots that covers."""
+        no job view (jobs is None) they go to the demand as it is. A job only takes a warm instance launched in the
+        market market_for(job) picks: a reclaim retry (on-demand by default) is skipped, stays unserved and gets
+        plan()'s launch in its own market. How many slots that covers."""
         warm = sorted(self.idle(class_), key=lambda i: (i.hello_at is None, i.launched_at))
         if not warm or wanted <= 0:
             return 0
-        if jobs is None:
+        if jobs is None:  # no job to ask market_for about: the demand takes them as it is
             for instance in warm[:wanted]:
                 self.hand(instance, creates)
                 self.counters["warm_handed"] += 1
@@ -712,11 +714,16 @@ class Ec2SpotFleet:
         for job in self.unserved(queued):
             if covered >= wanted or not warm:
                 break
+            market = self.market_for(job)
+            matching = [i for i in warm if i.market == market]
+            if not matching:
+                continue
             if self.needs_confirm(job):
                 self.start_confirm(job, class_)
-                warm.pop()  # kept for the job until GitHub answers
+                warm.remove(matching[-1])  # kept for the job until GitHub answers
             else:
-                instance = warm.pop(0)
+                instance = matching[0]
+                warm.remove(instance)
                 self.hand(instance, creates, job)
                 self.counters["warm_handed"] += 1
                 self.log("warm_handed", instance=instance.id, kind=class_, job=job.id,
