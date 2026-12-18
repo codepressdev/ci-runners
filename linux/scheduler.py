@@ -260,6 +260,14 @@ def summarize(records):
 # ---------------------------------------------------------------- configuration
 
 
+DEFAULT_WORK_FOLDER = "_work"  # the runner's work folder under its own directory, as every JIT config had it
+# Config.work_folder: a relative path without a `..` part, or an absolute path, that is neither the runner's own
+# directory (".") nor the root ("/"); no control characters, no leading or trailing space. config.schema.json's
+# scheduler.work_folder pattern is this one.
+WORK_FOLDER = re.compile(
+    r"^(?!/*(?:\.(?:/+|$))*$)(?!\s)(?!(?:.*/)?\.\.(?:/|$))[^\x00-\x1f\x7f]*[^\s\x00-\x1f\x7f]$")
+
+
 @dataclasses.dataclass
 class Config:
     repo: str
@@ -340,6 +348,14 @@ class Config:
     poll_scan_cap: int = 30
     poll_rate_floor: int = 2000
     poll_workflows: list = dataclasses.field(default_factory=list)
+    # The Actions runner's work folder, sent as `work_folder` in every JIT config this scheduler mints: a relative
+    # name under the runner's own directory (the default `_work`, as every deployment had before the setting) or an
+    # absolute path, which the runner uses as given (it resolves Path.Combine(<runner dir>, work_folder)). A path
+    # that must match another runner pool's (build output that bakes in the absolute workspace path, replayed from a
+    # shared cache) is set here. The runner creates the folder as the job user when a job starts, so that user must
+    # be able to create it. Refused at load (`invalid_work_folder`): anything but such a name or path (empty, a `..`
+    # part, the runner directory itself (`.`), the root, control characters, surrounding spaces).
+    work_folder: str = DEFAULT_WORK_FOLDER
     # Polling mode only (no `webhook`): every queued_poll_s, every configured repository's queued, running and held
     # runs are listed and all of their jobs read (ETag-conditional: an unchanged answer is a 304, which GitHub does not
     # count), so a queued job of any workflow is seen within one interval. README, "Without a public webhook URL",
@@ -593,6 +609,10 @@ def load_config(path, env=None, root=None, importer=None):
             or any(not isinstance(name, str) or not name.strip() for name in cfg.poll_workflows)):
         raise ValueError("invalid_poll_workflows: scheduler.poll_workflows must be a list of workflow file names "
                          "(under .github/workflows), for example [\"ci.yml\"]")
+    if not isinstance(cfg.work_folder, str) or not WORK_FOLDER.fullmatch(cfg.work_folder):
+        raise ValueError("invalid_work_folder: scheduler.work_folder must be a folder name under the runner's directory "
+                         "without `..` (default \"_work\") or an absolute path such as \"/home/runner/_work\", "
+                         f"not {cfg.work_folder!r}")
     dynamic_admission.validate_settings(cfg.dynamic_admission)
     cfg.router = placement.validate_config(raw.get("router", {}))
     return cfg
@@ -1129,6 +1149,8 @@ class RateLimit:
 class GitHub:
     """Blocking REST client authenticated as the App installation."""
 
+    work_folder = DEFAULT_WORK_FOLDER  # every mint's `work_folder`; __init__ sets Config.work_folder
+
     def __init__(self, cfg, opener=urllib.request.urlopen, now=time.time, sleep=time.sleep):
         self.repo, self.opener, self.now, self.sleep = cfg.repo, opener, now, sleep
         # When GitHub takes requests again after its last rate-limit answer (epoch seconds; None: never limited). One
@@ -1146,6 +1168,7 @@ class GitHub:
         self.attempts, self.retry_s = max(1, cfg.github_attempts), cfg.github_retry_s
         self.runs_per_page = cfg.runs_per_page
         self.classes = cfg.classes
+        self.work_folder = cfg.work_folder
         self.memo = {}  # path -> (ETag, parsed body, last used)
         self.rate_remaining = None  # from the last response that said
         # {"last": {"status", "path", "detail", "at"}}: the last request that failed, for the scheduler_stall line.
@@ -1284,7 +1307,7 @@ class GitHub:
                 "name": name,
                 "runner_group_id": 1,
                 "labels": self.classes.labels(kind) + list(extra_labels),
-                "work_folder": "_work",
+                "work_folder": self.work_folder,
             },
         )
         return reply["encoded_jit_config"], reply["runner"]["id"]

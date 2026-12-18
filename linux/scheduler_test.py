@@ -4720,6 +4720,42 @@ class GitHubClientTests(unittest.TestCase):
             ],
         )
 
+    def test_a_configured_absolute_work_folder_is_what_the_mint_asks_for(self):
+        github, sent = self.client([{"encoded_jit_config": "ENC", "runner": {"id": 42}}],
+                                   work_folder="/home/runner/_work")
+        self.assertEqual(github.mint("fc-ci-abc", "medium"), ("ENC", 42))
+        [(_method, path, body)] = sent
+        self.assertEqual((path, body["work_folder"]),
+                         (f"/repos/{REPO}/actions/runners/generate-jitconfig", "/home/runner/_work"))
+
+    def load_work_folder(self, scheduler_section=None, env=None):
+        with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
+            path = Path(tmp) / "config.json"
+            raw = {"repositories": [REPO], "github_app": {}}
+            if scheduler_section is not None:
+                raw["scheduler"] = scheduler_section
+            path.write_text(json.dumps(raw))
+            return scheduler.load_config(path, env=env or {}, root=tmp).work_folder
+
+    def test_the_work_folder_defaults_to_the_runners_own_work_folder(self):
+        self.assertEqual(scheduler.Config(repo=REPO, app={}, secret_path=None, root=Path(".")).work_folder, "_work")
+        self.assertEqual(self.load_work_folder(), "_work")
+        self.assertEqual(self.load_work_folder({}), "_work")
+
+    def test_a_relative_name_or_an_absolute_path_loads_as_given(self):
+        for value in ("_work", "work/jobs", "/home/runner/_work", "/srv/ci/work/"):
+            with self.subTest(value=value):
+                self.assertEqual(self.load_work_folder({"work_folder": value}), value)
+        self.assertEqual(self.load_work_folder(env={"SCHED_WORK_FOLDER": "/home/runner/_work"}), "/home/runner/_work")
+
+    def test_a_work_folder_outside_the_rules_is_refused_at_load(self):
+        for value in ("../x", "", " ", "work/../../x", "a/..", "/home/../x", ".", "./", "/", " _work", "_work ",
+                      "a\nb", None, 3, ["_work"]):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "^invalid_work_folder:"):
+                self.load_work_folder({"work_folder": value})
+        with self.assertRaisesRegex(ValueError, "^invalid_work_folder:"):
+            self.load_work_folder(env={"SCHED_WORK_FOLDER": "../x"})
+
     def test_a_fast_runner_is_registered_with_the_fast_label_and_never_the_small_one(self):
         github, sent = self.client([{"encoded_jit_config": "ENC", "runner": {"id": 7}}])
         self.assertEqual(github.mint("fc-ci-abc", "fast"), ("ENC", 7))

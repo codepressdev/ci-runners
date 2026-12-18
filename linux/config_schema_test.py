@@ -211,6 +211,14 @@ class RefusalTest(unittest.TestCase):
         found = self.refused(lambda d: d["scheduler"].update(poll_workflows=["ci"]))
         self.assertNames(found, "scheduler.poll_workflows[0]", "must match")
 
+    def test_a_work_folder_the_scheduler_refuses(self):
+        self.assertEqual(SCHEMA["properties"]["scheduler"]["properties"]["work_folder"]["pattern"],
+                         scheduler.WORK_FOLDER.pattern)  # one rule: the schema says what load_config refuses
+        self.assertEqual(self.refused(lambda d: d["scheduler"].update(work_folder="/home/runner/_work")), [])
+        for value in ("../x", ""):
+            found = self.refused(lambda d: d["scheduler"].update(work_folder=value))
+            self.assertNames(found, "scheduler.work_folder", "must match")
+
     def test_an_owner_id_without_a_repository_id(self):
         found = self.refused(lambda d: d.update(repositories=[{"repository": "acme/widgets",
                                                                "repository_owner_id": 1002}]))

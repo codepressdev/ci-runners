@@ -405,6 +405,12 @@ Limits:
 - The payload travels in the user data, which EC2 caps at 16 KiB. After compression, the minimal profile uses about 9 KiB of it. The plan refuses a profile whose inputs do not fit before it launches anything. A profile with large inputs (a whole repository's lockfile) can download them from its `bake.sh` instead.
 - No sharing across accounts and no scheduled rebuilds: run it again for a new image.
 
+### The runner's work folder
+
+Every runner config the scheduler mints carries the Actions runner's work folder, `scheduler.work_folder` in `config.json`. The default is `_work`, under `--runner-dir` (`/opt/actions-runner/_work`). Set it to an absolute path when this pool's workspace must be at the same path as another runner pool's, for example `/home/runner/_work`. Build tools such as a generated database client or a bundler write the absolute workspace path into their output, and a shared remote build cache whose hash ignores the path replays that output on every machine. On a machine where the path does not exist, the job fails.
+
+The runner makes the folder when a job starts, as the job user, so that user must be able to create it. A path under the job user's home (`/home/<--job-user>`, which `ami-setup.sh` creates with `useradd --create-home`) needs nothing more. A path elsewhere needs its parent made writable for the job user in the profile's `bake.sh`. The agent creates no folder. A relative value without `..`, or an absolute path, is accepted; anything else refuses the scheduler's start with `invalid_work_folder`. The setting applies to every class, local Firecracker classes included, where the guest's RAM scratch drive is mounted only on `/opt/runner/_work`.
+
 ### IAM for the image builder
 
 The credentials that run `build_ami.py` (an operator's, or a CI job's role) need these actions. The controller's role does not.

@@ -864,6 +864,12 @@
             "pattern": "^[A-Za-z0-9_.-]+\\.ya?ml$"
           }
         },
+        "work_folder": {
+          "description": "Optional. The Actions runner's work folder in every JIT config: a name under the runner's directory without '..' (default _work) or an absolute path, which the job user must be able to create.",
+          "type": "string",
+          "default": "_work",
+          "pattern": "^(?!/*(?:\\.(?:/+|$))*$)(?!\\s)(?!(?:.*/)?\\.\\.(?:/|$))[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f]$"
+        },
         "queued_poll_s": {
           "description": "Polling mode: seconds between reads of every repository's queued jobs.",
           "type": "number",

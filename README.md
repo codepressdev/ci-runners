@@ -73,6 +73,7 @@ Everything the runtime needs to know about a deployment is in its `config.json` 
 | `uplink_watch`                   | `install.sh` does not install the uplink watch. With the section and no `iface`, the watch uses the default route's interface.                                                                                      |
 | `install`                        | No sudoers drop-in, and the polkit rule lets the CI user start, stop and restart the four host cache units only.                                                                                                    |
 | `scheduler.poll_workflows`       | Optional. The demand poll learns each workflow once a run of it holds a server job; polling mode reads every workflow anyway.                                                                                       |
+| `scheduler.work_folder`          | Runners work in `_work` under their directory. An absolute path (`/home/runner/_work`) is used as given; `..` is refused (`invalid_work_folder`). See docs/ec2-spot.md, The runner's work folder.                   |
 
 The off-host route guard (`route_guard.py offhost-probe` and `offhost-unset`) runs on a hosted runner without the server's config, so it takes `--config` with a copy that lists at least `repositories`, `public_url` and `route_guard.route_variables`. Without `--config` it fails with a named error and exit status 2, and it never reports the server stale or unsets a route.
 
