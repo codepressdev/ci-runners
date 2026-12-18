@@ -69,7 +69,7 @@ The image's toolchain comes from a profile: a directory with `profile.json` and 
    "name": "widgets",
    "toolchains": {
      "apt": ["jq", "zip"],
-     "node": { "version": "26.12.1", "sha256": "6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd" },
+     "node": { "version": "26.15.1", "sha256": "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae" },
      "pnpm": false,
      "docker": true
    },

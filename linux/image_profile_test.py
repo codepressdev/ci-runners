@@ -462,7 +462,7 @@ class StagingTests(Scratch):
         self.assertIn("terminal-rust-base.tar.gz", sources)
 
 
-DOCKER_AND_PNPM = {"name": "widgets", "toolchains": {"apt": [], "node": {"version": "26.12.1", "sha256": "0" * 64}, "pnpm": True, "docker": True},
+DOCKER_AND_PNPM = {"name": "widgets", "toolchains": {"apt": [], "node": {"version": "26.15.1", "sha256": "0" * 64}, "pnpm": True, "docker": True},
                    "readiness": {"docker": True, "pnpm": True, "kernel_release": "6\\.8\\.0-[0-9]+-generic"}}
 
 

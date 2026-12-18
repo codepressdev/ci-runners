@@ -181,7 +181,7 @@ class BuildAmiTests(BuildAmiCase):
                 self.assertEqual(subprocess.run(["bash", "-n"], input=text, text=True).returncode, 0)
 
     def test_a_bake_failure_terminates_the_builder_deletes_the_group_and_names_the_failure(self):
-        self.console_after(1, f"ami-setup: node 26.12.1 is not the system Node\nci-runners-ami {NONCE} failed bake 1\n")
+        self.console_after(1, f"ami-setup: node 26.15.1 is not the system Node\nci-runners-ami {NONCE} failed bake 1\n")
         # The builder's network interface outlives "terminated" for one try.
         self.ec2.fail_actions["DeleteSecurityGroup"] = [(400, "DependencyViolation")]
         code, out, err = self.main()

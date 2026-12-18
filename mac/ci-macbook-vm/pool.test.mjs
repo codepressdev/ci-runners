@@ -471,7 +471,7 @@ test("golden name tracks every pin; provisioning exports are quoted literals", (
   assert.equal(goldenName(PINS, "script", undefined), name);
   assert.match(
     provisionInput(PINS, "body"),
-    /^export PIN_NODE_VERSION='26\.12\.1'$/m,
+    /^export PIN_NODE_VERSION='26\.15\.1'$/m,
   );
   const hostile = structuredClone(PINS);
   hostile.guest.node.url = "https://x/$(id)";

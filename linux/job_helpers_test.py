@@ -86,11 +86,11 @@ class JobHelpersTests(unittest.TestCase):
         store, cache = self.tmp / "store", self.tmp / "cache"
         env = {"CI_SERVER_PNPM_STORE": str(store), "CI_SERVER_PNPM_CACHE": str(cache)}
         store.mkdir()
-        closure = lambda *args, **extra: self.run_helper("baked-pnpm-closure", "26.12.1", *args, **{**env, **extra})
+        closure = lambda *args, **extra: self.run_helper("baked-pnpm-closure", "26.15.1", *args, **{**env, **extra})
         self.assertNotEqual(closure().returncode, 0, "no store marker")
         (store / ".ci-baked.json").write_text("{}")
         self.assertNotEqual(closure().returncode, 0, "a fetch-only store is not the closure")
-        (store / ".ci-closure.json").write_text(json.dumps({"node": ["24.22.0", "26.12.1"]}))
+        (store / ".ci-closure.json").write_text(json.dumps({"node": ["24.22.0", "26.15.1"]}))
         self.assertNotEqual(closure().returncode, 0, "no cache dir")
         cache.mkdir()
         done = closure()
@@ -109,13 +109,13 @@ class JobHelpersTests(unittest.TestCase):
         marker = store / ".ci-closure.json"
         cases = (
             # (what the marker says, the Node a job asks for, served?)
-            ({"node": ["24.22.0"]}, "26.12.1", False),  # the image of a merge before the toolchain bake: Node 26 would rebuild
+            ({"node": ["24.22.0"]}, "26.15.1", False),  # the image of a merge before the toolchain bake: Node 26 would rebuild
             ({"node": ["24.22.0"]}, "24", True),  # setup-web-e2e names the major
             ({"node": ["24.22.0"]}, "24.22.0", True),
             ({"node": ["24.22.0"]}, "24.99.1", True),  # a different minor of a baked major hashes the same
-            ({"node": ["24.22.0", "26.12.1"]}, "26.12.1", True),
-            ({"node": ["24.22.0", "26.12.1"]}, "v26.12.1", True),
-            ({"node": ["24.22.0", "26.12.1"]}, "22", False),
+            ({"node": ["24.22.0", "26.15.1"]}, "26.15.1", True),
+            ({"node": ["24.22.0", "26.15.1"]}, "v26.15.1", True),
+            ({"node": ["24.22.0", "26.15.1"]}, "22", False),
             ({"node": ["260.1.0"]}, "26", False),  # a major is compared whole, not as a prefix
             ({"node": []}, "24", False),
             ({}, "24", False),  # a marker without a node list
