@@ -169,7 +169,7 @@ IMAGE_FILES = ("rootfs.ext4", "vmlinux", "manifest.json")
 IMAGE_OPTIONAL_FILES = ("initrd",)
 HASH_CHUNK = 8 * 1024 * 1024
 API_SOCKET = (
-    "api.sock"  # the restored VMM's API socket, relative to its working directory
+    "api.sock"  # the VMM's API socket, relative to its working directory
 )
 TAP_PREFIX = "fcdt"
 TAP_ALIAS = NAMES.fcd_tag
@@ -433,7 +433,7 @@ class Config:
         default_factory=lambda: {"medium": 3.0}
     )
     cache_giveback_drop_interval_s: float = 30.0
-    cache_giveback_classes: str = "small,medium,large"
+    cache_giveback_classes: str = "small,medium-lite,medium-4c,medium,large"
     # Per-class VM shape overrides, `medium=6x16` (parse_class_shapes); empty: every class has its CLASSES shape. A cold
     # boot gets the configured shape; a restore gets its snapshot's, which must be the configured shape to be staged, and
     # the configured or the default shape to serve from start (Config.serving_shapes).
@@ -3866,6 +3866,7 @@ class SystemHost:
                 )
             )
             os.chmod(vm.config, 0o444)
+            (vm.dir / API_SOCKET).unlink(missing_ok=True)
         step = asyncio.ensure_future(self.run(self.systemd_run_argv(vm), timeout=60))
         self._track(vm, step)
         await asyncio.shield(step)
@@ -3928,9 +3929,10 @@ class SystemHost:
             c.firecracker,
             "--id",
             vm.id,
-            # A restore is driven through the API socket; a cold boot is its config file.
+            # Both cold boots and restores expose the API socket (for balloon stats and ops);
+            # a cold boot also loads its initial configuration from its config file.
             *(
-                ["--no-api", "--config-file", str(vm.config)]
+                ["--api-sock", API_SOCKET, "--config-file", str(vm.config)]
                 if vm.snapshot is None
                 else ["--api-sock", API_SOCKET]
             ),
@@ -4024,7 +4026,7 @@ class SystemHost:
         except ValueError:
             return {}
 
-    async def guest_memory(self, vm):
+    async def guest_memory(self, vm, timeout=1.0):
         """What the guest says its memory holds, from the balloon device's last statistics report (the
         guest driver sends one every BALLOON["stats_polling_interval_s"]): the part its processes and
         kernel hold (`anon_bytes`, total - free - disk caches) against the part its page cache holds
@@ -4035,7 +4037,7 @@ class SystemHost:
         ).exists():  # _api would wait for a socket that is not coming
             return None
         try:
-            reply = await self._api(vm, "GET", "/balloon/statistics", None, 1.0)
+            reply = await self._api(vm, "GET", "/balloon/statistics", None, timeout)
             total, free, cache, available = (
                 int(reply[key])
                 for key in (

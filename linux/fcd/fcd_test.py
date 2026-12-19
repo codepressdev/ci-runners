@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -1239,7 +1240,11 @@ class SystemHostTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "--unit=fcd-vm-" + vm.id + ".service", self.host.systemd_run_argv(vm)
         )
-        self.assertIn("--no-api", argv)
+        self.assertNotIn("--no-api", argv)
+        self.assertEqual(
+            argv[argv.index("--id") + 2 :],
+            ["--api-sock", "api.sock", "--config-file", str(vms["large"].config)],
+        )
 
     def test_vm_config_matches_the_current_image_contract(self):
         vm = self.vm()
@@ -2777,7 +2782,34 @@ class RestoreVmmTest(RestoreHostCase):
         self.assertNotIn("--config-file", argv)
         self.assertIn("--property=WorkingDirectory=" + str(restored.dir), argv)
         cold_argv = self.host.systemd_run_argv(cold)
-        self.assertEqual(cold_argv[-3:-1], ["--no-api", "--config-file"])
+        self.assertNotIn("--no-api", cold_argv)
+        self.assertEqual(
+            cold_argv[cold_argv.index("--id") + 2 :],
+            ["--api-sock", "api.sock", "--config-file", str(cold.config)],
+        )
+
+    async def test_start_unlinks_stale_api_socket_before_cold_boot_spawn(self):
+        cold = self.vm(klass="medium-4c")
+        cold.dir.mkdir()
+        stale = cold.dir / fcd.API_SOCKET
+        stale.write_text("stale")
+        seen = {}
+
+        async def fake_run(argv, timeout=None):
+            seen["argv"] = argv
+            seen["stale_present_at_spawn"] = stale.exists()
+            seen["config_present_at_spawn"] = cold.config.exists()
+            return b""
+
+        self.host.run = fake_run
+        self.host._main_pid = lambda v: 4242
+        await self.host.start(cold)
+        self.assertFalse(seen["stale_present_at_spawn"])
+        self.assertTrue(seen["config_present_at_spawn"])
+        self.assertEqual(
+            seen["argv"][seen["argv"].index("--id") + 2 :],
+            ["--api-sock", "api.sock", "--config-file", str(cold.config)],
+        )
 
     async def test_start_writes_no_boot_config_for_a_restore(self):
         vm = self.vm(snapshot=a_snapshot())
@@ -2896,6 +2928,45 @@ class GuestMemoryTest(RestoreHostCase):
         other = self.vm(index=1, snapshot=a_snapshot(root=str(self.snapshots)))
         other.dir.mkdir()  # the directory, but the VMM never made a socket
         self.assertIsNone(await self.host.guest_memory(other))
+
+    async def test_a_cold_boot_vm_reports_balloon_memory_and_handles_missing_or_refused_socket(
+        self,
+    ):
+        for klass in ("medium-lite", "medium-4c"):
+            with self.subTest(klass=klass):
+                cold = self.vm(klass=klass, index=1)
+                self.assertIsNone(cold.snapshot)
+                cold.dir.mkdir(exist_ok=True)
+                # Missing api.sock (e.g. Firecracker exited before creating it): returns None.
+                self.assertIsNone(await self.host.guest_memory(cold))
+                # Live api.sock on cold-boot VM: returns parsed balloon statistics.
+                api = FakeFirecrackerApi(cold.dir / fcd.API_SOCKET)
+                api.status = b"200 "
+                api.reply = json.dumps(self.STATISTICS).encode()
+                await api.start()
+                try:
+                    self.assertEqual(
+                        await self.host.guest_memory(cold),
+                        {
+                            "total_bytes": 16770224128,
+                            "anon_bytes": 16770224128 - 10851901440 - 3386011648,
+                            "cache_bytes": 3386011648,
+                            "available_bytes": 14315683840,
+                        },
+                    )
+                    self.assertEqual(
+                        api.requests, [("GET /balloon/statistics HTTP/1.1", None)]
+                    )
+                finally:
+                    await api.close()
+                # Stale api.sock refusing connections (VMM exited early): returns None without raising.
+                (cold.dir / fcd.API_SOCKET).unlink(missing_ok=True)
+                dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                dead.bind(str(cold.dir / fcd.API_SOCKET))
+                dead.close()
+                self.assertTrue((cold.dir / fcd.API_SOCKET).exists())
+                self.assertIsNone(await self.host.guest_memory(cold, timeout=0.05))
+                (cold.dir / fcd.API_SOCKET).unlink(missing_ok=True)
 
 
 class SnapshotLoadTest(RestoreHostCase):

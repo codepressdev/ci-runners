@@ -36,10 +36,13 @@ class ConfigTest(unittest.TestCase):
 
     def test_the_mode_its_settings_and_the_classes_are_configurable(self):
         cfg = fcd.Config()
-        self.assertEqual((cfg.cache_giveback_mode, cfg.cache_classes), ("cap", {"small", "medium", "large"}))
+        self.assertEqual(
+            (cfg.cache_giveback_mode, cfg.cache_classes),
+            ("cap", {"small", "medium-lite", "medium-4c", "medium", "large"}),
+        )
         self.assertEqual(cfg.cache_giveback_cap_headroom_gib_by_class, {"medium": 3.0})
         self.assertEqual(cfg.cache_giveback_fields(), {"mode": "cap", "interval_s": 2.0, "headroom_bytes": 3 * GIB // 2})
-        for klass, gib in (("small", 1.5), ("medium", 3.0), ("large", 1.5)):
+        for klass, gib in (("small", 1.5), ("medium-lite", 1.5), ("medium-4c", 1.5), ("medium", 3.0), ("large", 1.5)):
             self.assertEqual(cfg.cache_giveback_fields(klass)["headroom_bytes"], int(gib * GIB))
         env = {"FCD_CACHE_GIVEBACK": "1", "FCD_CACHE_GIVEBACK_MODE": "drop", "FCD_CACHE_GIVEBACK_DROP_INTERVAL_S": "0.5",
                "FCD_CACHE_GIVEBACK_CLASSES": "medium, large"}
@@ -143,6 +146,21 @@ class GuestCallTest(base.VsockCase):
         (request,) = self.cache_op()
         self.assertEqual({k: v for k, v in request.items() if k not in ("v", "id", "request_id", "op")},
                          {"mode": "drop", "interval_s": 30.0})
+
+    async def test_cold_boot_medium_classes_receive_cache_giveback_by_default(self):
+        slots = fcd.build_slots(self.host.cfg)
+        for index, klass in enumerate(("medium-lite", "medium-4c")):
+            vm = fcd.VM(self.host.cfg, klass, slots[index], 0.0)
+            vm.vsock = self.vm.vsock
+            await self.host.probe(vm, 2)
+            request = self.cache_op()[-1]
+            self.assertEqual(request["id"], vm.id)
+            self.assertEqual(
+                {k: v for k, v in request.items() if k not in ("v", "id", "request_id", "op")},
+                {"mode": "cap", "interval_s": 2.0, "headroom_bytes": 3 * GIB // 2},
+            )
+            self.assertEqual((vm.cache_state, vm.cache_done), ("on", True))
+        self.assertEqual(self.ops(), ["cache_giveback", "ready"] * 2)
 
     async def test_a_class_that_is_not_listed_is_told_nothing_so_it_runs_exactly_as_before(self):
         self.host.cfg.cache_giveback_classes = "medium"
