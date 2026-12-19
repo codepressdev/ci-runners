@@ -322,7 +322,7 @@ class SchedulerRouterTests(SchedulerCase):
         self.assertEqual((answer["pool_speed"]["degraded"], answer["pool_speed"]["basis"]), (True, "no_samples"))
         saved = json.loads(self.sched.state_path.read_text())["router"]
         self.assertEqual(saved, self.sched.router.dump())
-        event = json.loads(output.getvalue())
+        [event] = [logged for logged in json_events(output.getvalue()) if logged.get("event") == "router_decision"]
         self.assertEqual(event["event"], "router_decision")
         self.assertEqual(event["counts"]["medium"], 10)
         self.assertEqual(event["answer"], answer)
