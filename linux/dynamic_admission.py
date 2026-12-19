@@ -14,9 +14,9 @@ GIB = 1024 ** 3
 RESOURCES = ("memory_gib", "cpu_cores", "disk_write_bps", "scratch_gib")
 # Forecast sources backed by history (anything else has no p50/p90).
 FORECAST_SOURCES = ("job", "class", "job_other_shape", "class_other_shape", "job_other_class")
-# A pending VM whose forecast is unknown (no history for its job or class in any class or shape) is
-# charged its shape's ceiling instead (shape_ceiling_demand), marked with this source. It is not in
-# FORECAST_SOURCES: it is not history, so it never becomes a VM's accepted reservation demand.
+# A VM, pending or candidate, whose forecast has no history (none for its job or class in any class
+# or shape) is charged its shape's ceiling instead (shape_ceiling_demand), marked with this source.
+# It is not in FORECAST_SOURCES: it is not history, so it never becomes a VM's accepted reservation demand.
 SHAPE_CEILING = "shape_ceiling"
 # How `pending` demand was charged: written into every decision so analysis can tell rows
 # made under this rule from older ones. Rows without the key are the ramp window (full p90
@@ -411,7 +411,18 @@ class Forecasts:
         source, other, history = fallback
         return source, history, other
 
-    def forecast(self, kind, job=None, shape=None):
+    def forecast(self, kind, job=None, shape=None, scratch_gib=None):
+        """p50/p90 demand of one VM of ``kind`` at ``shape`` running ``job``, from history.
+
+        Without min_samples at any fallback (a rare class whose rows the busy classes pushed
+        out of the window), a known shape is forecast at its ceiling (shape_ceiling_demand:
+        its vCPUs and memory, ``scratch_gib`` as its class is configured to fill, and
+        disk_write_ceiling), source SHAPE_CEILING. Unknown demand refused every create of the
+        class as unknown_forecast, and only a completed job of the class could end that:
+        large was refused until a large job completed, which it never could. Without a
+        disk-write ceiling (no cohort anywhere has min_samples) the source stays
+        insufficient_history; without a shape, unknown_shape.
+        """
         size = _shape(shape)
         result = {
             "p50": dict.fromkeys(RESOURCES), "p90": dict.fromkeys(RESOURCES),
@@ -422,6 +433,10 @@ class Forecasts:
         source, samples, other = self._cohort(kind, job, size)
         result["samples"] = len(samples)
         if source is None:
+            ceiling = shape_ceiling_demand(shape, scratch_gib, self.disk_write_ceiling())
+            if ceiling is not None and all(_number(ceiling[resource]) for resource in RESOURCES):
+                demand = {resource: ceiling[resource] for resource in RESOURCES}
+                result.update({"p50": demand, "p90": dict(demand), "source": SHAPE_CEILING})
             return result
         if other is not None:
             result["from_shape"] = {"vcpus": other[0], "memory_gib": other[1]}
@@ -461,8 +476,8 @@ class Forecasts:
     def disk_write_ceiling(self):
         """The highest p90 disk_write_bps of any cohort with min_samples (class or job), or None.
 
-        The disk bound shape_ceiling_demand charges a pending VM with an unknown forecast: a shape
-        caps CPU and memory but not disk writes. Whenever any candidate's forecast is known, some
+        The disk bound shape_ceiling_demand charges a VM (pending or candidate) without history: a
+        shape caps CPU and memory but not disk writes. Whenever any forecast comes from history, some
         cohort has min_samples, so this is known too.
         """
         cohorts = {}

@@ -2923,20 +2923,22 @@ class Scheduler:
                         and reservation.get("shape") == shape and reservation.get("demand") is not None):
                     demand = reservation.get("demand")
                 else:
-                    forecast = self.forecasts.forecast(kind, key, shape)
+                    scratch_gib = self.cfg.scratch_default_gib.get(kind) if self.vm_scratch(vm) is not None else 0.0
+                    forecast = self.forecasts.forecast(kind, key, shape, scratch_gib)
                     demand = forecast.get("p90")
                     source = forecast.get("source")
+                    if source == dynamic_admission.SHAPE_CEILING:
+                        demand = {**demand, "source": source}  # counted as pending_shape_ceiling in decide()
                     if not (isinstance(demand, dict) and all(dynamic_admission._number(demand.get(resource))
                                                              for resource in dynamic_admission.RESOURCES)):
-                        # No history for this job or class anywhere: charge the VM its shape's ceiling
-                        # (else its class's configured shape) instead of unknown demand, which refused
-                        # every class's create as unknown_forecast.
+                        # No history and no usable VM shape (forecast() already charges a known shape its
+                        # ceiling): charge its class's configured shape's ceiling instead of unknown demand,
+                        # which refused every class's create as unknown_forecast.
                         if disk_ceiling is ...:
                             disk_ceiling = self.forecasts.disk_write_ceiling()
                         ceiling = dynamic_admission.shape_ceiling_demand(
                             shape if dynamic_admission._shape(shape) else self.shapes.get(kind),
-                            self.cfg.scratch_default_gib.get(kind) if self.vm_scratch(vm) is not None else 0.0,
-                            disk_ceiling)
+                            scratch_gib, disk_ceiling)
                         if ceiling is not None:
                             demand, source = ceiling, dynamic_admission.SHAPE_CEILING
                     # Only create() establishes a requested-shape reservation. A later
@@ -2988,8 +2990,12 @@ class Scheduler:
         return queued[supply] if supply < len(queued) else None
 
     def candidate_forecast(self, kind, creates=()):
+        """The next FIFO job's forecast. Without history it is the class shape's ceiling (Forecasts.forecast),
+        with the scratch the class is configured to fill when its VMs get a scratch drive."""
         job = self.candidate_job(kind, creates)
-        return self.forecasts.forecast(kind, (job.workflow, job.name) if job else None, self.shapes.get(kind))
+        scratch_gib = self.cfg.scratch_default_gib.get(kind) if kind in self.scratch_classes else 0.0
+        return self.forecasts.forecast(kind, (job.workflow, job.name) if job else None, self.shapes.get(kind),
+                                       scratch_gib)
 
     @staticmethod
     def _shape_vcpus(shape):

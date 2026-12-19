@@ -825,8 +825,34 @@ class DynamicEnforcementTests(SchedulerCase):
         self.assertEqual((resized["source"], resized["from_shape"]), ("job_other_shape", SHAPE))
         self.assertEqual(resized["p90"]["memory_gib"], 4)
         self.sched.shapes["small"] = {"vcpus": 8, "memory_gib": 32}
+        # No history anywhere, so no disk-write ceiling: still unknown.
         self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
         self.assertEqual(self.sched.candidate_forecast("small")["source"], "insufficient_history")
+
+    async def test_a_large_job_without_large_history_is_judged_on_its_shape_ceiling(self):
+        # 2026-12-19 20:26Z: large had fallen out of the history window (medium had 339
+        # samples), so every large create was refused as unknown_forecast until a large job completed.
+        large = {"vcpus": 8, "memory_gib": 32}
+        for available, signal in ((150.0, "headroom"), (32 + 48 - 1.0, "available_memory")):
+            with self.subTest(available=available):
+                self.prepare(classes=("medium", "large"), warm={})
+                self.sched.forecasts = dynamic_admission.Forecasts(self.sched.cfg.dynamic_admission)
+                self.sched.forecasts.note(timeline())  # medium history only
+                self.sched.shapes["large"] = dict(large)
+                self.sched.scratch_classes = frozenset(("large",))
+                scratch = self.sched.cfg.scratch_default_gib["large"]
+                forecast = self.sched.candidate_forecast("large")
+                self.assertEqual((forecast["source"], forecast["samples"]), ("shape_ceiling", 0))
+                self.assertEqual(forecast["p90"], {"memory_gib": 32.0, "cpu_cores": 8.0, "scratch_gib": float(scratch),
+                                                   "disk_write_bps": self.sched.forecasts.disk_write_ceiling()})
+                self.sched.host_sample["mem_available_gib"] = available
+                self.queued("large", self.clock(), "e2e")
+                creates = self.capture_creates()
+                self.sched.plan(self.clock())
+                decision = self.sched.status()["admission"]["decision"]["dynamic"]["per_class"]["large"]
+                self.assertEqual((decision["signal"], decision["forecast"]["source"]), (signal, "shape_ceiling"))
+                self.assertNotIn("unknown_forecast", self.sched.last_decision["refused"])
+                self.assertEqual({kind for kind, _ in creates}, {"large"} if signal == "headroom" else set())
 
     async def test_resized_class_with_only_previous_shape_history_is_admitted(self):
         # Once: FCD_CLASS_SHAPES moved medium 4x16 -> 6x16 and every medium create was

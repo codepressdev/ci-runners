@@ -177,11 +177,16 @@ class ForecastTests(unittest.TestCase):
         history.note(timeline(memory=1))
         self.assertEqual(history.forecast("medium", ("CI", "tests"), SHAPE)["p90"]["memory_gib"], 1)
         resized = {"vcpus": 8, "memory_gib": 32}
-        # Another class's class history never stands in, at any shape; a missing shape is unknown.
-        for kind, job, shape in (("large", ("CI", "unseen"), SHAPE), ("large", None, resized),
-                                 ("medium", ("CI", "tests"), None)):
+        # Another class's class history never stands in, at any shape: the shape's ceiling does
+        # (see ShapeCeilingTests); a missing shape is unknown.
+        for kind, job, shape in (("large", ("CI", "unseen"), SHAPE), ("large", None, resized)):
             result = history.forecast(kind, job, shape)
-            self.assertTrue(all(value is None for value in result["p90"].values()))
+            self.assertEqual(result["source"], "shape_ceiling")
+            self.assertEqual((result["p90"]["cpu_cores"], result["p90"]["memory_gib"]),
+                             (shape["vcpus"], shape["memory_gib"]))
+        result = history.forecast("medium", ("CI", "tests"), None)
+        self.assertEqual(result["source"], "unknown_shape")
+        self.assertTrue(all(value is None for value in result["p90"].values()))
         # Only the same job's own history at min_samples does, for a class with none of its own
         # (see ShapeChangeFallbackTests.test_new_class_uses_the_same_jobs_history_from_another_class).
         for shape in (SHAPE, resized):
@@ -341,15 +346,18 @@ class ShapeChangeFallbackTests(unittest.TestCase):
         result = history.forecast("medium", ("CI", "unseen"), self.NEW)
         self.assertEqual((result["source"], result["from_shape"]), ("class_other_shape", recent))
 
-    def test_class_with_no_history_at_any_shape_stays_unknown_and_refused(self):
+    def test_class_with_no_history_at_any_shape_is_charged_its_shape_ceiling(self):
         history = self.history(20, kind="large")
         for shape in (self.NEW, SHAPE):
             result = history.forecast("medium", ("CI", "job-0"), shape)
-            self.assertEqual(result["source"], "insufficient_history")
-            self.assertTrue(all(value is None for value in result["p90"].values()))
-        # Too little history at the old shape is no history either.
+            self.assertEqual((result["source"], result["samples"]), ("shape_ceiling", 0))
+            self.assertNotIn(result["source"], FORECAST_SOURCES)
+            self.assertEqual(result["p90"]["memory_gib"], shape["memory_gib"])
+        # Too little history at the old shape is no history either; with no cohort at min_samples
+        # anywhere there is no disk-write ceiling, so the forecast stays unknown and refused.
         result = self.history(19).forecast("medium", ("CI", "job-0"), self.NEW)
         self.assertEqual((result["source"], result["samples"]), ("insufficient_history", 0))
+        self.assertTrue(all(value is None for value in result["p90"].values()))
         self.assertEqual(trained().decide("medium", result, snapshot(), [], 30)["signal"], "unknown_forecast")
 
     def test_new_class_uses_the_same_jobs_history_from_another_class(self):
@@ -369,9 +377,10 @@ class ShapeChangeFallbackTests(unittest.TestCase):
         for resource in ("disk_write_bps", "scratch_gib"):
             self.assertEqual(result["p90"][resource], before["p90"][resource])
         self.assertIsNotNone(history.expected_remaining("medium-lite", ("CI", "build"), lite, 2.0))
-        # Only the same job's history: another job, no job, or too few runs stay unknown.
+        # Only the same job's history: another job or no job is charged the shape's ceiling instead,
+        # and too few runs (so no disk-write ceiling either) stay unknown.
         for job in (("CI", "webkit"), None):
-            self.assertEqual(history.forecast("medium-lite", job, lite)["source"], "insufficient_history")
+            self.assertEqual(history.forecast("medium-lite", job, lite)["source"], "shape_ceiling")
         short = Forecasts({"min_samples": 4})
         for memory in (6, 10, 12):
             short.note(timeline(memory=memory, job_name="build", shape=dict(self.NEW)))
@@ -503,9 +512,68 @@ class ShapeCeilingTests(unittest.TestCase):
                          "unknown_forecast")
 
     def test_a_candidates_own_unknown_forecast_still_refuses_it(self):
+        # No history anywhere, so no disk-write ceiling: the candidate's forecast stays unknown.
         unknown = Forecasts({}).forecast("medium-lite", ("CI", "unseen"), self.LITE)
         self.assertEqual(trained().decide("medium-lite", unknown, snapshot(), [self.ceiling()], 30)["signal"],
                          "unknown_forecast")
+
+    # 2026-12-19 20:26Z: large had fallen out of the 2000-row window (medium had 339
+    # samples), so large was refused as unknown_forecast until a large job completed, which it never could.
+    LARGE = {"vcpus": 8, "memory_gib": 32}
+
+    def busy_medium(self):
+        history = Forecasts({"min_samples": 2})
+        for disk in (1000, 2000, 3000):
+            history.note(timeline(disk=disk))  # medium/tests: 10, 20, 30 B/s over 100 s
+        return history
+
+    def test_a_candidate_class_without_history_is_charged_its_shape_ceiling(self):
+        history = self.busy_medium()
+        result = history.forecast("large", ("CI", "e2e"), self.LARGE, 6.0)
+        ceiling = shape_ceiling_demand(self.LARGE, 6.0, history.disk_write_ceiling())
+        expected = {resource: ceiling[resource] for resource in ceiling if resource != "source"}
+        self.assertEqual((result["source"], result["samples"]), ("shape_ceiling", 0))
+        self.assertEqual(result["p90"], expected)
+        self.assertEqual(result["p50"], expected)
+        self.assertEqual(result["p90"], {"memory_gib": 32.0, "cpu_cores": 8.0, "disk_write_bps": 28.0, "scratch_gib": 6.0})
+        # Without the class's scratch (the three-argument form) its ceiling has no scratch.
+        self.assertEqual(history.forecast("large", ("CI", "e2e"), self.LARGE)["p90"]["scratch_gib"], 0.0)
+        decision = trained().decide("large", result, snapshot(), [], 30)
+        self.assertEqual((decision["signal"], decision["allowed"]), ("headroom", True))
+        self.assertEqual(decision["forecast"]["source"], "shape_ceiling")
+        # Charged in full: 32 + 6 GiB and the 48 GiB reserve need 86 GiB available.
+        self.assertEqual(decision["headroom"]["memory_gib"], 150 - 32 - 6 - 48)
+
+    def test_a_ceiling_candidate_without_the_memory_is_refused_on_memory(self):
+        result = self.busy_medium().forecast("large", ("CI", "e2e"), self.LARGE)
+        short = snapshot(mem_available_gib=32 + 48 - 0.5)
+        decision = trained().decide("large", result, short, [], 30)
+        self.assertEqual((decision["signal"], decision["allowed"]), ("available_memory", False))
+        self.assertEqual(decision["headroom"]["memory_gib"], -0.5)
+        self.assertEqual(trained().decide("large", result, snapshot(mem_available_gib=80.5), [], 30)["signal"],
+                         "headroom")
+
+    def test_a_candidate_without_a_shape_still_refuses_as_unknown_forecast(self):
+        result = self.busy_medium().forecast("large", ("CI", "e2e"), None, 6.0)
+        self.assertEqual(result["source"], "unknown_shape")
+        self.assertTrue(all(value is None for value in result["p90"].values()))
+        self.assertEqual(trained().decide("large", result, snapshot(), [], 30)["signal"], "unknown_forecast")
+
+    def test_a_class_with_min_samples_forecasts_exactly_as_before(self):
+        # The fixture of ForecastTests.test_distributions_and_runtime_rates_are_not_cohort_maxima_or_queue_rates:
+        # history answers, whatever scratch the caller passes for a ceiling.
+        history = Forecasts({"min_samples": 3})
+        for memory, cpu, disk, scratch in ((1, 100, 1000, 1), (2, 200, 2000, 2), (100, 300, 3000, 100)):
+            history.note(timeline(memory, cpu, disk, scratch))
+        for scratch in (None, 6.0):
+            for job, source in ((("CI", "tests"), "job"), (("CI", "unseen"), "class"), (None, "class")):
+                result = history.forecast("medium", job, SHAPE, scratch)
+                self.assertEqual((result["source"], result["samples"]), (source, 3))
+                self.assertEqual(result["p50"], {"memory_gib": 2, "cpu_cores": 2, "disk_write_bps": 20, "scratch_gib": 2})
+                self.assertAlmostEqual(result["p90"]["memory_gib"], 80.4)
+                self.assertAlmostEqual(result["p90"]["cpu_cores"], 2.8)
+                self.assertAlmostEqual(result["p90"]["disk_write_bps"], 28)
+                self.assertAlmostEqual(result["p90"]["scratch_gib"], 80.4)
 
 
 class PolicyTests(unittest.TestCase):
