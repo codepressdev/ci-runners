@@ -1,5 +1,6 @@
 """SIMULATED guest boundaries only; no KVM, Docker, systemd or registration."""
 import base64
+import errno
 import importlib.util
 import inspect
 import io
@@ -21,6 +22,8 @@ import urllib.error
 spec = importlib.util.spec_from_file_location("fc_guest", Path(__file__).with_name("firecracker_guest_agent.py"))
 agent = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(agent)
+# Never look at the surrounding CI job's diagnostic directory.
+agent._DIAG_ROOT = None
 ID, REQUEST = "a" * 32, "b" * 32
 CMDLINE = f"ci.fc_id={ID} ci.fc_ip=172.31.254.2/30 ci.fc_gateway=172.31.254.1 ci.fc_dns=1.1.1.1,9.9.9.9 ci.fc_job_seconds=1200"
 JIT = base64.b64encode(b"SIMULATED_JIT_CONFIGURATION_ONLY").decode()
@@ -363,6 +366,361 @@ class SIMULATEDStartRunnerTests(unittest.TestCase):
         (proc / "32/exe").symlink_to("/usr/bin/python3.12")
         self.assertEqual(self.guest.runner_comms(), ["Runner.Listener", "Runner.Worker"])
 
+    # Synthetic v2.338.2 lines. The formatter pads ERR and writes whole UTC seconds.
+    # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Common/HostTraceListener.cs#L112-L138
+    # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Common/JobServerQueue.cs#L187-L228
+    # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Worker/JobRunner.cs#L325-L445
+    # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Listener/JobDispatcher.cs#L543-L548
+    epoch = 1_704_067_200  # 2024-01-01 00:00:00Z
+    guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    finished = f"INFO JobDispatcher] Worker finished for job {guid}. Code: 100"
+    stopped = "INFO JobServerQueue] All queue process task stopped."
+
+    def diag(self, second, message):
+        return f"[2024-01-01 00:00:{second:02d}Z {message}\n"
+
+    def phase_fixture(self):
+        self.assertNotIn("phases", self.start())
+        self.guest.background = lambda read: read()  # complete each optional read before the reply
+        os.utime(self.guest.intent_path, (self.epoch, self.epoch))
+        directory = self.root / "opt/runner/_diag"
+        directory.mkdir(parents=True)
+        self.worker = directory / "Worker_20240101-000001-utc.log"
+        self.listener = directory / "Runner_20240101-000000-utc.log"
+        for p in (patch.object(agent, "_DIAG_ROOT", self.root),
+                  patch.object(agent.time, "time", return_value=self.epoch + 50)):
+            p.start()
+            self.addCleanup(p.stop)
+        if sys.platform == "linux":
+            # Some test scratch volumes (e.g. tmpfs) lack RWF_NOWAIT. Exercise
+            # the real flag where supported, with an ordinary read only in that fixture otherwise.
+            with self.guest.intent_path.open("rb") as source:
+                try:
+                    os.preadv(source.fileno(), [bytearray(1)], 0, os.RWF_NOWAIT)
+                except OSError as error:
+                    if error.errno != errno.EOPNOTSUPP:
+                        raise
+                    p = patch.object(agent.os, "RWF_NOWAIT", 0)
+                    p.start()
+                    self.addCleanup(p.stop)
+        else:
+            # Stand in for Linux's openat2, O_PATH, procfs fd reopen and RWF_NOWAIT
+            # on development machines. Linux exercises those calls directly.
+            def open_beneath(parent, name, flags):
+                fd = os.dup(parent)
+                try:
+                    for component in name.split("/"):
+                        next_fd = os.open(component, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                        os.close(fd)
+                        fd = next_fd
+                    return os.dup(fd)
+                finally:
+                    os.close(fd)
+
+            local_os = SimpleNamespace(**vars(os))
+            local_os.O_PATH = os.O_RDONLY
+            local_os.RWF_NOWAIT = 0
+            local_os.open = lambda path, flags: (os.dup(int(path.split("/")[-1]))
+                                                 if str(path).startswith("/proc/self/fd/") else os.open(path, flags))
+            for p in (patch.object(agent, "_diag_open", open_beneath), patch.object(agent, "os", local_os)):
+                p.start()
+                self.addCleanup(p.stop)
+        return directory
+
+    def poll(self):
+        reply = agent.handle_frame(json.dumps(self.request("status", runner_phases=True)).encode() + b"\n", self.guest)
+        self.assertTrue(reply["ok"])
+        return reply["result"]
+
+    def test_only_explicit_status_opt_in_can_start_a_read_or_return_a_cached_trace(self):
+        self.phase_fixture()
+        self.worker.write_text(self.diag(3, self.stopped))
+        plain = self.request("status")
+        for previously_sampled in (False, True):
+            if previously_sampled:
+                self.assertIn("phases", self.poll())
+            with patch.object(self.guest, "background") as schedule, \
+                    patch.object(self.guest, "_read_runner_phases") as read, \
+                    patch.object(Path, "lstat", side_effect=AssertionError) as metadata:
+                for fields in ({}, *({"runner_phases": x} for x in (False, 0, 1, "true", None, [], {}))):
+                    result = self.guest.dispatch({**plain, **fields})
+                    self.assertEqual(result["state"], "running")
+                    self.assertNotIn("phases", result)
+                schedule.assert_not_called()
+                read.assert_not_called()
+                metadata.assert_not_called()
+        for op in ("ready", "start_runner", "launch"):
+            with self.assertRaisesRegex(agent.GuestError, "unknown_request_fields"):
+                self.guest.dispatch(self.request(op, runner_phases=True))
+
+    def test_status_only_collects_cumulative_queue_and_completion_markers(self):
+        directory = self.phase_fixture()
+        self.assertNotIn("phases", self.poll())
+        rows = [
+            (2, "INFO JobRunner] Shutting down the job server queue.", "queue_shutdown"),
+            (2, "INFO JobServerQueue] Fire signal to shutdown all queues.", "queue_signal"),
+            (4, self.stopped, "background_stopped"),
+            (4, "VERB JobServerQueue] Draining web console line queue.", "console_draining"),
+            (4, "INFO JobServerQueue] Web console line queue drained.", "console_drained"),
+            (4, "VERB JobServerQueue] Draining file upload queue.", "files_draining"),
+            (9, "INFO JobServerQueue] File upload queue drained.", "files_drained"),
+            (9, "VERB JobServerQueue] Draining results upload queue.", "results_draining"),
+            (10, "INFO JobServerQueue] Results upload queue drained.", "results_drained"),
+            (10, "VERB JobServerQueue] Draining timeline update queue.", "timeline_draining"),
+            (11, "INFO JobServerQueue] Timeline update queue drained.", "timeline_drained"),
+            (11, "INFO JobServerQueue] All queue process tasks have been stopped, and all queues are drained.",
+             "queues_drained"),
+        ]
+        self.worker.write_text("".join(self.diag(t, line) for t, line, _ in rows))
+        expected = [[name, (self.epoch + t) * 1000] for t, _, name in rows]
+        self.assertEqual(self.poll()["phases"], expected)
+        self.assertEqual(self.poll()["phases"], expected)
+        self.worker.unlink()
+        rotated = directory / "Worker_20240101-000011-utc.log"
+        error = f"ERR  JobRunner] Catch exception while attempting to complete job {self.guid}, job request 4."
+        rotated.write_text(self.diag(11, "INFO JobRunner] Raising job completed against run service")
+                           + self.diag(12, error) + self.diag(17, error))
+        expected.extend([[name, (self.epoch + t) * 1000] for name, t in
+                         (("completion_attempt", 11), ("completion_error", 12), ("completion_error", 17))])
+        self.listener.write_text(self.diag(17, self.finished).rstrip("\n"))
+        self.assertEqual(self.poll()["phases"], expected)
+        rotated.write_bytes(b"")  # truncation retains observations, including across a missed write
+        with self.listener.open("a") as out:
+            out.write("\n")
+        self.finish()
+        result = self.poll()
+        self.assertEqual(result["phases"], expected + [["worker_exit", (self.epoch + 17) * 1000]])
+        self.assertNotIn(self.guid, json.dumps(result))
+        # The old daemon's exact projection, and the other guest operations.
+        self.assertEqual({k: result.get(k) for k in ("state", "exit_code", "signal", "result")},
+                         {"state": "terminal", "exit_code": 0, "signal": None, "result": "success"})
+        self.assertNotIn("phases", self.guest.dispatch(self.request("shutdown"))["job"])
+        with self.assertRaisesRegex(agent.GuestError, "unknown_request_fields"):
+            self.guest.dispatch(self.request("status", phases=[]))
+
+    def test_recovered_inner_retry_has_no_outer_error_or_acknowledgement(self):
+        # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Common/RunServer.cs#L74-L93
+        # https://github.com/actions/runner/blob/v2.338.2/src/Runner.Common/RunnerService.cs#L85-L108
+        self.phase_fixture()
+        retry = "ERR  RunServer] Catch exception during request"
+        self.worker.write_text(self.diag(2, "INFO JobRunner] Raising job completed against run service")
+                               + self.diag(3, retry)
+                               + self.diag(3, "ERR  RunServer] Synthetic error https://example.com/secret")
+                               + self.diag(3, "WARN RunServer] Back off 7 seconds before next retry. 4 attempt left.")
+                               + self.diag(4, retry.replace("RunServer", "JobRunner"))
+                               + self.diag(5, retry.replace("ERR ", "INFO"))
+                               + self.diag(6, retry.replace("ERR  ", "ERR "))
+                               + self.diag(7, retry + ".")
+                               + self.diag(8, retry + " /fake/token"))
+        self.listener.write_text(self.diag(9, retry) + self.diag(11, self.finished))
+        self.finish()
+        result = self.poll()
+        self.assertEqual(result["result"], "success")
+        self.assertEqual(result["phases"], [
+            ["completion_attempt", (self.epoch + 2) * 1000],
+            ["run_service_retry_error", (self.epoch + 3) * 1000],
+            ["worker_exit", (self.epoch + 11) * 1000],
+        ])
+
+    def test_a_fast_read_can_finish_during_status_and_ride_that_reply(self):
+        self.phase_fixture()
+        self.worker.write_text(self.diag(3, self.stopped))
+        pending = []
+        self.guest.background = pending.append
+        status = self.guest.status
+
+        def status_during_read():
+            self.assertEqual(len(pending), 1)
+            pending.pop()()
+            return status()
+
+        with patch.object(self.guest, "status", status_during_read):
+            self.assertEqual(self.poll()["phases"], [["background_stopped", (self.epoch + 3) * 1000]])
+        self.worker.write_text(self.diag(5, "INFO JobServerQueue] File upload queue drained."))
+        self.assertEqual(self.poll()["phases"], [["background_stopped", (self.epoch + 3) * 1000]])
+        self.assertEqual(len(pending), 1)
+        pending.pop()()
+        self.assertEqual(self.poll()["phases"][-1], ["files_drained", (self.epoch + 5) * 1000])
+        pending.pop()()
+
+    def test_a_stalled_diagnostic_open_cannot_block_status_or_stack_readers(self):
+        self.phase_fixture()
+        self.worker.write_text(self.diag(3, self.stopped))
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        reads = []
+        original = agent.os.open
+        owner = threading.current_thread()
+
+        def blocked(path, *args, **kwargs):
+            if str(path).startswith("/proc/self/fd/"):
+                if threading.current_thread() is owner:
+                    raise OSError  # the assertion on reads below fails immediately
+                entered.set()
+                if not release.wait(5):
+                    raise OSError
+            return original(path, *args, **kwargs)
+
+        def background(read):
+            def run():
+                try:
+                    read()
+                finally:
+                    done.set()
+
+            reads.append(read)
+            agent.in_thread(run)
+
+        self.guest.background = background
+        with patch.object(agent.os, "open", blocked):
+            try:
+                self.assertEqual(self.poll()["state"], "running")
+                self.assertEqual(len(reads), 1)
+                self.assertTrue(entered.wait(5))
+                self.finish()
+                terminal = self.poll()
+                self.assertEqual((terminal["state"], terminal["result"]), ("terminal", "success"))
+                self.assertNotIn("phases", terminal)
+                self.assertEqual(len(reads), 1)
+                self.guest.intent["launch_request_id"] = "c" * 32
+            finally:
+                release.set()
+                if reads:
+                    self.assertTrue(done.wait(5))
+        self.assertEqual(self.guest.phase_sample[2], ())
+        # A stale read cannot supply another launch even if the next sample cannot start.
+        with patch.object(self.guest, "background", side_effect=RuntimeError("fake-secret")):
+            self.assertNotIn("phases", self.poll())
+        self.guest.background = lambda read: read()
+        self.worker.write_bytes(b"")
+        self.assertNotIn("phases", self.poll())
+
+    def test_phases_yield_frame_space_to_terminal_status(self):
+        self.phase_fixture()
+        self.finish()
+        raw = json.dumps(self.request("status", runner_phases=True)).encode() + b"\n"
+        empty = agent.handle_frame(raw, self.guest)
+        room = agent.MAX_FRAME - 1 - len(json.dumps(empty).encode())
+        names = ["run.sh"] * (room // len('"run.sh", '))
+        with patch.object(self.guest, "runner_comms", return_value=names):
+            before = agent.handle_frame(raw, self.guest)
+            self.assertEqual(before["result"]["state"], "terminal")
+            self.worker.write_text(self.diag(3, self.stopped))
+            self.assertIn("phases", self.guest.dispatch(self.request("status", runner_phases=True)))
+            self.assertEqual(agent.handle_frame(raw, self.guest), before)
+            names.extend(["run.sh"] * 10)
+            self.assertEqual(agent.handle_frame(raw, self.guest)["error"], "response_too_large")
+
+    def test_phase_errors_and_legacy_plan_event(self):
+        self.phase_fixture()
+        self.worker.write_text(self.diag(3, "ERR  JobRunner] Caught exception from JobServerQueue.ShutdownAsync")
+                               + self.diag(3, "INFO JobRunner] Raising job completed event")
+                               + self.diag(4, "ERR  JobRunner] Catch exception while attempting to raise "
+                                           f"JobCompletedEvent for job {self.guid}, job request 0.")
+                               + self.diag(9, "ERR  JobRunner] TaskOrchestrationPlanTerminatedException received, "
+                                           f"while attempting to raise JobCompletedEvent for job {self.guid}."))
+        self.assertEqual([name for name, _ in self.poll()["phases"]],
+                         ["queue_error", "completion_attempt", "completion_error", "completion_error"])
+
+    def test_phases_reject_stale_and_malformed_input_and_reset_on_new_launch(self):
+        directory = self.phase_fixture()
+        valid = self.diag(3, self.stopped)
+        (directory / "Worker_20231231-235959-utc.log").write_text(valid)
+        (directory / "Runner_20240101-000000-utc.log.bak").write_text(self.diag(4, self.finished))
+        self.listener.write_text(valid + self.diag(4, self.finished.replace(self.guid, "/secret"))
+                                 + self.diag(4, self.finished + " https://example.com/token"))
+        self.worker.write_bytes(b"\xff\xfe\n" + "".join((
+            self.diag(0, self.stopped), self.diag(51, self.stopped), self.diag(60, self.stopped),
+            valid.replace("01-01", "02-30"), valid.replace("03Z", "03.123Z"), "payload " + valid,
+            valid.replace("INFO", "VERB"), valid.replace("JobServerQueue", "JobRunner"),
+            valid.rstrip() + " /secret\n", self.diag(4, self.finished),
+            self.diag(4, "ERR JobRunner] Caught exception from JobServerQueue.ShutdownAsync"),
+            self.diag(4, "INFO JobRunner] Job completed HTTP 200"),
+        )).encode())
+        self.assertNotIn("phases", self.poll())
+        self.worker.write_text(valid)
+        os.utime(self.worker, (self.epoch - 1, self.epoch - 1))
+        self.assertNotIn("phases", self.poll())
+        self.worker.write_text(valid)
+        self.assertEqual(self.poll()["phases"], [["background_stopped", (self.epoch + 3) * 1000]])
+        os.utime(self.guest.intent_path, (self.epoch + 10, self.epoch + 10))
+        self.guest.intent["launch_request_id"] = "c" * 32
+        self.assertNotIn("phases", self.poll())
+        self.guest.intent = None
+        self.assertNotIn("phases", self.poll())
+
+    def test_phase_paths_cannot_follow_links_or_read_special_files_even_on_swap(self):
+        directory = self.phase_fixture()
+        outside = self.root / "outside"
+        outside.write_text(self.diag(3, self.stopped))
+        self.worker.symlink_to(outside)
+        os.mkfifo(self.listener)
+        with patch.object(agent.os, "preadv", wraps=os.preadv) as read:
+            self.assertNotIn("phases", self.poll())
+            self.worker.unlink()
+            os.link(outside, self.worker)
+            self.assertNotIn("phases", self.poll())
+            self.worker.unlink()
+            self.worker.write_text(self.diag(3, self.stopped))
+            directory.rename(self.root / "other")
+            directory.symlink_to(self.root / "other", target_is_directory=True)
+            self.assertNotIn("phases", self.poll())
+            read.assert_not_called()
+        directory.unlink()
+        (self.root / "other").rename(directory)
+        original = agent._diag_tail
+
+        def swap(fd, name, launched):
+            if name == self.worker.name:
+                self.worker.unlink()
+                os.mkfifo(self.worker)
+            return original(fd, name, launched)
+
+        with patch.object(agent, "_diag_tail", swap):
+            self.assertNotIn("phases", self.poll())
+
+    def test_bounded_diagnostic_work_and_failures_preserve_deadline_and_status(self):
+        self.outcome = "timeout"
+        directory = self.phase_fixture()
+        for second in range(1, 5):
+            with (directory / f"Worker_20240101-00000{second}-utc.log").open("wb") as out:
+                out.seek(1 << 30)  # sparse, with an overlong line and more than 32 distinct observations
+                out.write(b"x" * 9000 + b"\n")
+                out.write("".join(self.diag(i, self.stopped) for i in range(5, 50)).encode())
+        with patch.object(agent.os, "preadv", wraps=os.preadv) as read:
+            self.assertEqual(len(self.poll()["phases"]), 32)
+            self.assertEqual([len(call.args[1][0]) for call in read.call_args_list], [8192, 8192])
+        self.listener.write_text(self.diag(50, self.finished))
+        capped = self.poll()["phases"]
+        self.assertEqual(len(capped), 32)
+        self.assertEqual(capped[-1], ["worker_exit", (self.epoch + 50) * 1000])
+        seen = []
+
+        class HugeDirectory:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def __iter__(self):
+                for i in range(10_000):
+                    seen.append(i)
+                    yield SimpleNamespace(name="irrelevant")
+
+        with patch.object(agent.os, "scandir", return_value=HugeDirectory()):
+            self.assertEqual(self.poll()["state"], "running")
+        self.assertEqual(len(seen), 64)
+        with patch.object(agent.os, "killpg") as killpg:
+            self.finish()
+        killpg.assert_called_once_with(789, signal.SIGKILL)
+        self.assertEqual(self.spawned[0][1].waits, [1200, None])
+        with patch.object(agent.os, "preadv", side_effect=BlockingIOError("/fake/token")):
+            result = self.poll()
+            self.assertEqual((result["state"], result["result"]), ("terminal", "timeout"))
+            self.assertNotIn("token", json.dumps(result))
+        with patch.object(agent, "_diagnostic_phases", side_effect=RuntimeError("secret")):
+            self.assertEqual(self.poll()["result"], "timeout")
+
     def test_status_reports_pid_while_running_and_exit_code_afterwards(self):
         self.outcome = 3
         self.start()
@@ -657,6 +1015,12 @@ class SIMULATEDStartRunnerTests(unittest.TestCase):
         (self.root / "proc").mkdir()
         (self.root / "proc/uptime").write_text("3.50 12.0\n")
         result = self.guest.dispatch(self.request("ready"))
+        self.assertIs(result["runner_phases"], True)
+        raw = json.dumps(self.request("ready")).encode() + b"\n"
+        ordinary = agent.handle_frame(raw, self.guest)
+        self.assertIs(ordinary["result"].pop("runner_phases"), True)
+        with patch.object(agent, "MAX_FRAME", len(json.dumps(ordinary).encode()) + 1):
+            self.assertEqual(agent.handle_frame(raw, self.guest), ordinary)
         self.assertEqual((result["ready"], result["docker_ready"], result["balloon"], result["uptime_s"]), (True, True, True, 3.5))
         self.assertEqual(result["job"]["state"], "not_launched")
         self.docker_down = True

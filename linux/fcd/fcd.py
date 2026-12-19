@@ -1037,6 +1037,173 @@ class HostError(Exception):
     """A host effect failed; the message is safe to log and return."""
 
 
+# Independently allowlist guest evidence. fcd and the guest ship separately.
+RUNNER_PHASE_MARKER = Path(NAMES.fcd_env_file + ".runner-phases")
+RUNNER_PHASES = {name: name for name in (
+    "queue_shutdown", "queue_signal", "background_stopped",
+    "console_draining", "console_drained", "files_draining", "files_drained",
+    "results_draining", "results_drained", "timeline_draining", "timeline_drained",
+    "queues_drained", "queue_error", "completion_attempt", "run_service_retry_error",
+    "completion_error", "worker_exit",
+)}
+
+
+_PhaseMetadata = collections.namedtuple(
+    "_PhaseMetadata", "st_dev st_ino st_ctime_ns st_mode st_uid st_nlink"
+)
+
+
+def _phase_metadata(path):
+    # Linux openat2, metadata only. Do not cross into a possibly remote
+    # settings mount, follow links, trigger a device open or wait on a cache miss.
+    statx = {"x86_64": 332, "aarch64": 291}.get(os.uname().machine)
+    if sys.platform != "linux" or statx is None:
+        raise OSError
+    resolve = 0x01 | 0x04 | 0x20  # NO_XDEV | NO_SYMLINKS | CACHED
+    how = (ctypes.c_uint64 * 3)(os.O_PATH | os.O_CLOEXEC, 0, resolve)
+    syscall = ctypes.CDLL(None).syscall
+    fd = syscall(437, -100, os.fsencode(path), how, ctypes.sizeof(how))
+    if fd < 0:
+        raise OSError
+    try:
+        # Path resolution and attribute caching are independent. Request only
+        # cached attributes of the pinned inode, without a libc fstat fallback.
+        flags = 0x1000 | 0x4000  # AT_EMPTY_PATH | AT_STATX_DONT_SYNC
+        mask = 0x18F  # TYPE | MODE | NLINK | UID | CTIME | INO
+        data = ctypes.create_string_buffer(256)  # Linux UAPI struct statx (linux/stat.h)
+        if syscall(statx, fd, b"", flags, mask, data) or struct.unpack_from("=I", data)[0] & mask != mask:
+            raise OSError
+        nlink, uid = struct.unpack_from("=II", data, 16)
+        mode, = struct.unpack_from("=H", data, 28)
+        ino, = struct.unpack_from("=Q", data, 32)
+        sec, ns = struct.unpack_from("=qI", data, 96)
+        major, minor = struct.unpack_from("=II", data, 136)
+        return _PhaseMetadata(os.makedev(major, minor), ino, sec * 1_000_000_000 + ns, mode, uid, nlink)
+    finally:
+        os.close(fd)
+
+
+def _phase_directories():
+    identities = []
+    for directory in reversed(RUNNER_PHASE_MARKER.parents):
+        info = _phase_metadata(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return None
+        identities.append((info.st_dev, info.st_ino, info.st_ctime_ns))
+    return identities
+
+
+def runner_phase_marker():
+    """Require a stable, root-controlled directory chain across the leaf lookup."""
+    try:
+        directories = _phase_directories()
+        if directories is None:
+            return None
+        marker = _phase_metadata(RUNNER_PHASE_MARKER)
+        if (stat.S_ISREG(marker.st_mode) and marker.st_uid == 0
+                and marker.st_nlink == 1 and not marker.st_mode & 0o022
+                and _phase_directories() == directories):
+            return marker.st_dev, marker.st_ino, marker.st_ctime_ns
+    except Exception:  # noqa: BLE001 - any metadata failure disables this optional observation
+        pass
+    return None
+
+
+def _status_reply(frame):
+    """A deeply nested or enormous integer in phases must not hide terminal status."""
+    try:
+        return json.loads(frame)
+    except json.JSONDecodeError:
+        raise  # invalid envelope
+    except (RecursionError, ValueError):
+        pass
+
+    # Only on decoder resource limits, locate result.phases in the bounded
+    # frame, skipping quoted strings (including escapes). Never salvage an
+    # invalid envelope or discard a required field. The usual identity and
+    # operation checks still apply to the decoded reply.
+    text = frame.decode(json.detect_encoding(frame))
+    path, key, pos = [], None, 0
+    envelope, kept_from = [], 0
+    while pos < len(text):
+        char = text[pos]
+        if char == '"':
+            key, pos = json.decoder.scanstring(text, pos + 1)
+            continue
+        if char == ":" and len(path) == 2 and path[1] == "result" and key == "phases":
+            start = json.decoder.WHITESPACE.match(text, pos + 1).end()
+            if text.startswith(("[", "{"), start):
+                end = _phase_value_end(text, start)
+            else:
+                _, end = json.JSONDecoder(parse_int=str).raw_decode(text, start)
+            # Drop all occurrences in one pass, even with duplicate JSON keys.
+            envelope.extend((text[kept_from:start], "null"))
+            kept_from = pos = end
+            key = None
+            continue
+        if char in "[{":
+            path.append(key)
+            key = None
+        elif char in "]}":
+            if not path:
+                break
+            path.pop()
+        pos += 1
+    if not envelope:
+        raise ValueError
+    envelope.append(text[kept_from:])
+    return json.loads("".join(envelope))
+
+
+def _phase_value_end(text, start):
+    # Validate the discarded value with the normal JSON decoder, one level
+    # at a time. Substitute null for children and validate all shallow pieces
+    # together, avoiding Python recursion and integer conversion.
+    levels, pieces = [], []
+    pos = start
+    while pos < len(text):
+        char = text[pos]
+        if char == '"':
+            _, pos = json.decoder.scanstring(text, pos + 1)
+            continue
+        if char in "[{":
+            if levels:
+                levels[-1].extend((text[start:pos], "null"))
+            levels.append([])
+            start = pos
+        elif char in "]}":
+            level = levels.pop()
+            level.append(text[start:pos + 1])
+            pieces.append("".join(level))
+            start = pos + 1
+            if not levels:
+                json.loads("[" + ",".join(pieces) + "]", parse_int=str)
+                return start
+        pos += 1
+    raise ValueError
+
+
+def validated_runner_phases(raw, age):
+    """Reject a bad batch as a unit, without touching the rest of status."""
+    if type(raw) is not list or not 1 <= len(raw) <= 32:
+        return None
+    now = int(time.time())
+    # Guest wall clock, whole seconds in epoch ms. Allow five seconds of skew.
+    earliest = (now - int(age) - 5) * 1000
+    phases = []
+    for pair in raw:
+        if type(pair) is not list or len(pair) != 2:
+            return None
+        name, when = pair
+        if (type(name) is not str or name not in RUNNER_PHASES
+                or type(when) is not int or when % 1000
+                or not earliest <= when <= (now + 5) * 1000):
+            return None
+        phases.append([RUNNER_PHASES[name], when])
+        earliest = when
+    return phases
+
+
 class VM:
     def __init__(self, cfg, klass, slot, now, snapshot=None, vm_id=None):
         self.id = vm_id or uuid.uuid4().hex
@@ -1113,6 +1280,8 @@ class VM:
         self.guest_id = self.id if snapshot is None else snapshot.template_id
         self.vsock = self.dir / ("v.sock" if snapshot is None else snapshot.vsock_name)
         self.reidentified = False
+        self.runner_phases_capable = False
+        self.runner_phase_marker, self.runner_phases = None, []
         self.identity = None  # what the guest reported when it applied its new identity
         self.pid = None
         self.exited = asyncio.Event()
@@ -1123,6 +1292,15 @@ class VM:
         # off:<why>), `cache_done` that the guest was told, `cache_stats` what the guest last reported of its work. A cold boot
         # after a failed restore is a different guest agent, so what was told is redone.
         self.cache_state, self.cache_done, self.cache_stats = None, False, None
+
+    def runner_phases_active(self):
+        # Only assignment can enroll a VM. Revocation is permanent for this job.
+        if self.runner_phase_marker is None:
+            return False
+        if runner_phase_marker() == self.runner_phase_marker:
+            return True
+        self.runner_phase_marker, self.runner_phases = None, []
+        return False
 
 
 def boot_args(cfg, vm):
@@ -4139,7 +4317,8 @@ class SystemHost:
                 if not re.fullmatch(rb"OK [0-9]+\n", await reader.readline()):
                     raise HostError("vsock_handshake")
                 writer.write(raw)
-                reply = json.loads(await reader.readline())
+                frame = await reader.readline()
+                reply = _status_reply(frame) if op == "status" else json.loads(frame)
                 if not isinstance(reply, dict) or any(
                     reply.get(k) != body[k] for k in ("v", "id", "request_id")
                 ):
@@ -4159,6 +4338,8 @@ class SystemHost:
             return await asyncio.wait_for(attempt(), timeout)
         except HostError:
             raise
+        except RecursionError:
+            raise HostError("guest_unreachable:RecursionError") from None
         except (OSError, ValueError, asyncio.TimeoutError, EOFError) as e:
             raise HostError("guest_unreachable:" + type(e).__name__) from None
 
@@ -4230,7 +4411,9 @@ class SystemHost:
                         f",lookup_files_readable={result.get('lookup_files_readable')}"
                     )
                 return result
-        return await self.guest(vm, "info", timeout)
+        info = await self.guest(vm, "info", timeout)
+        info.pop("runner_phases", None)  # only a successful ready can advertise support
+        return info
 
     async def assign(self, vm, jit_config, runner_name, timeout):
         """`start_runner`, or prepare then launch for an agent that predates it."""
@@ -4255,6 +4438,8 @@ class SystemHost:
         )
 
     async def status(self, vm, timeout):
+        if vm.runner_phases_active():
+            return await self.guest(vm, "status", timeout, runner_phases=True)
         return await self.guest(vm, "status", timeout)
 
     async def destroy(self, vm):
@@ -4672,6 +4857,23 @@ class Fcd:
     def _fail(self, reason):
         self.counters["failed"][reason] = self.counters["failed"].get(reason, 0) + 1
 
+    def _observe_runner_phases(self, vm, result):
+        if vm.runner_phases_active():
+            age = min(self.cfg.vm_max_seconds, self.loop.time() - vm.created)
+            phases = validated_runner_phases(result.get("phases"), age)
+            if phases:
+                vm.runner_phases = phases
+
+    def _log_runner_phases(self, vm):
+        if not vm.runner_phases_active():
+            return
+        phases, vm.runner_phases = vm.runner_phases, []
+        vm.runner_phase_marker = None
+        self.log(
+            "runner_phases", vm=vm.id, phases=phases,
+            truncated=not any(name == "worker_exit" for name, _ in phases),
+        )
+
     def _start_destroy(self, vm, reason):
         if vm.destroy_task is None:
             vm.state = "destroying"
@@ -4684,6 +4886,8 @@ class Fcd:
                 if task is not None and task is not asyncio.current_task():
                     task.cancel()
             vm.destroy_task = self.loop.create_task(self._destroy_loop(vm, reason))
+            with contextlib.suppress(Exception):  # telemetry must never interrupt teardown
+                self._log_runner_phases(vm)
         return vm.destroy_task
 
     async def _destroy_loop(self, vm, reason):
@@ -4773,7 +4977,14 @@ class Fcd:
                 )
                 if probe.done():
                     try:
-                        return probe.result()
+                        reply = probe.result()
+                        # A timed-out probe cannot change the accepted boot's capability.
+                        vm.runner_phases_capable = (
+                            isinstance(reply, dict)
+                            and reply.get("ready") is True
+                            and reply.get("runner_phases") is True
+                        )
+                        return reply
                     except RestoreFailed as e:
                         raise ApiError(e.code, e.detail) from None
                     except HostError as e:
@@ -5316,6 +5527,9 @@ class Fcd:
         )
         if vm.idle_timer is not None:
             vm.idle_timer.cancel()
+        # A warm VM may have been ready long before this job was assigned.
+        if vm.runner_phases_capable:
+            vm.runner_phase_marker = runner_phase_marker()
         try:
             await self._phase(
                 vm,
@@ -5362,11 +5576,17 @@ class Fcd:
             try:
                 result = await self.host.status(vm, self.cfg.probe_timeout)
             except HostError as e:
+                if vm.destroy_task is not None:
+                    return
                 self.log("runner_status_failed", vm=vm.id, error=str(e)[:200])
                 continue
+            if vm.destroy_task is not None:  # status completed despite cancellation
+                return
             vm.runner = {
                 k: result.get(k) for k in ("state", "exit_code", "signal", "result")
             }
+            with contextlib.suppress(Exception):
+                self._observe_runner_phases(vm, result)
             if self.cfg.cache_giveback:
                 vm.cache_stats = (result.get("cache_giveback") or {}).get("stats")
             if vm.runner["state"] == "terminal":

@@ -2,13 +2,16 @@
 """One-job Firecracker guest control. Host credentials never belong here."""
 import argparse
 import base64
+import calendar
 import contextlib
+from datetime import datetime
 import fcntl
 import functools
 import glob
 import hashlib
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 from pathlib import Path
@@ -552,6 +555,131 @@ def hosts_text(hostname):
     return "127.0.0.1 localhost\n127.0.1.1 " + hostname + "\n::1 localhost ip6-localhost ip6-loopback\n"
 
 
+# v2.338.2 HostTraceListener.WriteHeader writes UTC to the second. Include the
+# padded severity and service in every match. Only these local names leave the VM.
+_WORKER_PHASES = {
+    b"INFO JobRunner] Shutting down the job server queue.": "queue_shutdown",
+    b"INFO JobServerQueue] Fire signal to shutdown all queues.": "queue_signal",
+    b"INFO JobServerQueue] All queue process task stopped.": "background_stopped",
+    b"VERB JobServerQueue] Draining web console line queue.": "console_draining",
+    b"INFO JobServerQueue] Web console line queue drained.": "console_drained",
+    b"VERB JobServerQueue] Draining file upload queue.": "files_draining",
+    b"INFO JobServerQueue] File upload queue drained.": "files_drained",
+    b"VERB JobServerQueue] Draining results upload queue.": "results_draining",
+    b"INFO JobServerQueue] Results upload queue drained.": "results_drained",
+    b"VERB JobServerQueue] Draining timeline update queue.": "timeline_draining",
+    b"INFO JobServerQueue] Timeline update queue drained.": "timeline_drained",
+    b"INFO JobServerQueue] All queue process tasks have been stopped, and all queues are drained.": "queues_drained",
+    b"ERR  JobRunner] Caught exception from JobServerQueue.ShutdownAsync": "queue_error",
+    b"INFO JobRunner] Raising job completed against run service": "completion_attempt",
+    b"INFO JobRunner] Raising job completed event": "completion_attempt",
+    b"ERR  RunServer] Catch exception during request": "run_service_retry_error",
+}
+_GUID = rb"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+_COMPLETION_ERROR = re.compile(
+    rb"ERR  JobRunner\] (?:Catch exception while attempting to (?:complete job|raise JobCompletedEvent for job) "
+    + _GUID + rb", job request [0-9]{1,19}|TaskOrchestrationPlan(?:NotFound|Security|Terminated)Exception"
+    rb" received, while attempting to raise JobCompletedEvent for job " + _GUID + rb")\.")
+_WORKER_EXIT = re.compile(rb"INFO JobDispatcher\] Worker finished for job " + _GUID + rb"\. Code: -?[0-9]{1,10}")
+_DIAG_NAME = re.compile(r"(Worker|Runner)_([0-9]{8}-[0-9]{6})-utc\.log")
+_DIAG_HEADER = re.compile(rb"\[([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})Z ")
+_DIAG_ROOT = "/"
+_DIAG_TAIL = 8192
+
+
+def _phase_line(line, worker):
+    if not (header := _DIAG_HEADER.match(line)):
+        return None
+    message = line[header.end():]
+    if worker:
+        name = _WORKER_PHASES.get(message)
+        if name is None and _COMPLETION_ERROR.fullmatch(message):
+            name = "completion_error"
+    else:
+        name = "worker_exit" if _WORKER_EXIT.fullmatch(message) else None
+    if name:
+        try:
+            when = datetime(*map(int, re.split(rb"[- :]", header[1])))
+            return name, calendar.timegm(when.timetuple()) * 1000
+        except ValueError:
+            pass
+    return None
+
+
+def _diag_open(parent, name, flags):
+    # Linux openat2 (x86_64 and arm64). Stay on the guest root filesystem,
+    # including during rename/mount races. Miss a sample on an uncached lookup.
+    if sys.platform != "linux" or os.uname().machine not in ("x86_64", "aarch64"):
+        raise OSError
+    import ctypes
+    resolve = 0x01 | 0x04 | 0x08 | 0x20  # NO_XDEV | NO_SYMLINKS | BENEATH | CACHED
+    how = (ctypes.c_uint64 * 3)(flags | os.O_CLOEXEC, 0, resolve)
+    fd = ctypes.CDLL(None).syscall(437, parent, os.fsencode(name), how, ctypes.sizeof(how))
+    if fd < 0:
+        raise OSError
+    return fd
+
+
+def _diag_tail(directory, name, launched):
+    # Pin before opening for I/O. Even a device swapped in after scandir must
+    # never get an open callback. Reopen only the pinned regular inode via procfs.
+    path = _diag_open(directory, name, os.O_PATH)
+    try:
+        info = os.fstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mtime_ns < launched:
+            return b""
+        fd = os.open(f"/proc/self/fd/{path}", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    finally:
+        os.close(path)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)):
+            return b""
+        start = max(0, info.st_size - _DIAG_TAIL)
+        data = bytearray(info.st_size - start)
+        count = os.preadv(fd, [data], start, os.RWF_NOWAIT)
+        data = bytes(data[:count])
+        return data.partition(b"\n")[2] if start else data
+    finally:
+        os.close(fd)
+
+
+def _diagnostic_phases(launched, now):
+    # launch.json is written durably before either kind of launch. Its mtime
+    # bounds the search; only the runner's own timestamps become observations.
+    first = launched // 1_000_000_000
+    if not 0 <= now - first <= 21600 + 900:
+        return
+    with contextlib.ExitStack() as stack:
+        root = os.open(_DIAG_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, root)
+        directory = _diag_open(root, "opt/runner/_diag", os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+        stack.callback(os.close, directory)
+        if os.fstat(directory).st_size > 65536:
+            return
+        files = {"Worker": [], "Runner": []}
+        with os.scandir(directory) as entries:
+            for entry in itertools.islice(entries, 64):
+                match = _DIAG_NAME.fullmatch(entry.name)
+                if match:
+                    files[match[1]].append((match[2], entry.name))
+        for kind, names in files.items():
+            for timestamp, name in sorted(names)[-2:]:
+                try:
+                    stamp = datetime.strptime(timestamp, "%Y%m%d-%H%M%S")
+                    created = calendar.timegm(stamp.timetuple())
+                    if not first <= created <= now:
+                        continue
+                    tail = _diag_tail(directory, name, launched)
+                except (OSError, ValueError, OverflowError):
+                    continue
+                # Full, newline-terminated records only. Ignore long lines without
+                # allocating a list for every line in a newline flood.
+                for line in re.finditer(rb"(?m)^\[.{1,255}\n", tail):
+                    phase = _phase_line(line[0][:-1], kind == "Worker")
+                    if phase and max(first + 1, created) <= phase[1] // 1000 <= now:
+                        yield phase
+
+
 class Guest:
     def __init__(self, cfg, boot_id, state_dir=Path("/var/lib/ci-firecracker"),
                  run_dir=Path("/run/ci-firecracker/runner"), run=command, clock=time.monotonic,
@@ -583,6 +711,8 @@ class Guest:
         # may still address a retried `reidentify` with it after the new id has been adopted.
         self.boot_identity = cfg["id"]
         self.runner = None
+        self.phase_sample = (None, None, ())
+        self.phase_busy = threading.Lock()
         self.runner_lock = threading.Lock()
         self.warm = warm
         self.runner_warm = {"state": "pending"}
@@ -780,7 +910,7 @@ class Guest:
                  "docker_required": required, "ipv6_loopback": loopback,
                  "lookup_files_readable": lookups, "balloon": balloon,
                  "boot_id": self.boot_id, "uptime_s": uptime, "runner_processes": self.runner_processes(),
-                 "runner_warm": self.runner_warm, "job": self.status()}
+                 "runner_warm": self.runner_warm, "job": self.status(), "runner_phases": True}
         if self.scratch_state is not None:
             reply["scratch"] = self.scratch_state
         if self.cache_state is not None:
@@ -1168,6 +1298,49 @@ class Guest:
             return {}
         return {"CI_SCRATCH": "on" if self.scratch_state["state"] == "on" else "off"}
 
+    def _phase_launch(self):
+        if self.intent is not None:
+            return self.cfg["id"], self.boot_id, self.intent["launch_request_id"]
+        return None
+
+    def _read_runner_phases(self, launch):
+        info = self.intent_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return
+        source = (info.st_dev, info.st_ino, info.st_mtime_ns)
+        previous, file_id, pairs = self.phase_sample
+        # Re-reading overlapping tails is idempotent. Preserve source order for
+        # ties, with the listener's exit last even if it arrived on an earlier poll.
+        samples = dict.fromkeys(pairs) if (previous, file_id) == (launch, source) else {}
+        for phase in _diagnostic_phases(info.st_mtime_ns, int(time.time())):
+            if len(samples) < 32:
+                samples[phase] = None
+            elif phase[0] == "worker_exit" and not any(name == "worker_exit" for name, _ in samples):
+                samples.popitem()
+                samples[phase] = None
+        ordered = sorted(samples, key=lambda item: (item[1], item[0] == "worker_exit"))
+        if launch == self._phase_launch():
+            self.phase_sample = (launch, source, ordered)  # publish a complete snapshot in one assignment
+
+    def _sample_runner_phases(self):
+        # Even a regular-file open can stall on a permission hook. Never join
+        # this callback, queue behind it or launch a second reader while it runs.
+        launch = self._phase_launch()
+        if launch is None or not self.phase_busy.acquire(blocking=False):
+            return
+
+        def sample():
+            try:
+                with contextlib.suppress(Exception):
+                    self._read_runner_phases(launch)
+            finally:
+                self.phase_busy.release()
+
+        try:
+            self.background(sample)
+        except Exception:  # noqa: BLE001 - status works even when the optional reader cannot start
+            self.phase_busy.release()
+
     def dispatch(self, request):
         if not isinstance(request, dict) or type(request.get("v")) is not int or request["v"] != 1 or not isinstance(request.get("request_id"), str) or not HEX.fullmatch(request["request_id"]):
             raise GuestError("wrong_request_identity")
@@ -1179,6 +1352,8 @@ class Guest:
             allowed |= {"jit_config", "runner_name"}
         if op == "start_runner":
             allowed |= {"jit_config", "runner_name", "job_seconds"}
+        if op == "status":
+            allowed.add("runner_phases")
         if op == "memory_probe":
             allowed |= {"mib"}
         if op == "reidentify":
@@ -1198,8 +1373,16 @@ class Guest:
         if op == "start_runner":
             return self.start_runner(request)
         if op == "status":
-            return {**self.status(), "runner_comms": self.runner_comms(),
-                    **({"cache_giveback": self.cache_report()} if self.cache_state is not None else {})}
+            requested = request.get("runner_phases") is True
+            if requested:
+                self._sample_runner_phases()
+            result = {**self.status(), "runner_comms": self.runner_comms(),
+                      **({"cache_giveback": self.cache_report()} if self.cache_state is not None else {})}
+            if requested:
+                launch, _, phases = self.phase_sample
+                if phases and launch == self._phase_launch():
+                    result["phases"] = [list(pair) for pair in phases]
+            return result
         if op == "ready":
             return self.ready()
         if op == "loopback":
@@ -1256,6 +1439,10 @@ def handle_frame(raw, guest):
                     request_id=request_id if isinstance(request_id, str) and HEX.fullmatch(request_id) else None,
                     op=op if op in OPS else None)
     if len(json.dumps(response).encode()) > MAX_FRAME - 1:
+        optional = "phases" if op == "status" else "runner_phases" if op == "ready" else None
+        if (optional and response["ok"] and response["result"].pop(optional, None) is not None
+                and len(json.dumps(response).encode()) <= MAX_FRAME - 1):
+            return response
         response = {"v": 1, "id": reply_id, "request_id": response["request_id"],
                     "op": response["op"], "ok": False, "error": "response_too_large"}
     return response

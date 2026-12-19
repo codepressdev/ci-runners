@@ -21,6 +21,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -132,6 +133,7 @@ class FakeHost:
         self.leftover = set()
         self.inflight = {}
         self.statuses = asyncio.Queue()
+        self.ready_reply = {"boot_id": "fake"}
         self.pids = iter(range(1000, 10**6))
         self.usable = slots_usable
         self.setups = 0
@@ -215,7 +217,7 @@ class FakeHost:
                 "clock_step_ms": 5000.0,
                 "vmgenid": False,
             }
-        return {"boot_id": "fake"}
+        return self.ready_reply
 
     async def assign(self, vm, jit_config, runner_name, timeout):
         await self._step("assign", vm)
@@ -351,6 +353,9 @@ class DaemonCase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.root = tmpdir(self)
+        marker = patch.object(fcd, "RUNNER_PHASE_MARKER", self.root / "fcd-runner-phases")
+        marker.start()
+        self.addCleanup(marker.stop)
         self.cfg = config(self.root, **self.cfg_overrides)
         self.host = FakeHost()
         self.logs = []
@@ -570,11 +575,386 @@ class UnassignedTest(DaemonCase):
 class RunnerExitTest(DaemonCase):
     cfg_overrides = {"status_interval": 0.0}
 
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.host.ready_reply.update(ready=True, runner_phases=True)
+        if not hasattr(socket, "SO_PEERCRED"):
+            self.fcd.peer_allowed = lambda sock: True  # Linux peer credentials are unavailable here
+
     async def assigned_vm(self):
         client = await self.client()
         vm = (await self.create(client))["vm"]
         await client.call(op="assign", vm=vm, jit_config="x")
         return client, self.fcd.vms[vm]
+
+    epoch_ms = 1_704_067_200_000
+
+    def recording(self):
+        # Use a private directory and simulate the trusted settings hierarchy.
+        marker = fcd.RUNNER_PHASE_MARKER
+
+        def root_metadata(path):
+            if path in marker.parent.parents:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0,
+                                       st_dev=1, st_ino=1, st_ctime_ns=1)
+            info = path.lstat()
+            if path in (marker, marker.parent):
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_nlink=info.st_nlink,
+                                       st_dev=info.st_dev, st_ino=info.st_ino, st_ctime_ns=info.st_ctime_ns)
+            return info
+
+        for p in (patch.object(fcd, "_phase_metadata", root_metadata),
+                  patch.object(fcd.time, "time", return_value=self.epoch_ms // 1000)):
+            p.start()
+            self.addCleanup(p.stop)
+        marker.touch(mode=0o600)
+        return marker
+
+    def events(self):
+        return [data for name, data in self.logs if name == "runner_phases"]
+
+    async def test_marker_created_under_a_newly_writable_directory_cannot_enroll(self):
+        marker = self.recording()
+        marker.unlink()
+        original = marker.parent.stat().st_mode
+        before = fcd._phase_metadata
+        changed = False
+
+        def intervening_creation(path):
+            nonlocal changed
+            info = before(path)
+            if path == marker.parent and not changed:
+                changed = True
+                path.chmod(0o770)
+                marker.touch(mode=0o600)
+            return info
+
+        try:
+            with patch.object(fcd, "_phase_metadata", intervening_creation):
+                _, vm = await self.assigned_vm()
+        finally:
+            marker.parent.chmod(original)
+        self.assertTrue(changed)
+        self.assertIsNone(vm.runner_phase_marker)
+        self.host.statuses.put_nowait({"state": "terminal", "exit_code": 0})
+        await self.settled(vm.id)
+        self.assertEqual(self.events(), [])
+
+    async def test_cached_metadata_matches_the_real_linux_root_or_fails_closed_on_other_targets(self):
+        root = Path("/")
+        if fcd.sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64"):
+            expected = root.stat()
+            actual = fcd._phase_metadata(root)
+            self.assertTrue(os.path.samestat(expected, actual))
+            for field in ("st_mode", "st_uid", "st_nlink", "st_ctime_ns"):
+                self.assertEqual(getattr(actual, field), getattr(expected, field), field)
+            if Path("/proc").stat().st_dev != expected.st_dev:
+                with self.assertRaises(OSError):
+                    fcd._phase_metadata(Path("/proc"))
+        else:
+            with self.assertRaises(OSError):
+                fcd._phase_metadata(root)
+
+    @unittest.skipUnless(fcd.sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64"),
+                         "requires native Linux marker metadata")
+    async def test_linux_marker_enrollment_and_revocation_through_the_control_socket(self):
+        # Borrow only the metadata of an already loaded stdlib module. Never
+        # create, read or change a system file. Check fixture suitability
+        # independently so a broken production lookup cannot hide as a skip.
+        marker = Path(getattr(unittest, "__file__", None) or "")
+        try:
+            parents = [directory.lstat() for directory in marker.parents]
+            info = marker.lstat()
+            suitable = (
+                marker.is_absolute() and marker.suffix == ".py"
+                and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and all(stat.S_ISDIR(p.st_mode) for p in parents)
+                and all(p.st_dev == info.st_dev and p.st_uid == 0 and not p.st_mode & 0o022
+                        for p in [*parents, info])
+            )
+        except OSError:
+            suitable = False
+        if not suitable:
+            print("fcd Linux marker socket check unavailable without a trusted stdlib fixture", flush=True)
+            self.skipTest("no trusted stdlib fixture")
+        identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
+        missing = marker.with_name(".missing-fcd-runner-phases-test")
+        with self.assertRaises(FileNotFoundError):
+            missing.lstat()
+
+        expected = []
+        for revoke in (False, True):
+            count = self.host.entered.get("status", 0)
+            with patch.object(fcd, "RUNNER_PHASE_MARKER", marker):
+                client, vm = await self.assigned_vm()
+                self.assertEqual(vm.state, "assigned")
+                self.assertEqual(vm.runner_phase_marker, identity)
+                sample = [["worker_exit", int(fcd.time.time()) * 1000]]
+                self.host.statuses.put_nowait({"state": "running", "phases": sample})
+                await self.host.reached("status", count + 2)
+                self.assertEqual(vm.runner_phases, sample)
+                self.assertEqual(self.events(), expected)
+                with patch.object(fcd, "RUNNER_PHASE_MARKER", missing if revoke else marker):
+                    self.assertTrue((await client.call(op="destroy", vm=vm.id))["gone"])
+            if not revoke:
+                expected.append({"vm": vm.id, "phases": sample, "truncated": False})
+            self.assertEqual(self.events(), expected)
+            self.assertEqual((vm.runner_phase_marker, vm.runner_phases), (None, []))
+            self.assertEqual([op for op, _ in self.host.calls][-3:], ["status", "status", "destroy"])
+            self.assert_pool_clean()
+        print("fcd Linux marker socket identity matched, enabled events=1, revoked events=0, cleanup passed",
+              flush=True)
+
+    async def test_marker_on_a_separate_mount_fails_closed_without_a_blocking_fallback(self):
+        calls = []
+
+        def lookup(number, parent, path, how, size):
+            calls.append((number, tuple(how)))
+            return -1  # openat2 refuses a mount crossing or uncached lookup
+
+        with patch.object(fcd, "sys", SimpleNamespace(platform="linux")), \
+                patch.object(os, "uname", return_value=SimpleNamespace(machine="x86_64")), \
+                patch.object(os, "O_PATH", 0o10000000, create=True), \
+                patch.object(fcd.ctypes, "CDLL", return_value=SimpleNamespace(syscall=lookup)), \
+                patch.object(Path, "lstat", side_effect=AssertionError) as fallback:
+            self.assertIsNone(fcd.runner_phase_marker())
+            self.assertEqual(calls, [(437, (os.O_PATH | os.O_CLOEXEC, 0, 0x01 | 0x04 | 0x20))])
+            fallback.assert_not_called()
+
+    async def test_cached_path_must_not_trigger_a_synchronous_attribute_refresh(self):
+        # A cached path need not have cached attributes. Only statx with
+        # AT_STATX_DONT_SYNC can use this fixture without entering the refresh.
+        closed, refresh = [], []
+        local = SimpleNamespace(**vars(os))
+        local.O_PATH, local.close = 0o10000000, closed.append
+        local.uname = lambda: SimpleNamespace(machine="x86_64")
+        local.fstat = lambda fd: refresh.append(fd)
+
+        def syscall(number, *args):
+            if number == 437:
+                return 123
+            fd, name, flags, mask, data = args
+            self.assertEqual((number, fd, name), (332, 123, b""))
+            if flags != 0x1000 | 0x4000:
+                refresh.append(fd)
+                return -1
+            if not available:
+                return -1
+            fcd.struct.pack_into("=I", data, 0, 0x18f)
+            fcd.struct.pack_into("=II", data, 16, 1, 0)
+            fcd.struct.pack_into("=H", data, 28, stat.S_IFREG | 0o600)
+            fcd.struct.pack_into("=Q", data, 32, 77)
+            fcd.struct.pack_into("=qI", data, 96, 1234, 567)
+            return 0
+
+        with patch.object(fcd, "sys", SimpleNamespace(platform="linux")), patch.object(fcd, "os", local), \
+                patch.object(fcd.ctypes, "CDLL", return_value=SimpleNamespace(syscall=syscall)):
+            available = False
+            self.assertIsNone(fcd.runner_phase_marker())
+            self.assertEqual(refresh, [])
+            available = True
+            info = fcd._phase_metadata(fcd.RUNNER_PHASE_MARKER)
+            self.assertEqual(refresh, [])
+            self.assertEqual(closed, [123, 123])
+            self.assertEqual((info.st_ino, info.st_ctime_ns), (77, 1234000000567))
+
+    async def test_only_safe_marker_metadata_enables_recording(self):
+        self.assertIsNone(fcd.runner_phase_marker())
+        marker = self.recording()
+        self.assertIsNotNone(fcd.runner_phase_marker())
+        with patch.object(fcd, "_phase_metadata", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=1)):
+            self.assertIsNone(fcd.runner_phase_marker())
+        parent = fcd._phase_metadata(marker.parent)
+        untrusted = SimpleNamespace(st_uid=1, st_nlink=1, st_mode=stat.S_IFREG | 0o600,
+                                    st_dev=1, st_ino=2, st_ctime_ns=3)
+        with patch.object(fcd, "_phase_metadata", side_effect=[parent] * len(marker.parents) + [untrusted]):
+            self.assertIsNone(fcd.runner_phase_marker())
+        for kind in (stat.S_IFDIR | 0o777, stat.S_IFLNK | 0o755):
+            with patch.object(fcd, "_phase_metadata", side_effect=[parent, SimpleNamespace(st_uid=0, st_mode=kind)]):
+                self.assertIsNone(fcd.runner_phase_marker())
+        marker.chmod(0o620)
+        self.assertIsNone(fcd.runner_phase_marker())
+        marker.chmod(0o600)
+        os.link(marker, self.root / "other")
+        self.assertIsNone(fcd.runner_phase_marker())
+        marker.unlink()
+        marker.symlink_to(self.root / "other")
+        self.assertIsNone(fcd.runner_phase_marker())
+        marker.unlink()
+        os.mkfifo(marker)
+        with patch("builtins.open", side_effect=AssertionError), patch.object(os, "open", side_effect=AssertionError):
+            self.assertIsNone(fcd.runner_phase_marker())
+        marker.unlink()
+        marker.mkdir()
+        self.assertIsNone(fcd.runner_phase_marker())
+
+    async def test_invalidation_in_flight_discards_evidence_and_a_new_marker_cannot_reenroll(self):
+        marker = self.recording()
+        _, vm = await self.assigned_vm()
+        sample = [["queue_shutdown", self.epoch_ms]]
+        self.host.statuses.put_nowait({"state": "running", "phases": sample})
+        await self.host.reached("status", 2)
+        self.assertEqual(vm.runner_phases, sample)
+        marker.chmod(0o622)
+        self.host.statuses.put_nowait({"state": "running", "phases": sample})
+        await self.host.reached("status", 3)
+        self.assertEqual(vm.runner_phases, [])
+        marker.chmod(0o600)
+        with patch.object(fcd, "runner_phase_marker") as check:
+            self.host.statuses.put_nowait({"state": "terminal", "phases": sample})
+            await self.settled(vm.id)
+            check.assert_not_called()
+        self.assertEqual(self.events(), [])
+        self.assert_pool_clean()
+
+    async def test_terminal_trace_is_separate_from_status_exit_and_recent(self):
+        self.recording()
+        client, vm = await self.assigned_vm()
+        sample = [["queue_shutdown", self.epoch_ms], ["completion_attempt", self.epoch_ms]]
+        self.host.statuses.put_nowait({"state": "running", "phases": sample})
+        await self.host.reached("status", 2)
+        self.assertEqual(vm.runner_phases, sample)
+        for op in ("list", "metrics", "health"):
+            reply = await client.call(op=op)
+            self.assertTrue(reply["ok"])
+            self.assertNotIn("queue_shutdown", json.dumps(reply))
+        final = sample + [["run_service_retry_error", self.epoch_ms], ["worker_exit", self.epoch_ms]]
+        status = {"state": "terminal", "exit_code": 1, "signal": None, "result": "exit-code"}
+        self.host.statuses.put_nowait({**status, "vm": "guest-id", "phases": final})
+        await self.settled(vm.id)
+        self.assertEqual(self.events(), [{"vm": vm.id, "phases": final, "truncated": False}])
+        self.assertEqual(vm.runner_phases, [])
+        self.assertIn(("runner_exited", {"vm": vm.id, **status}), self.logs)
+        recent = (await client.call(op="metrics"))["recent"]
+        self.assertEqual(recent[-1]["runner"], status)
+        self.assertNotIn("worker_exit", json.dumps(recent))
+        self.assertEqual([op for op, _ in self.host.calls][-3:], ["status", "status", "destroy"])
+        self.assert_pool_clean()
+
+    async def test_recording_off_and_removal_between_status_and_destroy(self):
+        sample = [["worker_exit", self.epoch_ms]]
+        for enabled in (False, True):
+            marker = self.recording() if enabled else None
+            count = self.host.entered.get("status", 0)
+            client, vm = await self.assigned_vm()
+            self.host.statuses.put_nowait({"state": "running", "phases": sample})
+            await self.host.reached("status", count + 2)
+            self.assertEqual(vm.runner_phases, sample if enabled else [])
+            if marker:
+                marker.unlink()
+            self.assertTrue((await client.call(op="destroy", vm=vm.id))["gone"])
+            self.assertEqual(vm.runner_phases, [])
+            self.assertEqual(self.events(), [])
+            self.assert_pool_clean()
+
+    async def test_reenabled_marker_does_not_publish_an_old_recording(self):
+        marker = self.recording()
+        client, vm = await self.assigned_vm()
+        self.host.statuses.put_nowait({"state": "running", "phases": [["worker_exit", self.epoch_ms]]})
+        await self.host.reached("status", 2)
+        marker.rename(self.root / "retired")
+        marker.touch(mode=0o600)
+        await client.call(op="destroy", vm=vm.id)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(vm.runner_phases, [])
+
+    async def test_off_or_incapable_jobs_never_check_again_or_accept_unsolicited_phases(self):
+        for fields in ({"runner_phases": True}, {}, *({"runner_phases": x} for x in (False, 1, "true", [], None))):
+            self.host.ready_reply = {"ready": True, **fields}
+            with patch.object(fcd, "runner_phase_marker", return_value=None) as marker:
+                _, vm = await self.assigned_vm()
+                expected = int(fields.get("runner_phases") is True)
+                self.assertEqual(marker.call_count, expected)
+                marker.return_value = (1, 2, 3)
+                self.host.statuses.put_nowait({"state": "running"})
+                self.host.statuses.put_nowait({"state": "terminal", "exit_code": 0,
+                                               "phases": [["worker_exit", int(fcd.time.time()) * 1000]]})
+                await self.settled(vm.id)
+                self.assertEqual(marker.call_count, expected)
+                self.assertEqual((self.events(), vm.runner_phases), ([], []))
+                self.assertEqual(self.fcd.recent[-1]["reason"], "runner_exited")
+                self.assert_pool_clean()
+
+    async def test_missing_and_invalid_batches_preserve_status_and_last_valid_sample(self):
+        self.recording()
+        client, vm = await self.assigned_vm()
+        self.host.statuses.put_nowait({"state": "terminal", "exit_code": 0})
+        await self.settled(vm.id)
+        self.assertEqual(self.events(), [{"vm": vm.id, "phases": [], "truncated": True}])
+        client, vm = await self.assigned_vm()
+        t = self.epoch_ms
+        sample = [["files_drained", t]]
+        self.host.statuses.put_nowait({"state": "running", "phases": sample})
+        secret = "https://example.com/fake-secret"
+        bad = [
+            None, {}, secret, [], [secret], [{"worker_exit": t}], [[[], t]], [["worker_exit"]],
+            [["worker_exit", t, secret]], [[secret, t]], [["worker_exit", t]] * 33,
+            [["worker_exit", t], ["console_drained", t - 1000]], [["ack", t]],
+            *[[["worker_exit", value]] for value in (True, False, 0, 10**100, -1, t - 86400000,
+                                                     t + 6000, t + 1, float(t), str(t), [t], {}, secret)],
+        ]
+        for raw in bad:
+            self.assertIsNone(fcd.validated_runner_phases(raw, 1))
+            self.host.statuses.put_nowait({"state": "running", "phases": raw})
+        self.host.statuses.put_nowait({"state": "terminal", "result": "timeout", "phases": [
+            ["worker_exit", t], [secret, t]]})
+        await self.settled(vm.id)
+        self.assertEqual(self.events()[-1], {"vm": vm.id, "phases": sample, "truncated": True})
+        self.assertEqual(self.fcd.recent[-1]["runner"]["result"], "timeout")
+        self.assertNotIn(secret, json.dumps([self.logs, await client.call(op="metrics")]))
+        self.assertEqual(self.host.entered["status"], len(bad) + 3)
+        self.assert_pool_clean()
+
+    async def test_late_exit_after_concurrent_destroy_cannot_replace_the_last_sample(self):
+        self.recording()
+        sample = [["timeline_drained", self.epoch_ms]]
+        status = self.host.status
+
+        async def late(vm, timeout):
+            self.assertEqual(timeout, self.cfg.probe_timeout)
+            try:
+                return await status(vm, timeout)
+            except asyncio.CancelledError:
+                return {"state": "terminal", "phases": sample + [["worker_exit", self.epoch_ms]]}
+
+        self.host.status = late
+        client, vm = await self.assigned_vm()
+        self.host.statuses.put_nowait({"state": "running", "phases": sample})
+        self.host.statuses.put_nowait(fcd.HostError("guest_unreachable:TimeoutError"))
+        await self.host.reached("status", 3)
+        self.host.fail_once["destroy"] = [fcd.HostError("busy")]
+        self.host.gates["destroy"] = asyncio.Event()
+        client.send(op="destroy", vm=vm.id)
+        await self.host.reached("destroy", 1)
+        task = vm.destroy_task
+        self.assertIs(self.fcd._start_destroy(vm, "max_lifetime"), task)
+        self.host.gates["destroy"].set()
+        self.assertTrue((await client.reply())["gone"])
+        self.assertTrue((await client.call(op="destroy", vm=vm.id))["gone"])
+        self.assertEqual(self.events(), [{"vm": vm.id, "phases": sample, "truncated": True}])
+        self.assertEqual((vm.runner["state"], vm.runner_phases), ("running", []))
+        self.assertNotIn("runner_exited", [name for name, _ in self.logs])
+        self.assertEqual([op for op, _ in self.host.calls][-5:], ["status"] * 3 + ["destroy"] * 2)
+        self.assert_pool_clean()
+
+    async def test_observation_and_log_failures_do_not_change_cleanup(self):
+        self.recording()
+        _, vm = await self.assigned_vm()
+        log = self.fcd.log
+
+        def broken(event, **fields):
+            if event == "runner_phases":
+                raise OSError("fake-secret")
+            log(event, **fields)
+
+        self.fcd.log = broken
+        with patch.object(fcd, "validated_runner_phases", side_effect=ValueError("fake-secret")):
+            self.host.statuses.put_nowait({"state": "terminal", "result": "timeout"})
+            await self.settled(vm.id)
+        self.assertEqual(self.fcd.recent[-1]["reason"], "runner_exited")
+        self.assertEqual([op for op, _ in self.host.calls][-2:], ["status", "destroy"])
+        self.assertNotIn("fake-secret", json.dumps(self.logs))
+        self.assert_pool_clean()
 
     async def test_vm_is_destroyed_when_its_runner_exits(self):
         client, vm = await self.assigned_vm()
@@ -1821,6 +2201,7 @@ class VsockCase(unittest.IsolatedAsyncioTestCase):
         self.vm = fcd.VM(cfg, "small", fcd.build_slots(cfg)[0], 0.0)
         self.vm.vsock = self.root / "v.sock"
         self.requests = []
+        self.raw_requests = []
         self.handshake = b"OK 1073741824\n"
         self.respond = self.agent
         self.unknown_ops = set()  # ops the fake agent predates
@@ -1850,18 +2231,75 @@ class VsockCase(unittest.IsolatedAsyncioTestCase):
         self.connect = await reader.readline()
         writer.write(self.handshake)
         if self.handshake.startswith(b"OK"):
-            request = json.loads(await reader.readline())
+            self.raw_requests.append(await reader.readline())
+            request = json.loads(self.raw_requests[-1])
             self.requests.append(request)
             reply = self.respond(request)
             if reply is not None:
-                writer.write(json.dumps(reply).encode() + b"\n")
+                raw = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
+                writer.write(raw + b"\n")
         writer.close()
 
     def ops(self):
         return [r["op"] for r in self.requests]
 
+    async def ready_and_assign(self, vm):
+        daemon = fcd.Fcd(self.host.cfg, self.host)
+        await daemon._wait_ready(vm)
+        vm.state = "ready"
+        daemon.vms[vm.id] = vm
+        await daemon.op_assign({"vm": vm.id, "jit_config": "JIT"}, SimpleNamespace(lost=lambda: False))
+        # The fixture drives the same SystemHost.status directly without waiting for a timer.
+        vm.monitor.cancel()
+        await asyncio.gather(vm.monitor, return_exceptions=True)
+
+    def assert_original_status(self, index):
+        request = self.requests[index]
+        expected = {"v": 1, "id": request["id"], "request_id": request["request_id"], "op": "status"}
+        self.assertEqual(self.raw_requests[index], json.dumps(expected, separators=(",", ":")).encode() + b"\n")
+
 
 class VsockTest(VsockCase):
+    async def test_cold_job_checks_only_at_assignment_when_off_and_never_opts_in_later(self):
+        self.assertEqual(fcd.RUNNER_PHASE_MARKER, Path(fcd.NAMES.fcd_env_file + ".runner-phases"))
+        self.results["ready"]["runner_phases"] = True
+        with patch.object(fcd, "runner_phase_marker", return_value=None) as marker:
+            await self.ready_and_assign(self.vm)
+            self.assertTrue(self.vm.runner_phases_capable)
+            marker.return_value = (1, 2, 3)
+            await self.host.status(self.vm, 2)
+            marker.assert_called_once_with()
+        self.assertEqual(self.ops(), ["ready", "start_runner", "status"])
+        self.assert_original_status(-1)
+
+    async def test_info_fallback_cannot_opt_in_even_if_it_claims_support(self):
+        self.unknown_ops = {"ready"}
+        self.results["info"] = {"ready": True, "runner_phases": True}
+        with patch.object(fcd, "runner_phase_marker") as marker:
+            await self.ready_and_assign(self.vm)
+            await self.host.status(self.vm, 2)
+            marker.assert_not_called()
+        self.assertEqual(self.ops(), ["ready", "info", "start_runner", "status"])
+        self.assert_original_status(-1)
+
+    async def test_revocation_before_poll_is_permanent_and_discards_the_buffer(self):
+        self.results["ready"]["runner_phases"] = True
+        with patch.object(fcd, "runner_phase_marker", return_value=(1, 2, 3)) as marker:
+            await self.ready_and_assign(self.vm)
+            await self.host.status(self.vm, 2)
+            self.assertIs(self.requests[-1]["runner_phases"], True)
+            self.vm.runner_phases = [["worker_exit", 1704067200000]]
+            marker.return_value = None
+            await self.host.status(self.vm, 2)
+            self.assert_original_status(-1)
+            self.assertEqual(self.vm.runner_phases, [])
+            marker.reset_mock()
+            marker.return_value = (1, 2, 4)
+            await self.host.status(self.vm, 2)
+            self.assert_original_status(-1)
+            marker.assert_not_called()
+        self.assertEqual(self.ops(), ["ready", "start_runner", "status", "status", "status"])
+
     async def test_probe_speaks_connect_9000_then_one_json_line_with_the_guest_id(self):
         result = await self.host.probe(self.vm, 2)
         self.assertEqual(result, {"ready": True, "docker_ready": True})
@@ -1983,6 +2421,31 @@ class VsockTest(VsockCase):
         ):
             await self.host.assign(self.vm, "JIT", "fc-ci-x", 2)
         self.assertEqual(self.ops(), ["start_runner"])
+
+    async def test_undecodable_phase_depth_does_not_hide_terminal_status(self):
+        def nested(request):
+            raw = json.dumps(self.agent(request)).encode()
+            return raw.replace(b'"phases": null', b'"phases": ' + payload)
+
+        self.results["status"] = {"state": "terminal", "exit_code": 0, "phases": None,
+                                  "result": 'literal "phases": [ and ]'}
+        self.respond = nested
+        deep = b"[" * 12000 + b'{"nested":"[]"}' + b"]" * 12000
+        for payload in (deep, b'[["worker_exit",' + b"9" * 5000 + b']]', b"9" * 5000,
+                        b'null,"phases":' + deep, deep + b',"phases":' + deep):
+            status = await self.host.status(self.vm, 2)
+            self.assertEqual(status["state"], "terminal")
+            self.assertEqual(status["exit_code"], 0)
+            self.assertIsNone(fcd.validated_runner_phases(status.get("phases"), 1))
+        self.assertEqual(self.ops(), ["status"] * 5)
+        self.assertEqual(set(self.requests[0]), {"v", "id", "request_id", "op"})
+        for payload in (deep[:-1], deep.replace(b'"nested"', b'invalid'), deep + b',BAD'):
+            with self.assertRaises(fcd.HostError):
+                await self.host.status(self.vm, 2)
+        payload = deep
+        self.respond = lambda req: nested({**req, "request_id": "0" * 32})
+        with self.assertRaisesRegex(fcd.HostError, "reply_identity"):
+            await self.host.status(self.vm, 2)
 
     async def test_status_reports_the_runner(self):
         self.results["status"] = {"state": "terminal", "exit_code": 0}
@@ -3087,6 +3550,41 @@ class ReidentifyVsockTest(VsockCase):
 
         self.respond = agent
 
+    async def test_mixed_restores_after_rollback_negotiate_per_vm_after_reidentify(self):
+        current = self.vm
+        old = fcd.VM(self.host.cfg, "small", fcd.build_slots(self.host.cfg)[1], 0.0, a_snapshot())
+        old.vsock = current.vsock
+        agent = self.respond
+
+        def strict(request):
+            reply = agent(request)
+            if request["op"] == "ready":
+                reply["result"] = {"ready": True}
+                if request["id"] == current.id:
+                    reply["result"]["runner_phases"] = True
+            if request["id"] == old.id and "runner_phases" in request:
+                return {**reply, "ok": False, "error": "unknown_request_fields"}
+            return reply
+
+        self.respond = strict
+        with patch.object(fcd, "runner_phase_marker", return_value=(1, 2, 3)) as marker:
+            await self.ready_and_assign(current)
+            await self.ready_and_assign(old)  # same class, now starting the rolled-back snapshot
+            marker.assert_called_once_with()
+            await asyncio.gather(self.host.status(current, 2), self.host.status(old, 2))
+        self.assertEqual(self.ops(), ["reidentify", "ready", "start_runner"] * 2 + ["status"] * 2)
+        for i, vm in ((0, current), (3, old)):
+            self.assertEqual(self.requests[i]["id"], TEMPLATE)
+            self.assertEqual(self.requests[i+1]["id"], vm.id)
+            self.assertEqual(set(self.requests[i+2]), {"v", "id", "request_id", "op",
+                                                       "jit_config", "runner_name", "job_seconds"})
+        by_id = {self.requests[i]["id"]: i for i in (-2, -1)}
+        self.assert_original_status(by_id[old.id])
+        self.assertIs(self.requests[by_id[current.id]]["runner_phases"], True)
+        current.use_snapshot(None)
+        self.assertFalse(current.runner_phases_capable)
+        self.assertIsNone(current.runner_phase_marker)
+
     async def test_probe_reidentifies_before_asking_whether_the_guest_is_ready(self):
         await self.host.probe(self.vm, 2)
         self.assertEqual(self.ops(), ["reidentify", "ready"])
@@ -4051,6 +4549,29 @@ class WarmPoolTest(DaemonCase):
 
     def ready(self, klass="small"):
         return len(self.fcd._warm_alive(klass))
+
+    async def test_warm_jobs_enroll_at_assignment_not_pool_fill_or_take(self):
+        if not hasattr(socket, "SO_PEERCRED"):
+            self.fcd.peer_allowed = lambda sock: True
+        self.host.ready_reply.update(ready=True, runner_phases=True)
+        with patch.object(fcd, "runner_phase_marker", return_value=None) as marker:
+            await self.fill()
+            client = await self.client()
+            taken = await self.create(client)
+            self.assertTrue(taken["warm"])
+            marker.assert_not_called()
+            marker.return_value = (1, 2, 3)
+            await client.call(op="assign", vm=taken["vm"], jit_config="x")
+            marker.assert_called_once_with()
+            self.assertEqual(self.fcd.vms[taken["vm"]].runner_phase_marker, (1, 2, 3))
+            waiting = self.fcd._warm_alive("small")[0]
+            marker.return_value = None
+            await client.call(op="assign", vm=waiting.id, jit_config="x")
+            self.assertEqual(marker.call_count, 2)
+            self.assertIsNone(waiting.runner_phase_marker)
+            await client.call(op="destroy", vm=taken["vm"])
+            await client.call(op="destroy", vm=waiting.id)
+            self.assertFalse(any(event == "runner_phases" for event, _ in self.logs))
 
     async def test_the_pool_is_stocked_to_the_defaults_per_class(self):
         await self.fill()
