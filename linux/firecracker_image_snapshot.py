@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 
 import firecracker_image_vm as vm_tools
@@ -22,6 +23,10 @@ REQUIRED_FIRECRACKER = re.compile(r"v1\.17\.\d+\Z")
 SETTLE_SECONDS = 3
 # Share of the runner install's pages that must be in the snapshot's memory; the libraries are recorded.
 RUNNER_RESIDENT_PERCENT = 90.0
+# Every restore spare and the restore test reflink a class's disk.ext4, and a clone's cost grows with the source's extent
+# count: Dec 13's disks had 322 extents, Dec 19's about 6,890, which slowed restores past the hot-swap limit. A disk above
+# this is refused, and one whose count can't be read is refused too.
+SNAPSHOT_DISK_MAX_EXTENTS = 2000
 
 
 def require(ok, code):
@@ -55,6 +60,42 @@ def firecracker_version(binary, run=vm_tools.command):
 
 def copy_disk(source, destination, run=vm_tools.command):
     run(["cp", "--reflink=auto", "--sparse=always", str(source), str(destination)], timeout=900)
+
+
+def disk_extents(path, run=vm_tools.command):
+    """The file's extent count from filefrag (FIEMAP), or None when it can't be read."""
+    try:
+        out = run(["filefrag", str(path)], timeout=60).stdout.decode(errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r": (\d+) extents? found\s*$", out)
+    return int(match[1]) if match else None
+
+
+def check_disk_layouts(out_root, names, run=vm_tools.command):
+    """Each class's snapshot disk extent count, logged, refused above SNAPSHOT_DISK_MAX_EXTENTS or when unreadable (fail-closed)."""
+    counts = {}
+    for name in names:
+        count = disk_extents(Path(out_root) / name / "disk.ext4", run)
+        print("FC_IMAGE_SNAPSHOT_DISK class=%s extents=%s max=%d" % (name, "null" if count is None else count, SNAPSHOT_DISK_MAX_EXTENTS),
+              file=sys.stderr, flush=True)
+        require(count is not None, "snapshot_disk_extents_unreadable:" + name)
+        require(count <= SNAPSHOT_DISK_MAX_EXTENTS, "snapshot_disk_fragmented:%s:%d>%d" % (name, count, SNAPSHOT_DISK_MAX_EXTENTS))
+        counts[name] = count
+    return counts
+
+
+def record_disk_extents(image_dir, counts):
+    """Add the classes' snapshot disk extent counts to finalize's native/build-report.json, if there is one, replaced whole."""
+    report = Path(image_dir) / "build-report.json"
+    if not report.is_file():
+        return
+    value = json.loads(report.read_text())
+    value["snapshot_disk_extents"] = {**value.get("snapshot_disk_extents", {}), **counts}
+    pending = report.with_name("build-report.json.pending")
+    pending.unlink(missing_ok=True)
+    save(pending, value)
+    os.replace(pending, report)
 
 
 def executable_copy(source, digest, directory):
@@ -246,6 +287,8 @@ def snapshot_all(image_dir, classes, make_vm, overrides=None, verify_load=True, 
             values[name] = snapshot_class(name, image_dir, out_root, make_vm, overrides, verify_load,
                                           scratch_gib=(scratch_gib or {}).get(name), shape=(shapes or {}).get(name), **seams)
             built.append(name)
+    extents = check_disk_layouts(out_root, list(values), seams.get("run", vm_tools.command))
+    record_disk_extents(image_dir, extents)
     entries = {name: {"manifest": name + "/manifest.json", "manifest_sha256": sha(out_root / name / "manifest.json"),
                       "vmstate_sha256": value["files"]["vmstate"]["sha256"], "memory_sha256": value["files"]["memory"]["sha256"],
                       "disk_sha256": value["files"]["disk"]["sha256"]} for name, value in values.items()}
@@ -256,4 +299,4 @@ def snapshot_all(image_dir, classes, make_vm, overrides=None, verify_load=True, 
     save(pending, aggregate)
     os.replace(pending, out_root / "manifest.json")
     return {"snapshots": str(out_root), "manifest_sha256": sha(out_root / "manifest.json"), "classes": list(entries),
-            "built": built, "reused": reused}
+            "built": built, "reused": reused, "disk_extents": extents}

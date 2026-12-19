@@ -784,14 +784,17 @@ class SIMULATEDNativeImageTests(unittest.TestCase):
 
 
 class StoreReflinkTests(unittest.TestCase):
-    """#31463: a builder root on fcd's store clones the image by FICLONE (asset install, finalize) and never byte-copies it; a builder root
-    elsewhere copies with cp --reflink=auto as before. The kernel call is faked, so this runs on any filesystem."""
+    """#31463: a builder root on fcd's store clones the asset rootfs by FICLONE; finalize makes native/rootfs.ext4 with one
+    deliberate byte copy (cp --reflink=never) for a contiguous layout. A builder root elsewhere copies with cp --reflink=auto as before.
+    The kernel call and the commands are faked, so this runs on any filesystem."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="fc-native-reflink-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.calls, self.clones = [], []
+        self.cp = lambda src, dst: shutil.copyfile(src, dst)
+        self.filefrag = lambda path: SimpleNamespace(stdout=(path+": 88 extents found\n").encode(), returncode=0)
 
     def scope(self, store):
         build_root = self.root/"fcd"/"image-builder" if store else self.root/"build"
@@ -806,7 +809,9 @@ class StoreReflinkTests(unittest.TestCase):
     def runner(self, argv, timeout=0):
         self.calls.append(list(argv))
         if argv[0] == "cp":
-            shutil.copyfile(argv[-2], argv[-1])
+            self.cp(argv[-2], argv[-1])
+        if argv[0] == "filefrag":
+            return self.filefrag(argv[-1])
         return SimpleNamespace(stdout=b"", returncode=0)
 
     def clone_file(self, src, dst):
@@ -836,32 +841,95 @@ class StoreReflinkTests(unittest.TestCase):
                 patch.object(image, "mounted", side_effect=lambda rootfs, root, action, run: {"ready": True}):
             return image.finalize(output, output/"builder-seal-receipt.json", run=self.runner)
 
-    def test_on_the_store_finalize_clones_the_export_and_carries_on_past_the_copy(self):
+    def test_on_the_store_finalize_byte_copies_the_export_without_a_clone_and_leaves_the_export_untouched(self):
         exported, output = self.sealed_export(self.scope(store=True))
-        before = exported.read_bytes()
-        result = self.finalize(output, self.clone_file)
+        before, info = exported.read_bytes(), exported.stat()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = self.finalize(output, lambda src, dst: self.fail("FICLONE for native/rootfs.ext4"))
         rootfs = output/"native"/"rootfs.ext4"
-        self.assertEqual(len(self.clones), 1)
-        self.assertEqual(self.clones[0], (exported.stat().st_ino, rootfs.stat().st_ino), "a private clone of the sealed export")
-        self.assertEqual([argv[0] for argv in self.calls], ["e2fsck", "e2fsck"], "fsck, the seal (mounted) and the check ran; no cp")
-        self.assertFalse(any("--reflink=auto" in argv for argv in self.calls))
+        self.assertEqual(self.clones, [])
+        self.assertEqual(self.calls[0], ["cp", "--reflink=never", "--sparse=always", "--no-clobber", str(exported), str(rootfs)])
+        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "filefrag"], "fsck, the seal (mounted), the check, the count")
+        self.assertEqual(self.calls[-1], ["filefrag", str(rootfs)], "the extents of the finished native rootfs")
+        self.assertNotEqual(rootfs.stat().st_ino, exported.stat().st_ino)
         self.assertEqual((rootfs.read_bytes(), exported.read_bytes()), (before, before))
+        after = exported.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns, after.st_size), (info.st_ino, info.st_mtime_ns, info.st_size), "the sealed export is not rewritten")
         manifest = json.loads((output/"native"/"manifest.json").read_text())
         self.assertEqual(manifest["build"]["id"], ID)
         self.assertEqual(result["manifest_sha256"], image.sha(output/"native"/"manifest.json"))
+        report = json.loads((output/"native"/"build-report.json").read_text())
+        self.assertEqual(report["native_rootfs_extents"], {"count": 88, "reason": None})
+        self.assertIn("FC_IMAGE_NATIVE rootfs_extents=88\n", stderr.getvalue())
 
-    def test_on_the_store_a_refused_export_clone_names_its_errno_and_writes_no_native_image(self):
-        for code, name in ((image.errno.EXDEV, "EXDEV"), (image.errno.EOPNOTSUPP, "EOPNOTSUPP")):
-            with self.subTest(errno=name):
-                build_root = self.scope(store=True)
-                exported, output = self.sealed_export(build_root)
-                with self.assertRaisesRegex(RuntimeError, "^export_reflink_refused:" + name + "$"):
-                    self.finalize(output, self.refuse(code))
+    def test_on_the_store_a_failed_or_timed_out_copy_is_named_and_writes_no_native_image(self):
+        def exits(src, dst):
+            Path(dst).write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, ["cp"])
+
+        def times_out(src, dst):
+            Path(dst).write_bytes(b"partial")
+            raise subprocess.TimeoutExpired(["cp"], image.NATIVE_COPY_TIMEOUT)
+
+        for name, cp, code in (("exit", exits, "native_copy_failed:exit_1"), ("timeout", times_out, "native_copy_failed:timeout")):
+            with self.subTest(name):
+                exported, output = self.sealed_export(self.scope(store=True))
+                info = exported.stat()
+                self.cp, self.calls = cp, []
+                with self.assertRaisesRegex(RuntimeError, "^"+code+"$"):
+                    self.finalize(output, lambda src, dst: self.fail("FICLONE for native/rootfs.ext4"))
                 self.assertFalse((output/"native").exists(), "no native/rootfs.ext4, and no half-made native/ to block a rerun")
-                self.assertEqual(self.calls, [], "no byte copy, no fsck")
-                self.assertTrue(exported.exists())
+                self.assertEqual([argv[0] for argv in self.calls], ["cp"], "no fsck, no seal")
+                self.assertEqual((exported.stat().st_ino, exported.stat().st_mtime_ns), (info.st_ino, info.st_mtime_ns))
                 shutil.rmtree(self.root/"fcd")
                 shutil.rmtree(output)
+
+    def test_on_the_store_a_copy_that_differs_from_the_receipt_is_export_copy_mismatch_and_writes_no_native_image(self):
+        def wrong_bytes(src, dst):
+            Path(dst).write_bytes(bytes(4096))
+
+        def short(src, dst):
+            Path(dst).write_bytes(Path(src).read_bytes()[:-1])
+
+        for name, cp in (("sha256", wrong_bytes), ("size", short)):
+            with self.subTest(name):
+                exported, output = self.sealed_export(self.scope(store=True))
+                self.cp, self.calls = cp, []
+                with self.assertRaisesRegex(RuntimeError, "^export_copy_mismatch$"):
+                    self.finalize(output, lambda src, dst: self.fail("FICLONE for native/rootfs.ext4"))
+                self.assertFalse((output/"native").exists())
+                self.assertEqual([argv[0] for argv in self.calls], ["cp"], "no fsck, no seal")
+                self.assertTrue(exported.is_file())
+                shutil.rmtree(self.root/"fcd")
+                shutil.rmtree(output)
+
+    def test_an_unreadable_extent_count_is_recorded_as_null_with_its_reason_and_the_build_goes_on(self):
+        def raises(error):
+            return lambda path: (_ for _ in ()).throw(error)
+
+        cases = (("missing", raises(FileNotFoundError(image.errno.ENOENT, "filefrag")), "filefrag_unavailable_ENOENT"),
+                 ("exit", raises(subprocess.CalledProcessError(1, ["filefrag"])), "filefrag_exit_1"),
+                 ("timeout", raises(subprocess.TimeoutExpired(["filefrag"], 60)), "filefrag_timeout"),
+                 ("unparsed", lambda path: SimpleNamespace(stdout=b"FIEMAP unsupported\n", returncode=0), "filefrag_output_unparsed"))
+        for name, filefrag, reason in cases:
+            with self.subTest(name):
+                exported, output = self.sealed_export(self.scope(store=True))
+                self.filefrag = filefrag
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    result = self.finalize(output, lambda src, dst: self.fail("FICLONE for native/rootfs.ext4"))
+                self.assertEqual(result["native"], str(output/"native"))
+                report = json.loads((output/"native"/"build-report.json").read_text())
+                self.assertEqual(report["outcome"], "NATIVE_BUILD_READY_NOT_CI_QUALIFIED")
+                self.assertEqual(report["native_rootfs_extents"], {"count": None, "reason": reason})
+                self.assertIn("FC_IMAGE_NATIVE rootfs_extents=null reason="+reason+"\n", stderr.getvalue())
+                shutil.rmtree(self.root/"fcd")
+                shutil.rmtree(output)
+
+    def test_a_single_extent_is_counted(self):
+        self.filefrag = lambda path: SimpleNamespace(stdout=(path+": 1 extent found\n").encode(), returncode=0)
+        self.assertEqual(image.extent_count(Path("/x/rootfs.ext4"), self.runner), {"count": 1, "reason": None})
 
     def test_a_refusal_is_named_eopnotsupp_where_errno_calls_it_enotsup(self):
         with patch.dict(image.errno.errorcode, {image.errno.EOPNOTSUPP: "ENOTSUP"}):  # Linux: one number, named ENOTSUP
@@ -870,9 +938,10 @@ class StoreReflinkTests(unittest.TestCase):
 
     def test_on_root_finalize_copies_with_cp_as_before_and_carries_on_past_the_copy(self):
         exported, output = self.sealed_export(self.scope(store=False))
-        self.finalize(output, lambda src, dst: self.fail("FICLONE off the store"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.finalize(output, lambda src, dst: self.fail("FICLONE off the store"))
         self.assertEqual(self.calls[0], ["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(output/"native"/"rootfs.ext4")])
-        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck"])
+        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "filefrag"])
         self.assertTrue((output/"native"/"manifest.json").is_file())
 
     def assets_fixture(self, build_root, boot=b"KERNEL"):

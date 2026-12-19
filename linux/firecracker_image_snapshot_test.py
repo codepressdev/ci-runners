@@ -1,11 +1,15 @@
 """SIMULATED snapshot and acceptance-check flows against a scripted fake VM; never boots KVM."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import firecracker_image_check as check
 import firecracker_image_snapshot as snap
@@ -14,6 +18,7 @@ import firecracker_image_vm as vm_tools
 WARM = {"state": "done", "files": 270, "bytes": 130 << 20, "unreadable": 0, "seconds": 0.8}
 READY = {"ready": True, "docker_ready": True, "ipv6_loopback": True, "balloon": True, "runner_processes": 0,
          "runner_warm": WARM, "job": {"state": "not_launched"}, "uptime_s": 3.0}
+DISK_EXTENTS = snap.disk_extents  # the real reading; Fixture replaces the module's
 LOOPBACK = {"loopbackIPv4": True, "loopbackIPv6": True, "localhostFamilies": [2, 10], "curlLocalhostIPv6Only": True}
 
 
@@ -121,6 +126,11 @@ class Fixture(unittest.TestCase):
         inputs["firecracker"] = {"file": str(self.firecracker), "sha256": sha(self.firecracker.read_bytes())}
         (self.image / "manifest.json").write_text(json.dumps({"schema": 1, "rootfs": {"sha256": sha(b"ROOTFS")}, **inputs}))
         self.world, self.clock = World(), Clock()
+        # The snapshot disks' extent counts (filefrag on the host): a test filesystem's own layout is not what is tested.
+        self.disk_extents = {}
+        extents = patch.object(snap, "disk_extents", side_effect=lambda path, run=None: self.disk_extents.get(Path(path).parent.name, 322))
+        extents.start()
+        self.addCleanup(extents.stop)
 
     def install_firecracker(self, version):
         self.firecracker.unlink(missing_ok=True)
@@ -434,6 +444,72 @@ class SIMULATEDSnapshotTests(Fixture):
         self.assertEqual(aggregate["image_manifest_sha256"], sha((self.image / "manifest.json").read_bytes()))
         with self.assertRaisesRegex(RuntimeError, "unknown_class"):
             snap.snapshot_all(self.image, ("huge",), self.make)
+
+
+class SnapshotDiskLayoutTests(Fixture):
+    """A class's snapshot disk with more than SNAPSHOT_DISK_MAX_EXTENTS extents, or an unreadable count, fails the snapshot
+    stage (fail-closed); the counts are logged and recorded in native/build-report.json."""
+
+    def run_all(self, classes=("small", "medium", "large")):
+        with patch.object(snap.sys, "stderr", self.log):
+            return snap.snapshot_all(self.image, classes, self.make, clock=self.clock, wait=self.clock.wait, sync=lambda: None, stamp="t1",
+                                     residency=lambda out: self.resident)
+
+    def setUp(self):
+        super().setUp()
+        self.log = io.StringIO()
+        (self.image / "build-report.json").write_text(json.dumps({"outcome": "NATIVE_BUILD_READY_NOT_CI_QUALIFIED", "native_rootfs_extents": {"count": 88, "reason": None}}))
+
+    def test_disks_at_or_below_the_limit_pass_and_their_counts_are_logged_and_recorded(self):
+        self.disk_extents = {"small": 322, "medium": snap.SNAPSHOT_DISK_MAX_EXTENTS}
+        result = self.run_all()
+        self.assertEqual(result["disk_extents"], {"small": 322, "medium": 2000, "large": 322})
+        report = json.loads((self.image / "build-report.json").read_text())
+        self.assertEqual(report["snapshot_disk_extents"], {"small": 322, "medium": 2000, "large": 322})
+        self.assertEqual((report["outcome"], report["native_rootfs_extents"]["count"]), ("NATIVE_BUILD_READY_NOT_CI_QUALIFIED", 88), "finalize's report kept")
+        self.assertFalse((self.image / "build-report.json.pending").exists())
+        self.assertIn("FC_IMAGE_SNAPSHOT_DISK class=medium extents=2000 max=2000\n", self.log.getvalue())
+
+    def test_a_disk_above_the_limit_fails_the_stage_and_writes_no_aggregate(self):
+        self.disk_extents = {"medium": snap.SNAPSHOT_DISK_MAX_EXTENTS + 1}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_disk_fragmented:medium:2001>2000$"):
+            self.run_all()
+        self.assertFalse((self.image / "snapshots/manifest.json").exists())
+        self.assertNotIn("snapshot_disk_extents", json.loads((self.image / "build-report.json").read_text()))
+        self.assertIn("FC_IMAGE_SNAPSHOT_DISK class=medium extents=2001 max=2000\n", self.log.getvalue())
+
+    def test_a_reused_class_whose_disk_is_fragmented_is_refused_too(self):
+        self.run_all(("small",))
+        self.disk_extents = {"small": 6890}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_disk_fragmented:small:6890>2000$"):
+            self.run_all(("large",))
+
+    def test_an_unreadable_count_fails_closed(self):
+        self.disk_extents = {"large": None}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_disk_extents_unreadable:large$"):
+            self.run_all()
+        self.assertFalse((self.image / "snapshots/manifest.json").exists())
+        self.assertIn("FC_IMAGE_SNAPSHOT_DISK class=large extents=null max=2000\n", self.log.getvalue())
+
+    def test_the_count_is_read_with_filefrag_through_the_run_seam(self):
+        calls = []
+
+        def run(stdout=None, error=None):
+            def call(argv, timeout=0):
+                calls.append(list(argv))
+                if error:
+                    raise error
+                return SimpleNamespace(stdout=stdout, returncode=0)
+            return call
+
+        disk = self.image / "disk.ext4"
+        self.assertEqual(DISK_EXTENTS(disk, run(str(disk).encode() + b": 322 extents found\n")), 322)
+        self.assertEqual(calls, [["filefrag", str(disk)]])
+        self.assertEqual(DISK_EXTENTS(disk, run(str(disk).encode() + b": 1 extent found\n")), 1)
+        for name, call in (("unparsed", run(b"FIEMAP unsupported\n")), ("exit", run(error=subprocess.CalledProcessError(1, ["filefrag"]))),
+                           ("timeout", run(error=subprocess.TimeoutExpired(["filefrag"], 60))), ("missing", run(error=FileNotFoundError(2, "filefrag")))):
+            with self.subTest(name):
+                self.assertIsNone(DISK_EXTENTS(disk, call))
 
 
 class SIMULATEDCheckTests(Fixture):

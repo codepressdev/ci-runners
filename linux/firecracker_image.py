@@ -35,8 +35,9 @@ GIB = 1024**3
 SIGNER = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
 BUILD_ROOT = Path(NAMES.firecracker_build)
 # fcd's XFS store (fcd.Config.root, ci_install.FCD_ROOT). A builder root inside it shares a filesystem with the image builds
-# (image_refresh.py's REFRESH_VAR_LIB): there the image is never byte-copied. The asset rootfs and finalize's native copy are
-# reflink clones, and a refused clone stops the build with its reason. A builder root elsewhere copies as it always did.
+# (image_refresh.py's REFRESH_VAR_LIB): there the asset rootfs is a reflink clone, and a refused clone stops the build with its reason.
+# finalize's native copy is the one deliberate byte copy, on the store, for a contiguous layout. A builder root elsewhere
+# copies as it always did.
 STORE = Path("/var/lib/fcd")
 FICLONE = 0x40049409
 BOOT_COPY_MAX = 64 * 1024**2  # on the store, the boot files and records install byte-copies (never the image): refused above this in total
@@ -535,6 +536,37 @@ def seal_root(root, expected, receipt, expected_inputs_sha, need_docker=True):
     return result
 
 
+# finalize's store-mode byte copy of the sealed export: about 20 GiB of data under the image phase's 80 MB/s write cap
+# (REFRESH_STORE_WBPS) takes about 270 s; this allows over four times that.
+NATIVE_COPY_TIMEOUT = 1200
+
+
+def native_copy(exported, rootfs, run):
+    """Byte-copy the sealed export into a new native rootfs, skipping holes: never a reflink, so the copy gets fresh, contiguous
+    extents. A failing or timed-out cp raises RuntimeError("native_copy_failed:<exit_N|timeout>")."""
+    try:
+        run(["cp", "--reflink=never", "--sparse=always", "--no-clobber", str(exported), str(rootfs)], timeout=NATIVE_COPY_TIMEOUT)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("native_copy_failed:exit_"+str(error.returncode)) from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("native_copy_failed:timeout") from None
+
+
+def extent_count(path, run):
+    """The file's extent count from filefrag (FIEMAP), as {"count": n, "reason": None}. One that can't be read is
+    {"count": None, "reason": <why>} and never fails the build."""
+    try:
+        out = run(["filefrag", str(path)], timeout=60).stdout.decode(errors="replace")
+    except OSError as error:
+        return {"count": None, "reason": "filefrag_unavailable_"+errno_name(error.errno or 0)}
+    except subprocess.CalledProcessError as error:
+        return {"count": None, "reason": "filefrag_exit_"+str(error.returncode)}
+    except subprocess.TimeoutExpired:
+        return {"count": None, "reason": "filefrag_timeout"}
+    match = re.search(r": (\d+) extents? found\s*$", out)
+    return {"count": int(match[1]), "reason": None} if match else {"count": None, "reason": "filefrag_output_unparsed"}
+
+
 def finalize(output, receipt_file, run=command):
     output = Path(output)
     receipt = json.loads(regular(receipt_file).read_text())
@@ -552,16 +584,20 @@ def finalize(output, receipt_file, run=command):
     destination = output/"native";destination.mkdir(mode=0o700)
     rootfs = destination/"rootfs.ext4"
     if reflink_only():
-        # A private clone: seal_root writes to it, and the sealed export keeps its blocks unmodified.
+        # One deliberate byte copy on the store, the only image-sized one: the sealed export carries the builder VM's
+        # copy-on-write layout (thousands of extents), and every later reflink (cold-boot image, shards, snapshots, each restore
+        # spare) inherits whatever layout native/ has. A fresh write lays it out contiguously. The export stays as it is.
         try:
-            clone(exported, rootfs, "export_reflink_refused")
-        except RuntimeError:
-            destination.rmdir()
+            native_copy(exported, rootfs, run)
+            require(rootfs.stat().st_size == rootfs_gib(cfg)*GIB and sha(rootfs) == receipt["sha256"], "export_copy_mismatch")
+            fsck(rootfs, run)
+        except BaseException:
+            shutil.rmtree(destination)
             raise
     else:
         run(["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(rootfs)], timeout=900)
-    require(rootfs.stat().st_size == rootfs_gib(cfg)*GIB and sha(rootfs) == receipt["sha256"], "export_copy_mismatch")
-    fsck(rootfs, run)
+        require(rootfs.stat().st_size == rootfs_gib(cfg)*GIB and sha(rootfs) == receipt["sha256"], "export_copy_mismatch")
+        fsck(rootfs, run)
     root = destination/"mount";root.mkdir()
     need_docker = profiles.readiness(summary)["docker"]
     result = mounted(rootfs, root, lambda r: seal_root(r, sources, receipt, sha(output/"guest-inputs.json"), need_docker), run)
@@ -570,8 +606,11 @@ def finalize(output, receipt_file, run=command):
     value["origin"] = {**cfg["origin"], "verification": json.loads((output/"verified-inputs.json").read_text())["signature_proofs"]}
     value["build"] = {"id": identity, "readiness": result, "seal_receipt_sha256": sha(receipt_file)}
     save(destination/"manifest.json", value)
+    extents = extent_count(rootfs, run)
+    print("FC_IMAGE_NATIVE rootfs_extents="+("null reason="+extents["reason"] if extents["count"] is None else str(extents["count"])),
+          file=sys.stderr, flush=True)
     save(destination/"build-report.json", {"outcome": "NATIVE_BUILD_READY_NOT_CI_QUALIFIED", "build": value["build"],
-                                          "manifest_sha256": sha(destination/"manifest.json")})
+                                          "manifest_sha256": sha(destination/"manifest.json"), "native_rootfs_extents": extents})
     return {"native": str(destination), "manifest_sha256": sha(destination/"manifest.json")}
 
 
