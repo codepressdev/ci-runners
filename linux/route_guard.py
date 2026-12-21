@@ -32,7 +32,9 @@ the public `/health` the tunnel serves (config.json `public_url`; unset, the pub
   (the scheduler's `oldest_unserved_s`), unless the scheduler says that class is
   waiting for room (below), or the wait is pacing or one stranded job (`unserved_explained`):
   admission's latest refusal is `settle` within `capacity_restore_s` and the job has waited at
-  most `queued_unserved_s + capacity_restore_s`; or the class bound more jobs in
+  most `queued_unserved_s + capacity_restore_s`, or longer while the class still binds jobs in
+  `never_online_window_s` (pacing caps creates per round, so a deep burst outwaits any fixed
+  grace; 2026-12-21 20:52 a small burst flipped every route at 214 s); or the class bound more jobs in
   `never_online_window_s` than it has unserved, with its queue-wait p90 over
   `latency_window_s` within `latency_p95_max_s`. Once one job GitHub never handed
   to a runner, during settle pacing, turned every route off while medium served p90 3 s.
@@ -599,8 +601,10 @@ def unserved_explained(cfg, status, kind, age, view):
 
     "settle": on a status with `last_capacity_refusal`, admission's latest refusal of all
     (`last_refusal`) is `settle` pacing no older than `capacity_restore_s`, and the job has
-    waited no longer than `queued_unserved_s + capacity_restore_s`. Pacing spaces starts out;
-    it cannot explain a wait longer than that grace.
+    waited no longer than `queued_unserved_s + capacity_restore_s`, or longer while the class
+    still binds jobs to runners in the last `never_online_window_s`. Pacing caps the VMs
+    created per round, so a deep burst's last jobs wait past any fixed grace while the class
+    serves; a class that stops binding loses this within `never_online_window_s`.
     "stranded": the class bound more jobs to runners in the last `never_online_window_s` than
     it has unserved now, and its queued -> first step p90 over `latency_window_s` is within
     `latency_p95_max_s`. The class is serving; its old job is one GitHub has not handed to an
@@ -611,10 +615,12 @@ def unserved_explained(cfg, status, kind, age, view):
         return None
     try:
         admission, now = status["admission"], float(status["now"])
+        windows = status.get("runner_health_windows") or {}
+        binding = int((windows.get(str(cfg.never_online_window_s)) or {}).get(kind, {}).get("job_bound") or 0) > 0
         if "last_capacity_refusal" in admission and admission.get("last_refusal") is not None:
             refusal, at = admission["last_refusal"]
             if (refusal == "settle" and 0.0 <= now - float(at) <= cfg.capacity_restore_s
-                    and age <= cfg.queued_unserved_s + cfg.capacity_restore_s):
+                    and (age <= cfg.queued_unserved_s + cfg.capacity_restore_s or binding)):
                 return "settle"
         bound = status["runner_health_windows"][str(cfg.never_online_window_s)][kind]["job_bound"]
         waits = status["latency_windows_by_class"][str(cfg.latency_window_s)][kind]

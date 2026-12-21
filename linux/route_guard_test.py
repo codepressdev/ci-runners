@@ -2843,6 +2843,22 @@ class StuckJobTests(unittest.TestCase):
                 status["queue"]["medium"]["oldest_unserved_s"] = age
                 self.assertEqual(self.judged(status)[0], ([], expected))
 
+    def test_settle_explains_a_deep_burst_past_the_grace_while_the_class_binds(self):
+        # 2026-12-21 20:52:46 UTC: a small burst paced by settle flipped every route at 214 s while small kept
+        # starting jobs. Past the grace, pacing still explains the wait while the class binds jobs to runners.
+        status = self.incident()
+        status["queue"]["medium"].update(queued=40, unserved=40, oldest_unserved_s=214.0)
+        status["latency_windows_by_class"]["600"]["medium"].update(p90=121.0)  # not stranded: a slow burst
+        (service, immediate), explained = self.judged(status)
+        self.assertEqual((service, immediate), ([], []))
+        self.assertEqual(explained["paced"], {"medium": "queued_unserved:medium:214s:settle"})
+        # A class that stopped binding is not pacing, and a settle older than the restore window explains nothing.
+        self.assertEqual(self.judged(self.nothing_bound(status))[0], ([], ["queued_unserved:medium:214s"]))
+        status = self.incident()
+        status["queue"]["medium"].update(queued=40, unserved=40, oldest_unserved_s=214.0)
+        status["latency_windows_by_class"]["600"]["medium"].update(p90=121.0)
+        self.assertEqual(self.judged(self.no_settle(status, age=121.0))[0], ([], ["queued_unserved:medium:214s"]))
+
     def test_settle_counts_only_on_a_status_that_keeps_capacity_refusals_apart(self):
         # An older scheduler's last_refusal was its only refusal: today's 30 s window applies to settle there.
         status = self.nothing_bound(self.incident())
