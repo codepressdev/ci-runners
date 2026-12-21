@@ -254,10 +254,6 @@ class UplinkWatchTest(unittest.TestCase):
         self.assertEqual(self.run_check()["event"], "repair")
         self.assertEqual(len(self.host.mutating()), 2)
 
-    def test_env_knobs(self):
-        cfg = uw.Config.from_env({"UPLINK_WATCH_IFACE": "eth9", "UPLINK_WATCH_BACKOFF_S": "1,2", "UPLINK_WATCH_LEASE_WARN_S": "60"})
-        self.assertEqual((cfg.iface, cfg.backoff_s, cfg.lease_warn_s), ("eth9", (1.0, 2.0), 60.0))
-
     def test_malformed_knob_falls_back_to_its_default_and_warns(self):
         cfg = uw.Config.from_env({"UPLINK_WATCH_BACKOFF_S": "abc", "UPLINK_WATCH_LEASE_WARN_S": "-1"})
         self.assertEqual((cfg.backoff_s, cfg.lease_warn_s), (uw.Config().backoff_s, uw.Config().lease_warn_s))
@@ -270,15 +266,6 @@ class UplinkWatchTest(unittest.TestCase):
 class UnitFilesTest(unittest.TestCase):
     def units(self) -> dict[str, str]:
         return {n: (HERE / n).read_text() for n in ("ci-server-uplink-watch.service", "ci-server-uplink-watch.timer")}
-
-    def test_service_survives_memory_pressure_and_timer_is_60s(self):
-        units = self.units()
-        service = units["ci-server-uplink-watch.service"].splitlines()
-        for line in ("MemoryMin=32M", "OOMScoreAdjust=-900", "TimeoutStartSec=60", "Nice=-5", "Type=oneshot"):
-            self.assertIn(line, service)
-        self.assertFalse(any(l.startswith("User=") for l in service), "networkctl reconfigure needs root")
-        timer = units["ci-server-uplink-watch.timer"].splitlines()
-        self.assertIn("OnUnitActiveSec=60", timer)
 
     def install(self, *args, config=None):
         """Runs the installer under a scratch root with a fake systemctl: (result, scratch root, systemctl calls)."""

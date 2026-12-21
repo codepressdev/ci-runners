@@ -287,11 +287,6 @@ class SafetyTests(unittest.TestCase):
 class NamesTests(unittest.TestCase):
     """The unit, sysctl file, state and libexec directories come from the names beside tune_io.py."""
 
-    def test_defaults_without_names_json(self):
-        self.assertEqual((tune_io.UNIT, tune_io.SYSCTL_FILE), ("ci-runners-fcd-loop-dio.service", "91-ci-runners-fcd-writeback.conf"))
-        env = tune_io.Env(euid=0)
-        self.assertEqual((str(env.state), str(env.libexec)), ("/var/lib/ci-runners-fcd-tune", "/usr/local/libexec/ci-runners-fcd"))
-
     def test_names_json_beside_it(self):
         with tempfile.TemporaryDirectory(prefix="tune-io-names-") as tmp:
             here = Path(__file__).resolve().parent

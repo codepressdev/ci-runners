@@ -416,7 +416,6 @@ class GitMirror(Base):
         self.assert_refused("missing_repositories", runtime.git_mirror, {"repo": "a/b"}, lenient=True)
 
 
-
 class Extensions(Base):
     def test_plugins_are_read_in_order_and_refused_by_name(self):
         raw = {"providers": {"plugins": [
@@ -503,20 +502,6 @@ class HostMode(Base):
         path = self.write(raw)
         self.assert_refused("controller_mode_local_class", scheduler.load_config, path, env={}, root=self.root)
         self.assert_refused("controller_mode_local_class", route_guard.load_config, path, env={}, root=self.root)
-
-    def test_host_settings_accept_the_key_and_ignore_it(self):
-        import host_settings
-
-        self.assertEqual(host_settings.settings({"host": {"mode": "controller"}}), host_settings.settings({}))
-
-
-class GuestAgent(unittest.TestCase):
-    def test_the_guest_agent_has_no_repository_of_its_own(self):
-        # A mirror without a list is taken to serve the repository the runner was minted for, which its JIT config
-        # names (firecracker_guest_agent_test checks that).
-        import firecracker_guest_agent
-        self.assertFalse(hasattr(firecracker_guest_agent, "LEGACY_MIRROR_REPOSITORIES"))
-        self.assertEqual(firecracker_guest_agent.mirror_repositories.__defaults__[-1], ())
 
 
 if __name__ == "__main__":

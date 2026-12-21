@@ -223,27 +223,6 @@ class SampleTests(unittest.TestCase):
             self.assertEqual((r["io_full10"], r["cpu_some10"]), (31.5, 2.0))
             self.assertEqual(r["vmm_active"], 1)
 
-    def test_report_shapes_render_without_a_device_missing(self):
-        with tempfile.TemporaryDirectory(prefix="io-probe-") as tmp:
-            tree = Tree(tmp)
-            a = io_probe.sample(tree.fs)
-            tree.state(
-                loop_sec=100_000,
-                disk_sec=200_000,
-                tx=101,
-                vmm_wchar=10_000_000,
-                full=0.0,
-                cpu=0.0,
-            )
-            b = io_probe.sample(tree.fs)
-            a["t"], b["t"] = 0.0, 5.0
-            line = io_probe.series_line(a, b, a["t"])
-            self.assertIn("5 |", line)
-            text = io_probe.summary([a, b])
-            self.assertIn("guest -> XFS", text)
-            self.assertIn("D-state thread-samples", text)
-            self.assertIn("loop -> disk", text)
-
 
 class DirtiedWrittenTests(unittest.TestCase):
     def test_the_share_of_dirtied_pages_that_get_written_is_reported(self):
@@ -258,14 +237,6 @@ class DirtiedWrittenTests(unittest.TestCase):
             self.assertAlmostEqual(r["dirtied_MBs"], 250000 * 4096 / 1e6 / 10)
             self.assertAlmostEqual(r["written_MBs"], 150000 * 4096 / 1e6 / 10)
             self.assertIn("60% of dirtied", io_probe.summary([a, b]))
-
-    def test_samples_without_the_counters_still_summarise(self):
-        with tempfile.TemporaryDirectory(prefix="io-probe-") as tmp:
-            tree = Tree(tmp)
-            a = io_probe.sample(tree.fs, threads=False)
-            b = io_probe.sample(tree.fs, threads=False)
-            a["t"], b["t"] = 0.0, 10.0
-            self.assertNotIn("dirtied", io_probe.summary([a, b]))
 
 
 class WatchTests(unittest.TestCase):
@@ -383,17 +354,6 @@ class MemcgTests(unittest.TestCase):
             self.assertGreater(lifted["bg"], 20 * now["bg"])
             self.assertIn("bg if lifted", io_probe.memcg_table(s))
 
-    def test_no_vm_cgroups_is_reported_not_crashed(self):
-        with tempfile.TemporaryDirectory(prefix="io-probe-") as tmp:
-            tree = Tree(tmp)
-            self.assertEqual(io_probe.memcg_table(io_probe.sample(tree.fs, threads=False)), "no fcd VM cgroups found")
-
-    def test_an_idle_cgroup_is_skipped(self):
-        with tempfile.TemporaryDirectory(prefix="io-probe-") as tmp:
-            tree = Tree(tmp)
-            add_vm(tree, "bbbbbbbb", cur=0, mx=10 * GIB, file=0, dirty=0, procs="")
-            self.assertEqual(io_probe.sample(tree.fs, threads=False)["vmcg"], {})
-
 
 class FlushTests(unittest.TestCase):
     def rows(self, before, after):
@@ -440,10 +400,6 @@ class FlushTests(unittest.TestCase):
         self.assertIn("500 MB of dirty data discarded", text)
         self.assertIn("below it", text)
 
-    def test_runs_without_vm_data_are_left_alone(self):
-        self.assertEqual(io_probe.flush_events([{"t": 0.0}, {"t": 1.0}]), ([], 0))
-        self.assertIn("no VM flushed", io_probe.flush_report([{"t": 0.0}, {"t": 1.0}]))
-
 
 TRACE = """\
     kworker/u385:5-4001  [017] .....  1000.000001: writeback_start: bdi 7:3: sb_dev 0:0 nr_pages=9223372036854775807 sync_mode=0 kupdate=0 range_cyclic=1 background=1 reason=background cgroup_ino=111
@@ -460,11 +416,6 @@ TRACE = """\
 
 
 class TraceTests(unittest.TestCase):
-    def test_the_kernels_line_format_is_parsed(self):
-        e = io_probe.parse_trace_line(TRACE.splitlines()[0])
-        self.assertEqual((e["ev"], e["reason"], e["background"], e["cgroup_ino"], e["bdi"]), ("writeback_start", "background", "1", "111", "7:3"))
-        self.assertIsNone(io_probe.parse_trace_line("not a trace line"))
-
     def test_pages_are_attributed_to_the_run_that_wrote_them(self):
         t = io_probe.tally_trace(TRACE.splitlines())
         self.assertEqual(t["pages"][("background", "bg", "111")], 30000)

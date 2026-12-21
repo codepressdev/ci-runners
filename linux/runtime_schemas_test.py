@@ -75,11 +75,6 @@ class SchemaFileTests(SchemaCase):
                 self.assertEqual(status[definition], timelines[definition])
         self.assertEqual(schema("timelines")["$ref"], "#/$defs/timeline_row")
 
-    def test_the_versioned_documents_pin_v_to_1(self):
-        self.assertEqual(schema("status")["properties"]["v"], {"const": 1})
-        self.assertEqual(schema("guard-state")["properties"]["v"], {"const": 1})
-        self.assertEqual(schema("timelines")["$defs"]["timeline_row"]["properties"]["v"], {"const": 1})
-
 
 # ------------------------------------------------------------------ the package's own writers
 

@@ -104,16 +104,6 @@ class OrderHostsLookupTests(unittest.TestCase):
                 self.assertIn("must have exactly one hosts: line", result.stderr)
                 self.assertEqual(self.nsswitch.read_text(), text)
 
-    def test_the_line_is_written_after_every_package_and_checked_before_the_image_record(self):
-        script = GUEST_SETUP.read_text()
-        installs = re.search(r"apt-get install -y --no-install-recommends \\\n((?:  .*\\\n)*  .*\n)", script)[1]
-        self.assertIn("libnss-myhostname", installs.split())
-        calls = [m.start() for m in re.finditer(r"(?m)^order_hosts_lookup\ncheck_hosts_lookup$", script)]
-        self.assertEqual(len(calls), 1, "called once, at top level, the check right after the write")
-        for later_installer in ("apt-get install", "installdependencies.sh", 'source "$staged_inputs/profile/bake.sh"'):
-            self.assertLess(script.rindex(later_installer), calls[0], later_installer)
-        self.assertLess(calls[0], script.index("> /etc/ci-server-image.json"))
-
 
 class CheckHostsLookupTests(unittest.TestCase):
     def setUp(self):

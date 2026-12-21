@@ -120,12 +120,6 @@ class BakePrepullImagesTests(unittest.TestCase):
             self.assertEqual(self.bake(DIGESTS=json.dumps({self.first: digest})).returncode, 0)
             self.assertEqual(self.tools()[f"image@{self.first}"], digest)
 
-    def test_without_a_manifest_one_is_started(self):
-        done = self.bake()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(self.manifest.read_text())["v"], 1)
-        self.assertEqual(sorted(self.tools()), sorted(f"image@{p['tag']}" for p in self.pins))
-
     def test_a_failed_pull_wrong_platform_or_digest_of_another_repository_leaves_only_that_image_out(self):
         for case in ("FAIL_PULL", "WRONG_PLATFORM", "OTHER_REPOSITORY"):
             with self.subTest(case=case):

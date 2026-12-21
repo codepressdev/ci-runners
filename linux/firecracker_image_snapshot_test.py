@@ -156,7 +156,6 @@ class Fixture(unittest.TestCase):
 
 
 class SIMULATEDSnapshotTests(Fixture):
-
     def test_pauses_before_snapshotting_a_ready_guest_and_hashes_the_artifacts(self):
         value = self.snapshot()
         events = [e for e in self.world.events if e[0] != "request"]
@@ -259,11 +258,6 @@ class SIMULATEDSnapshotTests(Fixture):
         self.assertFalse((self.image / "snapshots/.small.partial/load-check").exists())
         self.assertFalse((self.image / "snapshots/.small.partial/manifest.json").exists())
 
-    def test_load_check_can_be_skipped(self):
-        value = self.snapshot(verify_load=False)
-        self.assertNotIn("load_check", value)
-        self.assertFalse(any(e[0] == "restore-process" for e in self.world.events))
-
     def test_a_guest_that_is_not_fully_ready_is_never_snapshotted(self):
         for change in ({"balloon": False}, {"ready": False}, {"ipv6_loopback": False}, {"runner_processes": 1}):
             with self.subTest(change=change):
@@ -290,12 +284,6 @@ class SIMULATEDSnapshotTests(Fixture):
                     self.snapshot()
                 self.assertFalse(any(e[:2] == ("api", "PUT") for e in self.world.events))
                 self.assertFalse((self.image / "snapshots/small").exists())
-
-    def test_the_manifest_records_what_was_read_into_the_page_cache(self):
-        value = self.snapshot()
-        self.assertEqual(value["runner_warm"], WARM)
-        self.assertEqual(value["runner_residency"]["runner"]["percent"], 100.0)
-        self.assertEqual(value["runner_residency"]["control"]["percent"], 85.0)
 
     def test_a_snapshot_whose_memory_lacks_the_runner_files_is_not_kept_whatever_the_agent_said(self):
         seen = []

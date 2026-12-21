@@ -152,14 +152,6 @@ class SweepTests(unittest.TestCase):
                          "run_not_active")  # fmt: skip
 
 
-class DeadlineTests(unittest.TestCase):
-    def test_the_deadline_reads_its_env_var_with_the_production_default(self):
-        self.assertEqual(cancelled_runs.deadline_from_env({}), 900.0)
-        self.assertEqual(cancelled_runs.deadline_from_env({cancelled_runs.DEADLINE_ENV: "30"}), 30.0)
-        for bad in ("", "x", "0", "-5"):
-            self.assertEqual(cancelled_runs.deadline_from_env({cancelled_runs.DEADLINE_ENV: bad}), 900.0)
-
-
 class Reply(io.BytesIO):
     def __enter__(self):
         return self

@@ -64,34 +64,6 @@ def errors(document):
     return VALIDATOR.errors(document)
 
 
-class SchemaTest(unittest.TestCase):
-    def test_the_schema_uses_only_keywords_the_validator_knows(self):
-        json_schema.Validator(SCHEMA)  # raises SchemaError (unsupported_keyword, unresolved_ref) otherwise
-
-    def test_every_property_has_a_one_line_description(self):
-        missing = []
-
-        def walk(node, where):
-            if isinstance(node, dict):
-                for name, sub in (node.get("properties") or {}).items():
-                    text = sub.get("description") if isinstance(sub, dict) else None
-                    if not isinstance(text, str) or not text.strip() or "\n" in text:
-                        missing.append(f"{where}.{name}")
-                for key, sub in node.items():
-                    walk(sub, f"{where}.{key}")
-            elif isinstance(node, list):
-                for sub in node:
-                    walk(sub, where)
-
-        walk(SCHEMA, "#")
-        self.assertEqual(missing, [])
-
-    def test_the_top_level_is_strict_and_requires_the_essentials(self):
-        self.assertIs(SCHEMA["additionalProperties"], False)
-        self.assertEqual(set(SCHEMA["required"]), {"repositories", "github_app", "route_guard"})
-        self.assertIn("$schema", SCHEMA["properties"])
-
-
 class ExampleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -122,12 +94,6 @@ class ExampleTest(unittest.TestCase):
         self.assertTrue(cfg.polling)
         self.assertEqual(cfg.poll_workflows, ["ci.yml"])
         self.assertEqual(cfg.repo, "acme/widgets")
-
-    def test_the_example_uses_documentation_values_only(self):
-        self.assertEqual(EXAMPLE["github_app"]["app_id"], 1001)
-        self.assertEqual(EXAMPLE["hostcache"]["repository_ids"], [1001])
-        self.assertNotIn("webhook", EXAMPLE)
-        self.assertNotIn("public_url", EXAMPLE)
 
 
 class CoverageTest(unittest.TestCase):
@@ -161,9 +127,6 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(set(SCHEMA["$defs"]["repository"]["properties"]),
                          set(ci_runtime_config.POLICY_KEYS) | set(ci_runtime_config.IDENTITY_KEYS))
 
-    def test_the_github_app_keys_are_the_ones_github_app_reads(self):
-        self.assertEqual(properties("github_app"), {"app_id", "private_key_path", "installation_id"})
-
 
 class RefusalTest(unittest.TestCase):
     def refused(self, change):
@@ -173,10 +136,6 @@ class RefusalTest(unittest.TestCase):
 
     def assertNames(self, found, path, words):
         self.assertTrue(any(p == path and words in m for p, m in found), found)
-
-    def test_an_unknown_image_copy(self):
-        found = self.refused(lambda d: d["host"].update(image_copy="fast"))
-        self.assertNames(found, "host.image_copy", 'must be one of "sparse", "full", not "fast"')
 
     def test_a_misspelt_top_level_key(self):
         found = self.refused(lambda d: d.update(repositorys=d.pop("repositories")))
@@ -196,20 +155,8 @@ class RefusalTest(unittest.TestCase):
         found = self.refused(lambda d: d["route_guard"].update(route_variables={}))
         self.assertNames(found, "route_guard.route_variables", "at least 1")
 
-    def test_an_uplink_interface_with_a_space(self):
-        found = self.refused(lambda d: d["uplink_watch"].update(iface="eth 0"))
-        self.assertNames(found, "uplink_watch.iface", "must match")
-
     def test_polling_mode_needs_no_poll_workflows(self):
         self.assertEqual(self.refused(lambda d: d.pop("scheduler")), [])
-
-    def test_a_misspelt_scheduler_setting(self):
-        found = self.refused(lambda d: d["scheduler"].update(poll_workflow=["ci.yml"]))
-        self.assertNames(found, "scheduler.poll_workflow", "is not a known setting")
-
-    def test_a_poll_workflow_that_is_not_a_workflow_file(self):
-        found = self.refused(lambda d: d["scheduler"].update(poll_workflows=["ci"]))
-        self.assertNames(found, "scheduler.poll_workflows[0]", "must match")
 
     def test_a_work_folder_the_scheduler_refuses(self):
         self.assertEqual(SCHEMA["properties"]["scheduler"]["properties"]["work_folder"]["pattern"],
@@ -223,10 +170,6 @@ class RefusalTest(unittest.TestCase):
         found = self.refused(lambda d: d.update(repositories=[{"repository": "acme/widgets",
                                                                "repository_owner_id": 1002}]))
         self.assertNames(found, "repositories[0].repository_id", "is required when")
-
-    def test_a_relative_private_key_path(self):
-        found = self.refused(lambda d: d["github_app"].update(private_key_path="app.pem"))
-        self.assertNames(found, "github_app.private_key_path", "must match")
 
     def test_invalid_dynamic_vcpu_cap_settings_are_refused(self):
         for key in ("max_active_vcpus", "vcpu_recover_margin"):

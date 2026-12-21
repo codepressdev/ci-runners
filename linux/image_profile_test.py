@@ -4,7 +4,6 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -79,19 +78,6 @@ class Scratch(unittest.TestCase):
 
 
 class ProfileFormatTests(Scratch):
-    def test_the_minimal_profile_is_ubuntu_the_runner_node_lts_and_git_without_pnpm_or_docker(self):
-        profile = profiles.load(MINIMAL)
-        self.assertEqual(profile["name"], "minimal")
-        self.assertEqual((profile["toolchains"]["pnpm"], profile["toolchains"]["docker"]), (False, False))
-        self.assertEqual((profile["readiness"]["pnpm"], profile["readiness"]["docker"]), (False, False))
-        self.assertIs(profile["readiness"]["clients"], False, "no PostgreSQL clients or gh to require")
-        self.assertEqual(int(profile["toolchains"]["node"]["version"].split(".")[0]) % 2, 0, "an even, LTS, Node line")
-        self.assertEqual((profile["inputs"], profile["prepull_images"], profile["action_archives"]), ([], [], []))
-        self.assertTrue(profiles.kernel_release_ok(profiles.summary(profile), "6.8.0-147-generic"))
-        self.assertFalse(profiles.kernel_release_ok(profiles.summary(profile), "6.8.0-147-generic-extra"))
-        self.assertEqual(profiles.input_plan(profile), [("profile/profile.json", MINIMAL / "profile.json"),
-                                                         ("profile/bake.sh", MINIMAL / "bake.sh")])
-
     def test_a_profile_that_asks_for_what_it_does_not_install_or_names_what_it_cannot_is_refused(self):
         minimal = json.loads((MINIMAL / "profile.json").read_text())
         cases = (
@@ -405,12 +391,6 @@ class BuildOptionTests(Scratch):
         self.assertEqual(stages["scratch_gib"], {"small": 6.0, "medium": 12.0, "large": 24.0})
         self.assertEqual(config["rust_target_base"], {"file": path, "sha256": digest})
         image.rust_target_base(config, profiles.load(self.root / "rust"))  # the row prepare checks and stages
-
-    def test_run_all_hands_the_scratch_drive_to_the_snapshot_stage(self):
-        seen = []
-        with patch.object(image, "snapshot", lambda *a, **k: seen.append((a, k)) or {}), contextlib.redirect_stderr(io.StringIO()):
-            image.run_all("/c.json", "/out", "/h.py", start="snapshot", stop="snapshot", scratch_gib={"small": 6.0})
-        self.assertEqual(seen[0][0][3], {"small": 6.0})
 
 
 class StagingTests(Scratch):

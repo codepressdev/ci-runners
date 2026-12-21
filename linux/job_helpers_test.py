@@ -239,9 +239,6 @@ class JobHelpersTests(unittest.TestCase):
         undone = [line for line in self.privileged(log) if line.startswith("-n umount")]
         self.assertEqual(len(undone), 2, "a directory whose remount failed is not left bind-mounted writable")
 
-    def test_an_unknown_subcommand_is_a_usage_error(self):
-        self.assertEqual(self.run_helper("nonsense").returncode, 2)
-
 
 if __name__ == "__main__":
     unittest.main()

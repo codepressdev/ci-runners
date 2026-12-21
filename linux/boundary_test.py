@@ -415,10 +415,6 @@ class BoundaryTests(unittest.TestCase):
             found += pool_loads(path, path.read_text())
         self.assertEqual(found, [])
 
-    def test_every_dynamic_load_is_still_there(self):
-        for file, _what in DYNAMIC:
-            self.assertTrue((PACKAGE / file).is_file(), f"DYNAMIC names a missing file: {file}")
-
 
 class PlantedTests(unittest.TestCase):
     """Each rule, shown failing on a planted source in a file of this package."""

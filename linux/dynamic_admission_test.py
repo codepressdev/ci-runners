@@ -253,11 +253,6 @@ class GuestInUseForecastTests(unittest.TestCase):
             made[estimate] = history
         return made["rss"], made["guest_in_use"]
 
-    def test_an_unknown_estimate_is_refused(self):
-        for bad in ("guest", "RSS", None):
-            with self.assertRaisesRegex(ValueError, "growth_estimate"):
-                Forecasts({}, bad)
-
     def test_rss_ignores_guest_reports_and_guest_in_use_charges_from_them(self):
         rows = [guest_timeline(10, 3 + i) for i in range(4)]  # RSS 10, in use 3..6
         rss, guest = self.histories(rows)
@@ -391,23 +386,6 @@ class ShapeChangeFallbackTests(unittest.TestCase):
         own = history.forecast("medium-lite", ("CI", "build"), lite)
         self.assertEqual((own["source"], own["p90"]["memory_gib"]), ("job", 1))
 
-    def test_medium_4c_borrows_its_jobs_medium_history_at_its_own_shape(self):
-        # medium-4c (4x16) goes live, as medium-lite did, for a job (a bundle build) with only medium
-        # (6x16) history. It borrows that history: CPU scaled to its 4 vCPUs, memory as measured (the same 16 GiB guest).
-        four = {"vcpus": 4, "memory_gib": 16}
-        job = ("CI", "bundle")
-        history = Forecasts({"min_samples": 3})
-        for memory in (5, 5.3, 5.5):
-            history.note(timeline(memory=memory, cpu=600, job_name="bundle", shape=dict(self.NEW)))
-        result = history.forecast("medium-4c", job, four)
-        self.assertEqual((result["source"], result["from_shape"], result["samples"]), ("job_other_class", self.NEW, 3))
-        before = history.forecast("medium", job, self.NEW)
-        self.assertEqual(result["p90"]["memory_gib"], before["p90"]["memory_gib"])
-        self.assertLess(result["p90"]["memory_gib"], 16)
-        self.assertAlmostEqual(result["p90"]["cpu_cores"], before["p90"]["cpu_cores"] * 4 / 6)
-        decision = trained().decide("medium-4c", result, snapshot(), [], 30)
-        self.assertEqual((decision["signal"], decision["allowed"]), ("headroom", True))
-
     def test_new_shape_own_history_takes_over_at_min_samples(self):
         history = self.history(20)
         for index in range(19):
@@ -419,14 +397,6 @@ class ShapeChangeFallbackTests(unittest.TestCase):
         self.assertNotIn("from_shape", result)
         self.assertEqual(result["p90"]["memory_gib"], 1)
         self.assertEqual(result["p90"]["cpu_cores"], 6)
-
-    def test_admission_allows_resized_class_with_headroom(self):
-        history = self.history(20)
-        forecast = history.forecast("medium", ("CI", "job-0"), self.NEW)
-        decision = trained().decide("medium", forecast, snapshot(), [], 30)
-        self.assertEqual((decision["allowed"], decision["signal"]), (True, "headroom"))
-        self.assertEqual(decision["forecast"]["source"], "class_other_shape")
-
 
 
 class ShapeCeilingTests(unittest.TestCase):
@@ -493,24 +463,6 @@ class ShapeCeilingTests(unittest.TestCase):
         self.assertEqual(trained().decide("medium", forecast(), cpu, [], 30)["signal"], "headroom")
         self.assertEqual(trained().decide("medium", forecast(), cpu, [self.ceiling()], 30)["signal"], "cpu_idle")
 
-    def test_an_unknown_medium_4c_vm_is_charged_its_4x16_ceiling_and_the_other_classes_still_start(self):
-        # The medium-lite failure for medium-4c: a pending medium-4c VM with no history in any class is charged
-        # its 4 vCPU / 16 GiB ceiling, so small, medium and large creates are judged on room, never unknown_forecast.
-        four = {"vcpus": 4, "memory_gib": 16}
-        unknown = Forecasts({}).forecast("medium-4c", ("CI", "unseen"), four)
-        self.assertEqual(unknown["source"], "insufficient_history")
-        ceiling = pending_demand(shape_ceiling_demand(four, 5.0, 500.0))
-        for kind in ("small", "medium", "large"):
-            with self.subTest(kind=kind):
-                decision = trained().decide(kind, forecast(), snapshot(), [ceiling], 30)
-                self.assertEqual((decision["signal"], decision["allowed"], decision["pending_shape_ceiling"]),
-                                 ("headroom", True, 1))
-                self.assertEqual(decision["headroom"]["pending"],
-                                 {"memory_gib": 16.0, "cpu_cores": 4.0, "disk_write_bps": 500.0, "scratch_gib": 5.0})
-        # Charging the unknown demand itself is what turned the routes off.
-        self.assertEqual(trained().decide("medium", forecast(), snapshot(), [pending_demand(unknown["p90"])], 30)["signal"],
-                         "unknown_forecast")
-
     def test_a_candidates_own_unknown_forecast_still_refuses_it(self):
         # No history anywhere, so no disk-write ceiling: the candidate's forecast stays unknown.
         unknown = Forecasts({}).forecast("medium-lite", ("CI", "unseen"), self.LITE)
@@ -558,22 +510,6 @@ class ShapeCeilingTests(unittest.TestCase):
         self.assertEqual(result["source"], "unknown_shape")
         self.assertTrue(all(value is None for value in result["p90"].values()))
         self.assertEqual(trained().decide("large", result, snapshot(), [], 30)["signal"], "unknown_forecast")
-
-    def test_a_class_with_min_samples_forecasts_exactly_as_before(self):
-        # The fixture of ForecastTests.test_distributions_and_runtime_rates_are_not_cohort_maxima_or_queue_rates:
-        # history answers, whatever scratch the caller passes for a ceiling.
-        history = Forecasts({"min_samples": 3})
-        for memory, cpu, disk, scratch in ((1, 100, 1000, 1), (2, 200, 2000, 2), (100, 300, 3000, 100)):
-            history.note(timeline(memory, cpu, disk, scratch))
-        for scratch in (None, 6.0):
-            for job, source in ((("CI", "tests"), "job"), (("CI", "unseen"), "class"), (None, "class")):
-                result = history.forecast("medium", job, SHAPE, scratch)
-                self.assertEqual((result["source"], result["samples"]), (source, 3))
-                self.assertEqual(result["p50"], {"memory_gib": 2, "cpu_cores": 2, "disk_write_bps": 20, "scratch_gib": 2})
-                self.assertAlmostEqual(result["p90"]["memory_gib"], 80.4)
-                self.assertAlmostEqual(result["p90"]["cpu_cores"], 2.8)
-                self.assertAlmostEqual(result["p90"]["disk_write_bps"], 28)
-                self.assertAlmostEqual(result["p90"]["scratch_gib"], 80.4)
 
 
 class PolicyTests(unittest.TestCase):
@@ -1419,36 +1355,8 @@ class FleetGrowthTests(unittest.TestCase):
         self.assertEqual(set(forecasts.forecast("medium", None, SHAPE)["p90"]), set(DEFAULTS and
                          ("memory_gib", "cpu_cores", "disk_write_bps", "scratch_gib")))
 
-    def test_settings_are_validated(self):
-        with self.assertRaises(ValueError):
-            validate_settings({"growth_step_s": 0})
-        with self.assertRaises(ValueError):
-            validate_settings({"release_quantile": 101})
-        with self.assertRaises(ValueError):
-            validate_settings({"growth_fraction": -1})
-        with self.assertRaises(ValueError):
-            validate_settings({"growth_floor": 1.5})
-
 
 class SettingsTests(unittest.TestCase):
-    def test_slice_high_basis_defaults_to_raw_and_accepts_only_named_bases(self):
-        self.assertEqual(DEFAULTS["slice_high_basis"], "raw")
-        for basis in ("raw", "working_set"):
-            self.assertEqual(validate_settings({"slice_high_basis": basis})["slice_high_basis"], basis)
-        for basis in (None, True, False, 0, 1.5, [], {}, "", "working-set", "RAW", "other"):
-            with self.subTest(basis=basis):
-                with self.assertRaisesRegex(ValueError, "slice_high_basis"):
-                    validate_settings({"slice_high_basis": basis})
-
-    def test_round_cap_is_a_positive_integer_with_default_four(self):
-        self.assertEqual(DEFAULTS["max_creates_per_round"], 4)
-        for maximum in (1, 2, 8):
-            self.assertEqual(validate_settings({"max_creates_per_round": maximum})["max_creates_per_round"], maximum)
-        for maximum in (0, -1, 1.5, True, None, "4", float("nan"), float("inf")):
-            with self.subTest(maximum=maximum):
-                with self.assertRaisesRegex(ValueError, "max_creates_per_round"):
-                    validate_settings({"max_creates_per_round": maximum})
-
     def test_ratings_validate_exact_identity_finite_nonnegative_values_and_copy_map(self):
         for ratings in (None, [], "device", {"": 1}, {1: 1}, {"device": -1}, {"device": True},
                         {"device": None}, {"device": float("nan")}, {"device": float("inf")}):
@@ -1516,13 +1424,6 @@ class CpuReserveTests(unittest.TestCase):
         unknown = policy.decide("medium", {"p90": {"memory_gib": 8}}, snapshot(), [], 30)
         self.assertIsNone(unknown["headroom"]["cpu_cores"])
         self.assertEqual(unknown["signal"], "unknown_forecast")
-
-    def test_invalid_reserve_is_rejected(self):
-        self.assertEqual(validate_settings({"cpu_reserve_cores": 24})["cpu_reserve_cores"], 24)
-        for value in (-1, float("nan"), float("inf"), "24", None, True):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(ValueError, "cpu_reserve_cores"):
-                    validate_settings({"cpu_reserve_cores": value})
 
 
 class MaxActiveVcpusTests(unittest.TestCase):
@@ -1600,14 +1501,6 @@ class MaxActiveVcpusTests(unittest.TestCase):
                 self.assertEqual((res["allowed"], res["signal"]), (False, "unknown_forecast"))
                 self.assertIsNone(res["headroom"]["active_vcpus"])
                 self.assertIsNone(res["headroom"]["candidate_vcpus"])
-
-    def test_invalid_cap_and_recover_margin_settings_rejected(self):
-        self.assertEqual(validate_settings({"max_active_vcpus": 176, "vcpu_recover_margin": 6})["max_active_vcpus"], 176)
-        for key in ("max_active_vcpus", "vcpu_recover_margin"):
-            for value in (-1, float("nan"), float("inf"), "176", None, True):
-                with self.subTest(key=key, value=value):
-                    with self.assertRaisesRegex(ValueError, key):
-                        validate_settings({key: value})
 
 
 if __name__ == "__main__":

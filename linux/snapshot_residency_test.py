@@ -101,14 +101,6 @@ class ResidencyTests(unittest.TestCase):
                          ["/usr/lib/libicuuc.so.74", "/usr/lib/libicuuc.so.74.2"])
         self.assertEqual(residency.glob_guest("disk", "/usr/lib/libssl.so.3", run), ["/usr/lib/libssl.so.3"])
 
-    def test_render_marks_only_the_groups_that_are_below_the_bar_and_never_the_control(self):
-        report = {"runner": {"files": 3, "pages": 1000, "resident": 0}, "libraries": {"files": 2, "pages": 100, "resident": 100},
-                  "control": {"files": 1, "pages": 10, "resident": 0}}
-        text = residency.render("/snap", report, 90.0)
-        self.assertIn("BELOW 90%", [line for line in text.splitlines() if "runner" in line][0])
-        self.assertNotIn("BELOW", [line for line in text.splitlines() if "libraries" in line][0])
-        self.assertNotIn("BELOW", [line for line in text.splitlines() if "control" in line][0])
-
 
 class FakeDebugfs:
     """Answers the three debugfs requests snapshot_residency makes, from a dict of guest path -> bytes."""

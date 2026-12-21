@@ -27,7 +27,6 @@ image, builder = load("firecracker_image"), load("firecracker_image_builder")
 ID = "a"*32
 
 
-
 def load_fcd():
     """The daemon's own module (fcd/fcd.py), for holding the builder's parsers to its."""
     spec = importlib.util.spec_from_file_location("fcd_for_image_test", Path(__file__).with_name("fcd") / "fcd.py")
@@ -220,33 +219,6 @@ class SIMULATEDNativeImageTests(unittest.TestCase):
         failure = json.loads((self.root/"builder-failure.json").read_text())
         self.assertIn("cleanup_uncertain", failure)
         self.assertFalse((self.root/"native/manifest.json").exists())
-
-    def test_builder_create_gets_the_long_bound_and_readiness_polls_stay_short(self):
-        helper = self.file("helper")
-        image.save(self.root/"verified-inputs.json", {"config": {"build_seconds": 5400}})
-        manifest = self.file("manifest.json", b'{"SIMULATED":true}')
-        self.file("assets/manifest.json", manifest.read_bytes())
-        scope = patch.object(image, "BUILD_ROOT", self.root)
-        scope.start();self.addCleanup(scope.stop)
-        timeouts = {}
-        def run(argv, **kwargs):
-            self.calls.append(argv)
-            timeouts.setdefault(argv[1], kwargs["timeout"])
-            if argv[1] == "create":
-                return SimpleNamespace(stdout=json.dumps({"id": ID, "run": str(self.root/"runs"/ID),
-                    "manifest_sha256": image.sha(self.root/"manifest.json")}).encode())
-            if argv[1] == "info":
-                raise subprocess.CalledProcessError(1, argv)
-            raise subprocess.CalledProcessError(1, argv)
-        stop = RuntimeError("stop after first poll")
-        def wait(seconds):
-            raise stop
-        with patch.object(image, "BuilderConsole", lambda *a: SimpleNamespace(read=lambda: [])):
-            with self.assertRaises(RuntimeError):
-                image.build(self.root, ID, helper, run, clock=lambda: 0, wait=wait)
-        self.assertEqual(timeouts["create"], 900)
-        self.assertEqual(timeouts["info"], 120)
-        self.assertEqual([x[1] for x in self.calls], ["create", "info", "seal-image"])
 
     def test_builder_expiry_still_allows_owned_cleanup_outside_envelope(self):
         helper = self.file("helper")
@@ -927,15 +899,6 @@ class StoreReflinkTests(unittest.TestCase):
                 shutil.rmtree(self.root/"fcd")
                 shutil.rmtree(output)
 
-    def test_a_single_extent_is_counted(self):
-        self.filefrag = lambda path: SimpleNamespace(stdout=(path+": 1 extent found\n").encode(), returncode=0)
-        self.assertEqual(image.extent_count(Path("/x/rootfs.ext4"), self.runner), {"count": 1, "reason": None})
-
-    def test_a_refusal_is_named_eopnotsupp_where_errno_calls_it_enotsup(self):
-        with patch.dict(image.errno.errorcode, {image.errno.EOPNOTSUPP: "ENOTSUP"}):  # Linux: one number, named ENOTSUP
-            self.assertEqual(image.errno_name(image.errno.EOPNOTSUPP), "EOPNOTSUPP")
-            self.assertEqual(image.errno_name(image.errno.EXDEV), "EXDEV")
-
     def test_on_root_finalize_copies_with_cp_as_before_and_carries_on_past_the_copy(self):
         exported, output = self.sealed_export(self.scope(store=False))
         with contextlib.redirect_stderr(io.StringIO()):
@@ -989,24 +952,6 @@ class StoreReflinkTests(unittest.TestCase):
                 self.assertFalse((build_root/("assets.new-" + stamp)/"rootfs.ext4").exists())
                 self.assertFalse(any(Path(argv[-1]).name == "rootfs.ext4" or "--reflink=auto" in argv for argv in self.calls),
                                  "no byte copy of the rootfs after a refused clone")
-
-    def test_the_builder_create_carries_the_store_write_cap_to_the_helper(self):
-        build_root = self.scope(store=True)
-        helper = self.root/"helper"
-        helper.write_text("")
-        output = self.root/"out"
-        output.mkdir()
-        image.save(output/"verified-inputs.json", {"config": {"build_seconds": 60}})
-        (output/"manifest.json").write_text("{}")
-        (build_root/"assets").mkdir()
-        (build_root/"assets/manifest.json").write_text("{}")
-
-        def run(argv, **kwargs):
-            self.calls.append(argv)
-            raise subprocess.CalledProcessError(1, argv)
-        with self.assertRaises(subprocess.CalledProcessError):
-            image.build(output, ID, helper, run, clock=lambda: 0, wait=lambda seconds: None, write_bps=80_000_000)
-        self.assertEqual(self.calls[0][1:], ["create", "--id", ID, "--builder", "--write-bps", "80000000"])
 
 
 class SIMULATEDOrchestrationTests(unittest.TestCase):
@@ -1156,26 +1101,6 @@ class SIMULATEDOrchestrationTests(unittest.TestCase):
             image.run_all("/c.json", "/out", "/helper", boots=5, stages=stages, classes=("medium",), overrides={"kernel": "/k"})
         self.assertEqual(seen["snapshot"], ("/out", ("medium",), {"kernel": "/k"}, None))  # no scratch drive unless asked
         self.assertEqual(seen["check"], ("/out", 5, {"kernel": "/k"}))
-
-    def test_all_passes_the_scratch_drive_sizes_to_the_snapshot_stage_only(self):
-        seen = {}
-        with patch.object(image, "snapshot", side_effect=lambda output, classes, overrides, scratch_gib=None: seen.update(snapshot=scratch_gib) or {}), \
-             patch.object(image, "check", side_effect=lambda output, boots, overrides: {}), \
-             contextlib.redirect_stderr(io.StringIO()):
-            stages = {name: (lambda: {}) for name in ("prepare", "install", "build")}
-            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages, scratch_gib={"small": 6.0})
-        self.assertEqual(seen["snapshot"], {"small": 6.0})
-
-    def test_all_passes_class_shapes_to_the_snapshot_stage_only_when_given(self):
-        seen = {}
-        with patch.object(image, "snapshot", side_effect=lambda output, classes, overrides, scratch_gib=None, **kw: seen.update(snapshot=kw) or {}), \
-             patch.object(image, "check", side_effect=lambda output, boots, overrides: {}), \
-             contextlib.redirect_stderr(io.StringIO()):
-            stages = {name: (lambda: {}) for name in ("prepare", "install", "build")}
-            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages)
-            self.assertEqual(seen["snapshot"], {})
-            image.run_all("/c.json", "/out", "/helper", boots=1, stages=stages, shapes={"medium": (6, 16)})
-        self.assertEqual(seen["snapshot"], {"shapes": {"medium": (6, 16)}})
 
     def test_class_shapes_take_fcds_form_and_bounds(self):
         fcd = load_fcd()

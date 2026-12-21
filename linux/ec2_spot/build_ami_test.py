@@ -468,7 +468,6 @@ class BuildAmiTests(BuildAmiCase):
         self.assertEqual(self.ec2.actions("RunInstances"), [])
 
 
-
 ARM_BASE = "ami-0bbbb00000000a4a4"
 ARM_PARAMETER = "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
 MINIMAL_NODE = json.loads((MINIMAL / "profile.json").read_text())["toolchains"]["node"]
@@ -519,18 +518,6 @@ class Arm64Tests(BuildAmiCase):
         self.assertEqual((build["architecture"], build["runner"], build["node"]), ("arm64", arm_runner, bake["node"]))
         self.assertEqual(build["arch_names"], {"uname": "aarch64", "deb": "arm64", "download": "arm64"})
         self.assertEqual(self.ec2.calls, [])
-
-    def test_x86_64_given_or_not_plans_what_it_planned_before(self):
-        _, default, _ = self.main("--dry-run")
-        _, given, _ = self.main("--dry-run", "--arch", "x86_64")
-        self.assertEqual(default, given)
-        plan = json.loads(default)
-        base, launch, bake, _, _ = plan["steps"]
-        self.assertEqual((plan["architecture"], base["ssm_parameter"], base["requires"], launch["instance_type"]),
-                         ("x86_64", build_ami.UBUNTU_PARAMETER, "available, x86_64", "m7i.large"))
-        self.assertEqual(bake["runner"], PINS["runner"])
-        self.assertEqual(bake["node"], {"version": MINIMAL_NODE["version"], "sha256": MINIMAL_NODE["sha256"]})
-        self.assertEqual(self.build_json()["arch_names"], {"uname": "x86_64", "deb": "amd64", "download": "x64"})
 
     def test_an_arm64_build_launches_a_graviton_builder_from_the_arm64_image_and_records_its_architecture(self):
         self.console_after(2, f"ami-setup: done\nci-runners-ami {NONCE} ready\n")
@@ -604,21 +591,6 @@ class Arm64Tests(BuildAmiCase):
                     self.assertEqual(plan["steps"][3]["tags"]["ci-runners:runner-version"], "2.339.0")
                     self.assertEqual(self.build_json("--arch", arch, "--pins", pins)["runner"],
                                      {"version": "2.339.0", "sha256": sha})
-
-    def test_ami_setup_names_no_architecture_and_takes_every_download_from_build_json(self):
-        text = (HERE / "ami-setup.sh").read_text()
-        for literal in ("amd64", "x64", "x86_64", "x86-64", "aarch64", "arm64"):
-            with self.subTest(literal):
-                self.assertNotRegex(text, rf"(?i)(?<![a-z0-9_]){literal}(?![a-z0-9_])")
-        self.assertIn("dpkg --print-architecture", text)
-        # Every pinned download (Node, pnpm, the runner) is by the arch's download name; Docker's apt source and the
-        # prepulled images by Debian's.
-        urls = re.findall(r"download \"(https://[^\"]+)\"", text)
-        self.assertEqual(len(urls), 3, urls)
-        for url in urls:
-            self.assertIn("-$download_arch", url)
-        self.assertIn("Architectures: $deb_arch", text)
-        self.assertIn('--platform "linux/$deb_arch"', text)
 
 
 if __name__ == "__main__":

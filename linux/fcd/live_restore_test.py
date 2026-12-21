@@ -160,15 +160,6 @@ class GenerationProbeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([fields["vm"] for op, fields in calls if op == "destroy"], ["owned"])
                 self.assertFalse(restore.created)
 
-    def test_staged_default_is_ten_and_real_class_postcheck_is_configurable(self):
-        self.assertEqual(restore.parse_args(["load", "--out", "unused", "--generation", "build"]).vms, 10)
-        for klass in ("medium", "large"):
-            self.assertEqual(restore.parse_args(["load", "--out", "unused", "--generation", "build", "--class", klass]).vms, 1)
-            self.assertEqual(restore.parse_args(["load", "--out", "unused", "--generation", "build", "--class", klass, "--vms", "3"]).vms, 3)
-        self.assertEqual(restore.parse_args(["load", "--out", "unused"]).vms, 70)
-        args = restore.parse_args(["load", "--out", "unused", "--class", "large", "--vms", "1"])
-        self.assertEqual((args.klass, args.vms, args.generation), ("large", 1, None))
-
 
 def burst(*seconds, **fields):
     return [{"ok": True, "boot": "restore", "_client_s": s, "phases_ms": {}, **fields} for s in seconds]

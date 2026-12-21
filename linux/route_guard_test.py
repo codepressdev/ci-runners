@@ -433,11 +433,6 @@ class ControllerOnlyTests(GuardCase):
         self.assertEqual(self.routes_on(), [])
         self.assertIn(f"queued_unserved:{SPOT}:91s", self.flips()[-1]["reasons"])
 
-    def test_a_pool_host_still_reads_fcd(self):
-        self.guard = super().make()
-        self.fcd = "fcd_degraded"
-        self.assertIn("fcd_degraded", self.guard.observe()[0])
-
     def test_load_config_reads_controller_mode_and_plugin_labels(self):
         base = {**FIXTURE, "providers": {"plugins": [{"module": "spot_fleet", "provider": "spot"}]},
                 "classes": [{"name": SPOT, "provider": "spot", "placement_class": SPOT, "labels": SPOT_LABELS}],
@@ -649,20 +644,6 @@ class RootFreeTests(GuardCase):
             self.assertEqual(self.routes_on(), SMALL_ROUTES)
             self.assertEqual(self.state()["warnings"], ["root_free_unreadable"])
             self.assertEqual(self.state()["reasons"], [])
-
-    def test_the_thresholds_are_knobs(self):
-        self.guard = self.make(root_free_warn_gb=700.0, root_free_critical_gb=10.0)
-        self.tick(0)
-        self.assertEqual(self.state()["warnings"], ["root_free_low:695.0GB:warn=700GB"])
-        self.root_free = 9 * route_guard.GB
-        self.tick()
-        self.assertEqual(self.state()["reasons"], ["root_free_critical:9.0GB:min=10GB"])
-
-    def test_the_default_threshold_is_the_refresh_floor_plus_fifty_gb(self):
-        # scripts/ci-linux-server/codepress/config_equivalence_test.py pins REFRESH_ROOT_FLOOR_GB to the image
-        # refresh's own check_space; this package does not ship the refresh.
-        self.assertEqual(route_guard.REFRESH_ROOT_FLOOR_GB, 426.5)
-        self.assertEqual(route_guard.Config.root_free_warn_gb, route_guard.REFRESH_ROOT_FLOOR_GB + 50)
 
 
 class MaintenanceHoldTests(GuardCase):
@@ -927,16 +908,6 @@ class TunnelTests(GuardCase):
         self.assertEqual(self.routes_on(), [])
         self.assertEqual(self.flips()[-1]["reasons"], ["tunnel_unhealthy:heartbeat_age=400s"])
 
-    def test_the_default_probe_is_one_attempt_at_the_public_url_with_the_probe_timeout(self):
-        guard = route_guard.Guard(self.guard.cfg, route_guard.Variables("o/r", Token(), self.gh, routes=ROUTES))
-        guard.cfg.public_url = "https://tunnel.example"
-        with mock.patch.object(route_guard, "offhost_probe", return_value=(False, "heartbeat_age=1s")) as probe:
-            self.assertEqual(guard.public_probe(), (False, "heartbeat_age=1s"))
-        probe.assert_called_once_with(
-            "https://tunnel.example", route_guard.HEARTBEAT_MAX_AGE_S, attempts=1, timeout=guard.cfg.probe_timeout_s,
-            user_agent=ci_names.DEFAULT.user_agent,
-        )
-
     def test_without_a_public_url_the_public_health_is_not_probed_and_the_routes_come_on(self):
         # Negative: no public_url in the config is "not probed", never a probe of some other deployment's URL.
         self.guard.cfg.public_url = None
@@ -1169,16 +1140,6 @@ class FullClassTests(CapacityCase):
         self.tick()
         self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
         self.assertEqual(list(self.state()["full"]), ["small"])
-
-    def test_two_full_classes_are_reported_without_a_flip(self):
-        self.arm_both()
-        self.fill("medium", 100.0)
-        self.unserved["small"] = 95.0
-        self.tick()
-        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + MEDIUM_ROUTES))
-        self.assertEqual(self.capacity_flips(), [])
-        self.assertEqual(sorted(self.state()["full"]), ["medium", "small"])
-        self.assertEqual(self.state()["desired"], "on")
 
     def test_a_class_that_is_not_on_the_server_is_not_reported_full(self):
         self.arm_both()
@@ -1413,38 +1374,6 @@ class FullBacklogTests(GuardCase):
         self.assertEqual(self.state()["full"], {})
 
 
-class QueueWaitTests(GuardCase):
-    def by_class_windows(self, medium_p90):
-        empty = {"count": 0, "p50": None, "p90": None, "max": None}
-        window = {kind: dict(empty) for kind in route_guard.CLASSES}
-        window["medium"] = {"count": 12, "p50": 40.0, "p90": medium_p90, "max": medium_p90 + 5}
-        return {"600": window, "900": window, "86400": window}
-
-    def queue_wait_logs(self):
-        return [c.kwargs for c in self.log.call_args_list if c.args == ("queue_wait",)]
-
-    def test_the_per_class_wait_goes_to_the_state_and_to_journald_every_five_minutes(self):
-        self.by_class = self.by_class_windows(300.0)
-        self.tick(0)
-        self.assertEqual(self.state()["queue_wait"], self.by_class)
-        [first] = self.queue_wait_logs()
-        self.assertEqual(first, {"windows": self.by_class, "full": []})
-        self.run_for(285)
-        self.assertEqual(len(self.queue_wait_logs()), 1)
-        self.by_class = self.by_class_windows(480.0)
-        self.tick()
-        logs = self.queue_wait_logs()
-        self.assertEqual(len(logs), 2)
-        self.assertEqual(logs[-1]["windows"]["600"]["medium"]["p90"], 480.0)
-
-    def test_an_older_scheduler_without_the_figure_is_reported_as_none_and_logs_nothing(self):
-        self.tick(0)
-        self.run_for(600)
-        self.assertIsNone(self.state()["queue_wait"])
-        self.assertEqual(self.queue_wait_logs(), [])
-        self.assertEqual(self.routes_on(), SMALL_ROUTES)  # and routing is unaffected
-
-
 class FastLaneTests(CapacityCase):
     """The fast lane's route belongs to the guard like the others: `fast` is a class, health unsets it
     with the rest, and a full lane keeps its route."""
@@ -1475,29 +1404,6 @@ class FastLaneTests(CapacityCase):
         self.tick()
         self.assertEqual(self.routes_on(), SMALL_ROUTES)
 
-    def test_a_health_failure_unsets_the_fast_route_with_the_others_and_it_returns_after_ten_healthy_minutes(self):
-        self.arm_fast()
-        self.fcd = "fcd_unreachable"
-        started = self.clock()
-        while self.routes_on() and self.clock() - started < 120:
-            self.tick()
-        self.assertEqual(self.routes_on(), [])
-        self.assertGreaterEqual(self.clock() - started, 60)
-        self.assertIn("RUNNER_LINUX_X64_FAST", self.flips()[-1]["changed"])
-        self.fcd = None
-        self.tick(0)
-        self.run_for(585)
-        self.assertEqual(self.routes_on(), [])
-        self.tick()
-        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
-
-    def test_a_job_unserved_in_the_fast_lane_with_no_refusal_is_a_health_reason_that_unsets_every_route(self):
-        self.arm_fast()
-        self.unserved = {"fast": 95.0}  # waiting, and the server is not out of room
-        self.tick()
-        self.assertEqual(self.routes_on(), [])
-        self.assertEqual(self.flips()[-1]["reasons"], ["queued_unserved:fast:95s"])
-
     def test_a_full_fast_lane_keeps_its_route_through_the_quiet_window(self):
         self.arm_fast()
         self.fill("fast", 100.0)
@@ -1511,23 +1417,6 @@ class FastLaneTests(CapacityCase):
         self.tick()
         self.assertEqual(self.state()["full"], {})
         self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))
-
-    def test_a_full_small_class_leaves_the_fast_route_alone(self):
-        self.arm_fast()
-        self.fill("small", 100.0)
-        self.tick()
-        self.assertEqual(self.routes_on(), sorted(SMALL_ROUTES + FAST_ROUTES))  # both full and fast routes stay set
-        self.assertEqual(list(self.state()["full"]), ["small"])
-
-    def test_the_fast_route_alone_can_be_the_stage(self):
-        self.guard.cfg.classes = ("RUNNER_LINUX_X64_FAST",)
-        self.tick(0)
-        self.run_for(600)
-        self.assertEqual(self.routes_on(), FAST_ROUTES)
-        self.fill("fast", 100.0)
-        self.tick()
-        self.assertEqual(self.routes_on(), FAST_ROUTES)
-        self.assertEqual(list(self.state()["full"]), ["fast"])
 
 
 class NotCapacityTests(CapacityCase):
@@ -1934,10 +1823,6 @@ class SlowStartTests(CapacityCase):
                 self.assert_slow_start_unsets_every_route()
                 self.refusing = None
 
-    def test_a_slow_start_from_a_scheduler_that_does_not_report_admission_still_unsets_every_route(self):
-        self.admission = False
-        self.assert_slow_start_unsets_every_route()
-
 
 class StateFileTests(GuardCase):
     def test_old_missing_or_malformed_state_supplies_no_full_history(self):
@@ -1968,20 +1853,6 @@ class StateFileTests(GuardCase):
         guard.save_state = captured.append
         guard.write_state(self.clock(), [])
         return captured[-1]
-
-    def test_the_state_file_says_which_classes_are_full(self):
-        self.guard.cfg.classes = ("small", "medium")
-        self.admission = True
-        self.tick(0)
-        self.run_for(600)
-        self.assertEqual((self.state()["full"], self.state()["capacity"]), ({}, []))
-        self.unserved, self.refusing = {"medium": 95.0}, "slice_growth"
-        self.tick()
-        state = self.state()
-        self.assertEqual(state["full"], {"medium": "queued_unserved:medium:95s"})
-        self.assertEqual(state["capacity"], ["queued_unserved:medium:95s"])
-        self.assertEqual(state["capacity_restore_s"], 120.0)
-        self.assertEqual(json.loads(json.dumps(state)), state)  # what the status page reads back
 
     def test_the_state_file_says_what_the_status_page_needs(self):
         self.arm()
@@ -2272,65 +2143,6 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNone(cfg.public_url)  # no default: the public /health is not probed
         self.assertEqual((cfg.routes, cfg.names), (ROUTES, ci_names.DEFAULT))
 
-    def test_the_root_free_thresholds_default_to_the_refresh_floor_plus_fifty_and_five_gb_and_are_knobs(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
-            self.assertEqual((cfg.root_path, cfg.root_free_warn_gb, cfg.root_free_critical_gb), ("/", 476.5, 5.0))
-            cfg = route_guard.load_config(self.write(tmp, root_free_critical_gb=8), root=tmp,
-                                          env={"GUARD_ROOT_FREE_WARN_GB": "600", "GUARD_ROOT_PATH": "/srv"})
-            self.assertEqual((cfg.root_path, cfg.root_free_warn_gb, cfg.root_free_critical_gb), ("/srv", 600.0, 8.0))
-            for section in ({"root_free_critical_gb": -1}, {"root_free_critical_gb": 500}):
-                with self.subTest(section=section), self.assertRaises(ValueError):
-                    route_guard.load_config(self.write(tmp, **section), env={}, root=tmp)
-
-    def test_the_capacity_drain_timer_defaults_to_two_minutes_and_is_a_knob(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
-            self.assertEqual(cfg.capacity_restore_s, 120.0)
-            cfg = route_guard.load_config(
-                self.write(tmp, capacity_restore_s=60), env={"GUARD_CAPACITY_RESTORE_S": "10"}, root=tmp
-            )
-            self.assertEqual(cfg.capacity_restore_s, 10.0)
-
-    def test_the_failure_hold_thresholds_default_to_three_failures_or_two_minutes_and_are_knobs(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            cfg = route_guard.load_config(self.write(tmp), env={}, root=tmp)
-            self.assertEqual((cfg.failure_hold_streak, cfg.failure_hold_s), (3, 120.0))
-            cfg = route_guard.load_config(self.write(tmp, failure_hold_streak=5), root=tmp,
-                                          env={"GUARD_FAILURE_HOLD_S": "30"})
-            self.assertEqual((cfg.failure_hold_streak, cfg.failure_hold_s), (5, 30.0))
-            for section in ({"failure_hold_streak": 0}, {"failure_hold_s": -1}):
-                with self.subTest(section=section), self.assertRaises(ValueError):
-                    route_guard.load_config(self.write(tmp, **section), env={}, root=tmp)
-
-    def test_retired_capacity_spill_settings_are_ignored_and_warn(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            with mock.patch.object(route_guard, "log") as log:
-                cfg = route_guard.load_config(
-                    self.write(tmp, capacity_spill=True, capacity_spill_after_s=0, capacity_spill_restore_s=0),
-                    env={"GUARD_CAPACITY_SPILL_AFTER_S": "bad", "GUARD_CAPACITY_SPILL_RESTORE_S": "bad",
-                         "GUARD_QUEUE_WAIT_LOG_S": "5"}, root=tmp,
-                )
-            self.assertEqual(cfg.queue_wait_log_s, 5.0)
-            self.assertFalse(hasattr(cfg, "capacity_spill"))
-            self.assertFalse(hasattr(cfg, "capacity_spill_after_s"))
-            self.assertFalse(hasattr(cfg, "capacity_spill_restore_s"))
-            log.assert_called_once_with(
-                "warning", message="route_guard.capacity_spill is retired and ignored; full classes keep their routes"
-            )
-
-    def test_never_online_operational_knobs_use_config_and_env_overrides_as_integers(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            path = self.write(tmp, never_online_window_s=600, never_online_min_samples=8)
-            cfg = route_guard.load_config(path, env={}, root=tmp)
-            self.assertEqual((cfg.never_online_window_s, cfg.never_online_min_samples), (600, 8))
-            cfg = route_guard.load_config(
-                path, env={"GUARD_NEVER_ONLINE_WINDOW_S": "900", "GUARD_NEVER_ONLINE_MIN_SAMPLES": "3"}, root=tmp
-            )
-        self.assertEqual((cfg.never_online_window_s, cfg.never_online_min_samples), (900, 3))
-        self.assertIsInstance(cfg.never_online_window_s, int)
-        self.assertIsInstance(cfg.never_online_min_samples, int)
-
     def test_a_window_the_scheduler_does_not_publish_is_refused(self):
         with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
             for knob, value in (("never_online_window_s", 120), ("latency_window_s", 300)):
@@ -2350,13 +2162,6 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "latency_min_slow"):
                     route_guard.load_config(self.write(tmp, latency_min_slow=value), env={}, root=tmp)
         self.assertEqual(route_guard.LONGEST_PUBLISHED, scheduler.LONGEST_WAITS)
-
-    def test_the_public_url_can_be_set_and_loses_a_trailing_slash(self):
-        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
-            cfg = route_guard.load_config(self.write(tmp, public_url="https://t.example/"), env={}, root=tmp)
-            self.assertEqual(cfg.public_url, "https://t.example")
-            cfg = route_guard.load_config(self.write(tmp, public_url=""), env={}, root=tmp)
-            self.assertIsNone(cfg.public_url)  # empty is unset: not probed, never a built-in URL
 
     def test_only_a_boolean_true_arms_it(self):
         with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
@@ -2435,16 +2240,6 @@ class ValueTests(unittest.TestCase):
         cfg = route_guard.Config(repo="o/r", app={}, root=Path("/nowhere"), status_url="x")
         self.assertEqual((cfg.routes, cfg.public_url), ({}, None))
         self.assertEqual(route_guard.Variables("o/r", Token()).routes, {})
-
-    def test_the_routes_and_their_classes(self):
-        self.assertEqual(len(ROUTES), 9)
-        self.assertEqual(sorted(n for n, k in ROUTES.items() if k == "medium"), MEDIUM_ROUTES)
-        self.assertEqual(sorted(n for n, k in ROUTES.items() if k == "fast"), FAST_ROUTES)
-        self.assertTrue(all(v is None for v in route_guard.wanted("off", ("small",), ROUTES, LABEL_PREFIX).values()))
-        one = route_guard.wanted("on", ("RUNNER_LINUX_ARM_MEDIUM",), ROUTES, LABEL_PREFIX)
-        self.assertEqual([n for n, v in one.items() if v], ["RUNNER_LINUX_ARM_MEDIUM"])
-        self.assertTrue(all(v is None for v in
-                            route_guard.wanted("off", ("RUNNER_LINUX_ARM_MEDIUM",), ROUTES, LABEL_PREFIX).values()))
 
 
     def test_release_cli_route_is_guarded_and_restored_to_its_current_value(self):

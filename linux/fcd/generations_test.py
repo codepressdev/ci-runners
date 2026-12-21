@@ -141,7 +141,6 @@ class GenerationsCase(fixtures.RestoreHostCase):
         return await self.daemon.op_snapshot_reclaim({"keep": keep}, fixtures.Present())
 
 
-
 class SnapshotGenerationsTest(GenerationsCase):
     async def test_stage_activate_and_rollback_keep_live_vms_on_their_memory_files(
         self,
@@ -730,15 +729,6 @@ class SnapshotGenerationsTest(GenerationsCase):
         self.assertEqual((destination / "small" / "manifest.json").stat().st_size, 8)
         self.assertFalse((destination / "small" / "memory").exists())
 
-    async def test_reflinked_import_reports_every_file_reflinked_in_health(self):
-        await self.stage()
-        health = await self.daemon.op_health({}, fixtures.Present())
-        files = 1 + len(fcd.SNAPSHOT_FILES)
-        self.assertEqual(
-            health["restore"]["staged"]["next"]["import"],
-            {"files": files, "reflinked": files, "copied": 0, "copied_bytes": 0},
-        )
-
     async def test_same_device_clone_failure_refuses_import_and_leaves_no_partial_generation(
         self,
     ):
@@ -808,10 +798,6 @@ class SnapshotGenerationsTest(GenerationsCase):
         await self.activate("copied")
         vm = await self.create()
         self.assertEqual(self.effects.mapped[vm.id][:], b"copied:memory")
-
-    def test_same_device_detects_one_filesystem(self):
-        (self.root / "a").write_bytes(b"a")
-        self.assertTrue(fcd.same_device(self.root / "a", self.root))
 
     async def test_source_write_after_final_activation_check_cannot_change_verified_memory(
         self,

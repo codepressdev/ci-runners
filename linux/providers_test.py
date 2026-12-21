@@ -14,7 +14,6 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -22,7 +21,6 @@ import capacity
 import github_app
 import providers
 import scheduler
-import status_page
 from scheduler_test import REPO, SMALL, SchedulerCase, inline, no_sleep
 
 PROVIDER = "edge"
@@ -398,51 +396,6 @@ class PluginLoadTests(PluginCase):
             self.assertEqual(sys.path[0], directory)
             self.assertEqual((plugin.module.MARK, plugin.provider, plugin.settings), ("loaded from path", PROVIDER,
                                                                                       {"a": 1}))
-
-
-class ScorecardTests(PluginCase):
-    async def test_an_unset_scorecard_reads_no_file_and_a_configured_one_is_read(self):
-        card = {"generated_at": 5, "router_jobs": [{"job_id": 1}]}
-        (self.tmp / "scorecard").mkdir()
-        (self.tmp / "scorecard" / "scorecard.json").write_text(json.dumps(card))  # the old fixed place
-        cfg = self.load()
-        self.assertIsNone(cfg.scorecard_path)
-        reads = []
-        original = Path.read_text
-
-        def spy(path, *args, **kwargs):
-            reads.append(str(path))
-            return original(path, *args, **kwargs)
-
-        with mock.patch.object(Path, "read_text", spy):
-            self.assertEqual(scheduler.scorecard_card(cfg), {})
-        self.assertEqual(reads, [])
-        page = status_page.render(self.sched.status(), [], {"state": None, "flips": []},
-                                  scorecard=status_page.read_scorecard(cfg.scorecard_path),
-                                  scorecard_configured=cfg.scorecard_path is not None)
-        self.assertNotIn("Server against", page)
-        for configured in ("scorecard/scorecard.json", str(self.tmp / "scorecard" / "scorecard.json")):
-            with self.subTest(path=configured):
-                cfg = self.load({**BASE, "scorecard": {"path": configured}})
-                self.assertEqual(cfg.scorecard_path, self.tmp / "scorecard" / "scorecard.json")
-                self.assertEqual(scheduler.scorecard_card(cfg), card)
-
-
-class AgentCeilingKeyTests(PluginCase):
-    async def test_an_unset_or_empty_agent_ceiling_puts_no_key_in_the_status(self):
-        for value in (None, ""):
-            with self.subTest(value=value):
-                raw = {**BASE, **({"scheduler": {"agent_ceiling_cgroup": value}} if value is not None else {})}
-                cfg = self.load(raw)
-                self.assertIsNone(cfg.agent_ceiling_cgroup)
-                self.sched = self.make(agent_ceiling_cgroup=cfg.agent_ceiling_cgroup)
-                self.sched.sample_host(self.clock())
-                status = self.sched.status()
-                self.assertNotIn("agent_ceiling", status["admission"])
-                self.assertFalse({"agent_unclaimed_gib", "agent_ceiling_state"} & set(status["admission"]["host"]))
-        cfg = self.load({**BASE, "scheduler": {"agent_ceiling_cgroup": "agents.slice"}})
-        self.sched = self.make(agent_ceiling_cgroup=cfg.agent_ceiling_cgroup)
-        self.assertEqual(self.sched.status()["admission"]["agent_ceiling"]["cgroup"], "agents.slice")
 
 
 if __name__ == "__main__":

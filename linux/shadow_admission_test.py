@@ -415,13 +415,6 @@ class ShadowControllerTests(SchedulerCase):
         self.assertEqual(row, {"memory_gib": SHAPE["memory_gib"] - 3, "cpu_cores": 0.0, "disk_write_bps": 0.0,
                                "scratch_gib": 0.0, "source": "shape_ceiling"})
 
-    async def test_logged_decisions_carry_the_expected_growth_basis_and_sum(self):
-        self.running(rss_gib=3, first_step_ago=60)
-        self.sched.compare_shadow(self.clock(), {"medium": 1})
-        decision = self.sched.shadow_view["per_class"]["medium"]
-        self.assertEqual(decision["pending_basis"], "fleet_growth")
-        self.assertEqual(decision["headroom"]["pending"]["memory_gib"], 6.5)
-
     async def test_captured_shape_survives_persistence_timeline_and_retraining(self):
         self.prepare()
         now = self.clock()

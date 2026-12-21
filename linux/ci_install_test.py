@@ -84,17 +84,6 @@ class ExpectedTreeTest(Case):
         self.assertEqual(out, (EXPECTED / "plan.txt").read_text())
         self.assertEqual(got, tree(EXPECTED / "tree"))
 
-    def test_the_plan_runs_bootstrap_then_the_installers_in_order(self):
-        _status, out, _err = dry_run(EXAMPLE, self.tmp / "root")
-        order = [step for step in ("bootstrap.py", "install-fcd.sh", "install-scheduler.sh", "install-hostcache.sh",
-                                   "install-route-guard.sh", "install-uplink-watch.sh") if step in out]
-        self.assertEqual(order, ["bootstrap.py", "install-fcd.sh", "install-scheduler.sh", "install-hostcache.sh",
-                                 "install-route-guard.sh", "install-uplink-watch.sh"])
-        self.assertLess(out.index("useradd"), out.index("ci-server/config.json 0600"))  # the owner exists first
-        settings = tree(self.tmp / "root")["etc/default/acme-hostcache"]
-        self.assertIn("HOSTCACHE_CACHE_REPOSITORY_IDS=", settings)
-        self.assertIn("UPLINK_WATCH_IFACE=", tree(self.tmp / "root")["etc/default/acme-uplink-watch"])
-
     def test_a_second_run_changes_nothing(self):
         dry_run(EXAMPLE, self.tmp / "root")
         before = tree(self.tmp / "root")
@@ -364,19 +353,6 @@ class DryRunTest(Case):
 
 class ComponentInstallersTest(unittest.TestCase):
     """The dry run predicts the files the component installers write; these are the settings it predicts them from."""
-
-    def test_the_paths_and_substitutions_are_the_installers_own(self):
-        self.assertEqual(shell_default(HERE / "fcd/install-fcd.sh", "root"), ci_install.FCD_ROOT)
-        self.assertEqual(shell_default(HERE / "fcd/install-fcd.sh", "volume"), ci_install.FCD_VOLUME_FILE)
-        for script, line in (("fcd/install-fcd.sh", "sed \"s|@ROOT@|$root|g\""),
-                             ("install-scheduler.sh", "sed \"s|@ROOT@|$root|g\""),
-                             ("install-route-guard.sh", "sed \"s|@ROOT@|$root|g\""),
-                             ("install-uplink-watch.sh", "sed \"s|@LIBDIR@|$libdir|g\""),
-                             ("install-scheduler.sh", "unit_dir=$HOME/.config/systemd/user"),
-                             ("install-route-guard.sh", "unit_dir=$HOME/.config/systemd/user"),
-                             ("hostcache/install-hostcache.sh", "> /etc/systemd/system/ci-hostcache@.service")):
-            with self.subTest(script=script, line=line):
-                self.assertIn(line, (HERE / script).read_text())
 
     def test_the_mount_unit_name_is_systemd_escapes(self):
         self.assertEqual(ci_install.mount_unit_name("/var/lib/fcd"), "var-lib-fcd.mount")

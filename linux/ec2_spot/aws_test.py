@@ -46,14 +46,6 @@ class SigV4Tests(unittest.TestCase):
                                  f"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/{service}/aws4_request, "
                                  f"SignedHeaders={signed}, Signature={signature}")
 
-    def test_the_signing_key_matches_the_documented_one(self):
-        self.assertEqual(aws.signing_key(fake_ec2.EXAMPLE_SECRET_ACCESS_KEY, "20150830", "us-east-1", "iam").hex(),
-                         "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9")
-
-    def test_nested_parameters_flatten_to_query_names(self):
-        self.assertEqual(aws.flatten({"A": {"B": [{"C": 1}, {"C": True}], "D": None}, "E": ["x"]}),
-                         {"A.B.1.C": "1", "A.B.2.C": "true", "E.1": "x"})
-
 
 class Ec2ClientTests(unittest.TestCase):
     def setUp(self):

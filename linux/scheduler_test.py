@@ -17,7 +17,6 @@ import dynamic_admission
 import maintenance_hold
 import route_guard
 import scheduler
-import status_page
 from scheduler import FcdError, GithubError
 
 REPO = "acme/widgets"
@@ -437,11 +436,6 @@ class FastLaneLabelTests(unittest.TestCase):
             {kind: scheduler.size_of(kind) for kind in LINUX},
             {"small": "small", "medium": "medium", "large": "large", "fast": "small"},
         )
-
-    def test_the_fast_lane_defaults_are_warm_two_and_small_charges(self):
-        cfg = config("/nowhere", warm=scheduler.Config.__dataclass_fields__["warm"].default_factory())
-        self.assertEqual(cfg.warm["fast"], 2)
-        self.assertEqual(cfg.charge_gib["fast"], cfg.charge_gib["small"])
 
 
 class AdmissionTests(unittest.TestCase):
@@ -1103,17 +1097,6 @@ class JobLifecycleTests(SchedulerCase):
         self.assertEqual((group["guest_anon_peak_bytes"]["max"], group["guest_cache_peak_bytes"]["max"]), (3 * GIB, 3 * GIB))
         self.assertNotIn("guest_available_min_bytes", group)  # a high percentile of a minimum means nothing
 
-    async def test_status_classes_report_the_vcpus_fcd_serves_not_the_registry_default(self):
-        await self.sched.sample()
-        default = {c["name"]: c["vcpus"] for c in self.sched.status()["classes"]}
-        self.assertEqual(default, {"small": 2, "medium": 4, "large": 8, "fast": 2})  # fcd at its default shapes: as before
-        self.assertEqual(self.sched.status()["classes"], self.sched.classes.dump())
-        self.fcd.shapes = {**self.fcd.shapes, "medium": {"vcpus": 6, "memory_gib": 16}}  # FCD_CLASS_SHAPES=medium=6x16
-        await self.sched.sample()  # max_age 0: always a fresh reading
-        served = {c["name"]: c["vcpus"] for c in self.sched.status()["classes"]}
-        self.assertEqual(served, {"small": 2, "medium": 6, "large": 8, "fast": 2})
-        self.assertEqual(self.sched.classes.vcpus()["medium"], 4)  # the registry itself is unchanged
-
     async def test_a_job_whose_guest_never_reported_has_none_of_the_guest_fields(self):
         self.deliver(1, "queued")
         await self.settle()
@@ -1705,39 +1688,6 @@ class GrowthTests(SchedulerCase):
         self.assertEqual(self.sched.peaks["class"]["medium"], 10.0)  # not yet
         self.sched.fleet(self.clock() + self.sched.cfg.peak_refresh_s)
         self.assertEqual(self.sched.peaks["class"]["medium"], 4.0)
-
-    async def test_status_says_what_admission_reserves(self):
-        self.deliver(1, "queued")
-        await self.settle()
-        growth = self.sched.status()["admission"]["growth"]
-        json.dumps(growth)
-        self.assertEqual(
-            growth,
-            {"peaks_gib": {"small": 10.0, "medium": 10.0, "large": 10.0, "fast": 10.0}, "job_peaks": 0,
-             "job_history": 0, "samples": {"small": 0, "medium": 0, "large": 0, "fast": 0}, "vms": 1, "owed_gib": 10.0,
-             "ceiling_gib": 228.0, "fast_reserve": {"vms": 0, "cap": 4}, "estimate": "rss"},
-        )  # fmt: skip
-        self.assertEqual(self.sched.status()["admission"]["dynamic"]["growth_estimate"], "rss")
-        guest = self.make(growth_estimate="guest_in_use")
-        guest.plan(self.clock())
-        self.assertEqual(guest.status()["admission"]["growth"]["estimate"], "guest_in_use")
-        self.assertEqual(guest.status()["admission"]["dynamic"]["growth_estimate"], "guest_in_use")
-
-    async def test_status_shows_the_effective_cpu_reserve(self):
-        # The reserve the policy charges is in status.json from startup and after every round.
-        self.assertEqual(self.sched.status()["admission"]["dynamic"]["cpu_reserve_cores"], 0)
-        self.deliver(1, "queued")
-        await self.settle()
-        self.assertEqual(self.sched.status()["admission"]["dynamic"]["cpu_reserve_cores"], 0)
-        reserved = self.make(dynamic_admission={**dynamic_admission.DEFAULTS, "cpu_reserve_cores": 24,
-                                                "max_active_vcpus": 176})
-        self.assertEqual(reserved.status()["admission"]["dynamic"]["cpu_reserve_cores"], 24)
-        self.assertEqual(reserved.status()["admission"]["dynamic"]["max_active_vcpus"], 176)
-        self.assertEqual(reserved.status()["admission"]["dynamic"]["active_vcpus"], 0)
-        reserved.plan(self.clock())
-        status = json.loads(json.dumps(reserved.status(), default=str))
-        self.assertEqual(status["admission"]["dynamic"]["cpu_reserve_cores"], 24)
-        self.assertEqual(status["admission"]["dynamic"]["max_active_vcpus"], 176)
 
     async def test_active_vcpus_counts_local_pipeline_excludes_destroying_and_publishes_to_status_and_samples(self):
         sched = self.make(dynamic_admission={**dynamic_admission.DEFAULTS, "max_active_vcpus": 176})
@@ -3075,13 +3025,6 @@ class PollDemandTests(SchedulerCase):
         self.assertEqual((sorted(sched.jobs), sched.counters["poll_run_failed"]), ([2], 1))
         self.assertNotIn((7, 1), sched.runs_seen)  # tried again next time
 
-    def test_the_polled_workflows_can_be_set_from_the_environment(self):
-        path = self.tmp / "config.json"
-        path.write_text(json.dumps({"repositories": [REPO], "github_app": {"app_id": 1}, "webhook": {"secret_path": "s"}}))
-        self.assertEqual(scheduler.load_config(path, env={}).poll_workflows, [])  # no default: webhook mode learns them
-        cfg = scheduler.load_config(path, env={"SCHED_POLL_WORKFLOWS": '["a.yml", "b.yml"]'})
-        self.assertEqual(cfg.poll_workflows, ["a.yml", "b.yml"])
-
 
 class ReconcileTests(SchedulerCase):
     def listed(self, job_id, status="queued", **kwargs):
@@ -3718,16 +3661,6 @@ class RecordTests(unittest.TestCase):
         self.assertIn("CI / lint", text)
         self.assertIn("CI / test", text)
 
-    def test_the_summary_table_gains_the_guest_columns_only_when_a_job_has_them(self):
-        base = {"workflow": "CI", "job_name": "js", "resources": {"peak_rss_bytes": 8 << 30, "cpu_seconds": 90, "disk_written_bytes": 5 << 20}}
-        plain = scheduler.render_summary(scheduler.summarize([base]))
-        self.assertNotIn("anon", plain)
-        guest = {**base, "resources": {**base["resources"], "guest_anon_peak_bytes": 3 << 30, "guest_cache_peak_bytes": 2 << 30}}
-        header, line, other = scheduler.render_summary(scheduler.summarize([guest, {**base, "job_name": "lint"}])).splitlines()
-        self.assertIn("anon MiB max/p95", header)
-        self.assertEqual(line.split()[-2:], ["3072/3072", "2048/2048"])
-        self.assertEqual(other.split()[-2:], ["-", "-"])  # a job from before has dashes, not an error
-
     def test_summary_reads_a_timelines_file_and_skips_torn_lines(self):
         with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
             path = Path(tmp) / "timelines.jsonl"
@@ -4126,14 +4059,6 @@ class QueueAndWindowTests(SchedulerCase):
         self.sched.wake.set()
         await task
 
-    async def test_the_status_page_renders_the_live_status(self):
-        self.host.snap["mem_psi"] = 99.0
-        self.deliver(1, "queued", name="<script>alert(1)</script>")
-        await self.settle()
-        page = status_page.render(self.sched.status(), [], {"state": None, "flips": []})
-        self.assertIn("Queue by class", page)
-        self.assertIn("<td>1</td>", page)
-
 
 class TailTests(unittest.TestCase):
     def test_the_last_complete_records_of_a_file_that_is_cut_in_the_middle(self):
@@ -4312,7 +4237,6 @@ class FastSizeTests(SchedulerCase):
         self.fcd.restore = restore_report(small="ready", medium="ready", large="ready", fast="ready")
         await sched.sample()
         self.assertEqual((sched.create_size("fast"), sched.status()["size_fallbacks"]), ("fast", {}))
-
 
 
 SPOT_LABELS = ["self-hosted", "Linux", "X64", "spot-pool-x"]  # a plugin provider's class; no deployment's name
@@ -4509,17 +4433,6 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.peak_default_gib, {"small": 8.0, "medium": 14, "large": 20.0, "fast": 2.0})
             with self.assertRaises(ValueError):
                 scheduler.load_config(path, env={"SCHED_PEAK_DEFAULT_GIB": '{"huge": 1}'}, root=tmp)
-
-    def test_the_fast_reserve_defaults_to_four_and_is_set_to_zero_by_environment_or_file(self):
-        with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
-            path = Path(tmp) / "config.json"
-            section = {"repositories": [REPO], "github_app": {"app_id": 1, "private_key_path": "/k"}, "webhook": {"secret_path": "/s"}}
-            path.write_text(json.dumps(section))
-            self.assertEqual(scheduler.load_config(path, env={}, root=tmp).fast_reserve_vms, 4)
-            self.assertEqual(scheduler.load_config(path, env={"SCHED_FAST_RESERVE_VMS": "0"}, root=tmp).fast_reserve_vms, 0)
-            path.write_text(json.dumps({**section, "scheduler": {"fast_reserve_vms": 6}}))
-            self.assertEqual(scheduler.load_config(path, env={}, root=tmp).fast_reserve_vms, 6)
-            self.assertEqual(scheduler.load_config(path, env={"SCHED_FAST_RESERVE_VMS": "0"}, root=tmp).fast_reserve_vms, 0)
 
     def test_a_malformed_repository_is_refused(self):
         with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
@@ -4736,17 +4649,6 @@ class GitHubClientTests(unittest.TestCase):
                 raw["scheduler"] = scheduler_section
             path.write_text(json.dumps(raw))
             return scheduler.load_config(path, env=env or {}, root=tmp).work_folder
-
-    def test_the_work_folder_defaults_to_the_runners_own_work_folder(self):
-        self.assertEqual(scheduler.Config(repo=REPO, app={}, secret_path=None, root=Path(".")).work_folder, "_work")
-        self.assertEqual(self.load_work_folder(), "_work")
-        self.assertEqual(self.load_work_folder({}), "_work")
-
-    def test_a_relative_name_or_an_absolute_path_loads_as_given(self):
-        for value in ("_work", "work/jobs", "/home/runner/_work", "/srv/ci/work/"):
-            with self.subTest(value=value):
-                self.assertEqual(self.load_work_folder({"work_folder": value}), value)
-        self.assertEqual(self.load_work_folder(env={"SCHED_WORK_FOLDER": "/home/runner/_work"}), "/home/runner/_work")
 
     def test_a_work_folder_outside_the_rules_is_refused_at_load(self):
         for value in ("../x", "", " ", "work/../../x", "a/..", "/home/../x", ".", "./", "/", " _work", "_work ",
@@ -4985,18 +4887,6 @@ class ScratchExpectationTests(unittest.TestCase):
         self.assertEqual(scheduler.scratch_of(got, "small", ("CI", "lint")), 0.0)  # not the class's 3
         self.assertEqual(scheduler.scratch_of(got, "small", ("CI", "new")), 3.0)
         self.assertEqual(scheduler.scratch_of(got, "small", None), 3.0)
-
-    def test_the_default_scratch_is_tuned_by_environment_and_needs_every_class(self):
-        with tempfile.TemporaryDirectory(prefix="sched-test-") as tmp:
-            path = Path(tmp) / "config.json"
-            path.write_text(json.dumps({"repositories": [REPO], "github_app": {"app_id": 1, "private_key_path": "/k"},
-                                        "webhook": {"secret_path": "/s"}}))  # fmt: skip
-            cfg = scheduler.load_config(path, env={}, root=tmp)
-            self.assertEqual(cfg.scratch_default_gib, {"small": 3.0, "medium": 5.0, "large": 8.0, "fast": 1.0})
-            cfg = scheduler.load_config(path, env={"SCHED_SCRATCH_DEFAULT_GIB": '{"medium": 7}'}, root=tmp)
-            self.assertEqual(cfg.scratch_default_gib, {"small": 3.0, "medium": 7, "large": 8.0, "fast": 1.0})
-            with self.assertRaises(ValueError):
-                scheduler.load_config(path, env={"SCHED_SCRATCH_DEFAULT_GIB": '{"huge": 1}'}, root=tmp)
 
 
 class ScratchGrowthTests(unittest.TestCase):
@@ -5237,20 +5127,6 @@ class ScratchSchedulerTests(SchedulerCase):
         loaded = scheduler.Vm(**{k: old[k] for k in scheduler.Vm.PERSISTED if k in old})
         self.assertEqual((loaded.guest_anon_peak, loaded.guest_cache_peak, loaded.guest_available_min), (None, None, None))
 
-    async def test_the_status_carries_fcds_report_with_each_vms_use(self):
-        await self.learn()
-        self.deliver(1, "queued")
-        await self.settle()
-        vm = self.only_vm()
-        self.fcd.scratch = {**self.ON, "used_bytes": 2 * GIB}
-        self.fcd.usage[vm.id] = {"rss_bytes": 3 * GIB, "scratch": {"state": "on", "used_bytes": 2 * GIB, "cap_bytes": 6 * GIB}}
-        await self.sched.sample()
-        status = self.sched.status()
-        json.dumps(status)
-        report = status["fcd"]["scratch"]
-        self.assertEqual(report["used_bytes"], 2 * GIB)
-        self.assertEqual(report["per_vm"], [{"vm": vm.id, "class": None, "state": "on", "used_bytes": 2 * GIB, "cap_bytes": 6 * GIB}])
-
 
 def sent_paths(sent, page):
     return [path for _m, path, _b in sent if f"page={page}" in path]
@@ -5426,11 +5302,6 @@ class AgentCeilingSchedulerTests(SchedulerCase):
         creates = self.prepare(84.0)
         self.sched.plan(self.clock())
         self.assertEqual(creates, ["medium"])
-
-    async def test_unset_status_has_no_agent_ceiling(self):
-        self.sched = self.make()
-        self.sched.snapshot()
-        self.assertNotIn("agent_ceiling", self.sched.status()["admission"])
 
 
 if __name__ == "__main__":

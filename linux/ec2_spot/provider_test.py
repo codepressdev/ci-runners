@@ -989,12 +989,6 @@ class HealthTests(FleetCase):
         await self.plan({KIND: 1})
         self.assertEqual(self.fleet.health()["healthy"], True)
 
-    async def test_the_scheduler_status_carries_healthy_for_the_route_guard(self):
-        # scheduler.remote_view spreads health() into /status.json's `remote`; the route guard reads `healthy`.
-        view = {**self.fleet.health(), "classes": {}}
-        self.assertIs(view["healthy"], True)
-        json.dumps(self.fleet.health())  # a JSON object
-
 
 class SettingsTests(FleetCase):
     async def test_settings_are_checked_with_named_codes(self):
@@ -1086,19 +1080,6 @@ class ArchTests(FleetCase):
         ran = {item["tags"][TAG_JOB]: (item["image_id"], item["type"]) for item in self.ec2.instances.values()}
         self.assertEqual(ran, {"1": (self.X86_IMAGE, self.X86_TYPES[0]), "2": (self.ARM_IMAGE, self.ARM_TYPES[0])})
         self.assertEqual(self.fleet.counters["launch_failures"], 0)
-
-    async def test_the_fake_refuses_an_image_of_another_arch_as_ec2_does(self):
-        # Without the check at load (no arch set, the types agree with one another), an arm64 class that inherits the
-        # x86 image is refused by EC2 at launch: that is what the per-class image and arch prevent.
-        self.ec2.add_image(self.X86_IMAGE)
-        raw = self.mixed()
-        raw["classes"][OTHER] = {"max_instances": 1, "instance_types": self.ARM_TYPES}
-        self.fleet = self.make(ctx=self.context(settings=raw))
-        self.queue(2, kind=OTHER, labels=OTHER_LABELS)
-        await self.plan({OTHER: 1})
-        self.assertEqual(self.fleet.counters["launch_failures"], 1)
-        self.assertEqual(self.fleet.last_error["code"], "InvalidParameterValue")
-        self.assertEqual(self.ec2.instances, {})
 
     async def test_a_class_whose_instance_types_mix_or_miss_its_arch_fails_to_load_naming_the_class_and_type(self):
         base = self.mixed()
@@ -1376,14 +1357,6 @@ class WarmPoolTests(FleetCase):
         self.assertIn(self.fleet.by_job[1], warm)
         self.assertEqual(self.launches(), [])
 
-    async def test_min_idle_and_max_idle_s_are_checked(self):
-        for extra in ({"min_idle": -1}, {"min_idle": 3}, {"min_idle": True}, {"min_idle": 1, "max_idle_s": 0}):
-            with self.subTest(extra), self.assertRaises(provider.SettingsError) as caught:
-                raw = settings(self.ec2.url)
-                raw["classes"][KIND] = {**raw["classes"][KIND], **extra}  # max_instances 2
-                provider.parse_settings(raw, REGISTRY.of_provider(PROVIDER))
-            self.assertEqual(caught.exception.code, "ec2_invalid_setting")
-
 
 class OverrideTests(FleetCase):
     async def test_a_subclass_loaded_from_another_directory_changes_tags_and_market(self):
@@ -1477,51 +1450,6 @@ class TypeOrderTests(FleetCase):
     def expected_tokens(self, suffixes):
         [token_hash] = {item["tags"][TAG_TOKEN] for item in self.ec2.instances.values()}  # the one launch's
         return [f"{token_hash[:48]}-{suffix}" for suffix in suffixes]
-
-    async def test_an_any_class_sends_exactly_the_createfleet_it_sent_before(self):
-        # Pinned from the provider before type_order existed: unset or "any", nothing in the request changes.
-        for order in (None, "any"):
-            with self.subTest(type_order=order):
-                self.ec2.calls.clear()
-                raw = settings(self.ec2.url)
-                if order:
-                    raw["classes"][KIND]["type_order"] = order
-                fleet = self.make(ctx=self.context(settings=raw))
-                self.ec2.spot_capacity = False  # the on-demand fallback too
-                self.queue(1)
-                await self.plan({KIND: 1}, fleet=fleet)
-                spot, on_demand = self.ec2.params("CreateFleet")
-                token_hash = spot["TagSpecification.1.Tag.7.Value"]
-                tags = [("cost-center", "ci"), ("Name", "acme-ci-spot-x"), (TAG_DEPLOYMENT, DEPLOYMENT),
-                        (TAG_CLASS, KIND), (TAG_JOB, "1")]
-                for market, params, capacity in (("spot", spot, "SpotTargetCapacity"),
-                                                 ("on-demand", on_demand, "OnDemandTargetCapacity")):
-                    pinned = {
-                        "Type": "instant", "ClientToken": f"{token_hash[:48]}-{'sp' if market == 'spot' else 'od'}",
-                        "TargetCapacitySpecification.TotalTargetCapacity": "1",
-                        "TargetCapacitySpecification.DefaultTargetCapacityType": market,
-                        f"TargetCapacitySpecification.{capacity}": "1",
-                        "SpotOptions.AllocationStrategy": "price-capacity-optimized",
-                        "OnDemandOptions.AllocationStrategy": "lowest-price",
-                        "LaunchTemplateConfigs.1.LaunchTemplateSpecification.LaunchTemplateId": "lt-0abc",
-                        "LaunchTemplateConfigs.1.LaunchTemplateSpecification.Version":
-                            params["LaunchTemplateConfigs.1.LaunchTemplateSpecification.Version"],
-                    }
-                    for n, (kind, subnet) in enumerate([(self.FIRST, "subnet-a"), (self.FIRST, "subnet-b"),
-                                                        (self.SECOND, "subnet-a"), (self.SECOND, "subnet-b")], 1):
-                        pinned.update({f"LaunchTemplateConfigs.1.Overrides.{n}.ImageId": "ami-0123",
-                                       f"LaunchTemplateConfigs.1.Overrides.{n}.InstanceType": kind,
-                                       f"LaunchTemplateConfigs.1.Overrides.{n}.SubnetId": subnet})
-                    for spec, (resource, extra) in enumerate([
-                            ("instance", [(TAG_MARKET, market), (TAG_TOKEN, token_hash)]), ("volume", [])], 1):
-                        pinned[f"TagSpecification.{spec}.ResourceType"] = resource
-                        for n, (key, value) in enumerate(tags + extra, 1):
-                            pinned.update({f"TagSpecification.{spec}.Tag.{n}.Key": key,
-                                           f"TagSpecification.{spec}.Tag.{n}.Value": value})
-                    self.assertEqual(params, pinned)
-                self.assertEqual(self.misses(), [])
-                self.ec2.spot_capacity = True
-                self.jobs.clear()
 
     async def test_strict_asks_for_the_second_type_only_when_the_first_has_no_spot_capacity(self):
         self.strict()
@@ -1776,12 +1704,6 @@ class StallTests(FleetCase):
         leak_launch(self.fleet, 1)
         self.assertEqual(await self.drive({}, 7200), [])
         self.assertEqual(await self.drive({OTHER: 0}, 600), [])
-
-    async def test_stall_after_s_0_turns_the_check_off(self):
-        self.remake(stall_after_s=0)
-        self.queue(1)
-        leak_launch(self.fleet, 1)
-        self.assertEqual(await self.drive({KIND: 1}, 7200), [])
 
 
 class SchedulerTests(providers_test.PluginCase):

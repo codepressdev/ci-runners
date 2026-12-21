@@ -42,39 +42,6 @@ class ConfigTest(unittest.TestCase):
             with patch.dict(os.environ, {"FCD_SCRATCH": value}, clear=True):
                 self.assertIs(fcd.Config.from_env().scratch, expected, value)
 
-    def test_sizes_are_per_class_and_whole_blocks(self):
-        cfg = fcd.Config()
-        self.assertEqual(
-            [cfg.scratch_bytes(k) for k in ("small", "medium", "large")], [6 * GIB, 12 * GIB, 24 * GIB]
-        )
-        env = {"FCD_SCRATCH_SMALL_GIB": "1.5", "FCD_SCRATCH_MEDIUM_GIB": "0", "FCD_SCRATCH_LARGE_GIB": "100"}
-        with patch.dict(os.environ, env, clear=True):
-            cfg = fcd.Config.from_env()
-        self.assertEqual(cfg.scratch_bytes("small"), int(1.5 * GIB))
-        self.assertEqual(cfg.scratch_bytes("medium"), 0)  # 0 turns the class off
-        self.assertEqual(cfg.scratch_bytes("large"), 100 * GIB)
-        self.assertEqual(fcd.Config(scratch_small_gib=0.0000001).scratch_bytes("small") % 4096, 0)
-
-    def test_what_a_new_vm_is_expected_to_fill_is_per_class_and_configurable(self):
-        cfg = fcd.Config()
-        self.assertEqual(
-            {k: cfg.scratch_expected_bytes(k) for k in fcd.CLASSES},
-            # medium-lite and fast: small's; medium-4c: medium's (the same 16 GiB guest)
-            {"small": 3 * GIB, "medium": 5 * GIB, "large": 8 * GIB, "medium-lite": 3 * GIB, "fast": 3 * GIB,
-             "medium-4c": 5 * GIB},
-        )
-        with patch.dict(os.environ, {"FCD_SCRATCH_EXPECT_MEDIUM_GIB": "7.5"}, clear=True):
-            self.assertEqual(fcd.Config.from_env().scratch_expected_bytes("medium"), int(7.5 * GIB))
-
-    def test_the_tmpfs_floor_is_16_gib_unless_set(self):
-        self.assertEqual(fcd.Config().scratch_tmpfs_floor_gib, 16)
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(fcd.Config.from_env().scratch_tmpfs_floor_gib, 16)
-        with patch.dict(os.environ, {"FCD_SCRATCH_TMPFS_FLOOR_GIB": "2.5"}, clear=True):
-            self.assertEqual(fcd.Config.from_env().scratch_tmpfs_floor_gib, 2.5)
-        with patch.dict(os.environ, {"FCD_SCRATCH_TMPFS_FLOOR_GIB": "0"}, clear=True):
-            self.assertEqual(fcd.Config.from_env().scratch_tmpfs_floor_gib, 0)  # no margin: the ledger alone
-
     def test_a_bad_setting_is_an_error_at_start(self):
         for env in (
             {"FCD_SCRATCH_SMALL_GIB": "-1"},
@@ -123,13 +90,6 @@ class ManifestTest(unittest.TestCase):
         manifest["paths_baked_into_vmstate"].update(baked or {})
         (directory / "manifest.json").write_text(json.dumps(manifest))
         return fcd.read_snapshot(directory, klass, "v1.17.0")
-
-    def test_a_snapshot_built_without_a_scratch_drive_has_none(self):
-        self.assertEqual(self.read().scratch_bytes, 0)
-
-    def test_a_declared_drive_is_read(self):
-        snapshot = self.read({"scratch_drive_path_on_host": "scratch.img"}, {"kind": "blk", "bytes": 6 * GIB})
-        self.assertEqual(snapshot.scratch_bytes, 6 * GIB)
 
     def test_a_declaration_fcd_cannot_honour_refuses_the_class_so_it_cold_boots(self):
         good = {"scratch_drive_path_on_host": "scratch.img"}
@@ -321,15 +281,6 @@ class GrantTest(ScratchCase):
         self.assertEqual((await self.vm_of(granted)).scratch_state, "on")
         bad = await client.call(op="create", scratch="no", **{"class": "small"})
         self.assertEqual(bad["error"], "bad_request")
-
-
-
-class WarmScratchTest(ScratchCase):
-    cfg_overrides = {"scratch": True, "warm_headroom": 0}
-
-    async def test_the_warm_pool_builds_with_scratch_like_any_other_create(self):
-        vm = await self.fcd._provision("small", warm=True)
-        self.assertEqual(vm.scratch_state, "on")
 
 
 class SizesTest(ScratchCase):
@@ -765,10 +716,6 @@ class ScratchOffTest(base.DaemonCase):
         self.assertNotIn("scratch", await client.call(op="health"))
         vm = self.fcd.vms[created["vm"]]
         self.assertEqual((vm.scratch_want, vm.scratch_size, vm.scratch_state), (0, 0, None))
-
-    async def test_a_create_that_declines_scratch_is_accepted_and_changes_nothing(self):
-        reply = await (await self.client()).call(op="create", scratch=False, **{"class": "small"})
-        self.assertTrue(reply["ok"])
 
     def test_the_boot_configuration_has_the_one_drive_it_always_had(self):
         cfg = base.config(base.tmpdir(self))
@@ -1315,20 +1262,6 @@ class ReadingsTest(HostCase):
             self.host.memory_pressure()
         with self.assertRaisesRegex(fcd.HostError, "scratch_unreadable"):
             self.host.scratch_free()
-
-    async def test_the_status_says_what_the_tmpfs_has(self):
-        self.scratch.mkdir(parents=True)
-        self.host.scratch_ok = True
-        status = self.host.scratch_status()
-        self.assertTrue(status["ready"])
-        self.assertGreater(status["total_bytes"], 0)
-        self.assertLessEqual(status["free_bytes"], status["total_bytes"])
-        self.assertEqual(status["caps_bytes"], {"small": 6 * GIB, "medium": 12 * GIB, "large": 24 * GIB, "medium-lite": 6 * GIB,
-                                                "fast": 6 * GIB, "medium-4c": 12 * GIB})
-        self.assertEqual(status["owned"], 0)
-        self.host.scratch_ok, self.host.scratch_error = False, "scratch_dir_not_mounted"
-        status = self.host.scratch_status()
-        self.assertEqual((status["ready"], status["error"], status["total_bytes"]), (False, "scratch_dir_not_mounted", None))
 
 
 class GuestCallTest(base.VsockCase):

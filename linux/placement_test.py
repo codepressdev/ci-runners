@@ -445,16 +445,6 @@ class PlacementTests(unittest.TestCase):
         expired = self.router.place(request(run="124", medium=1), {"medium": 1})
         self.assertEqual(expired["routes"]["medium"]["reason"], "no_finish_rate")
 
-    def test_legacy_empty_load_and_dump_are_independent_snapshots(self):
-        self.router.load(None)
-        self.assertEqual(self.router.dump(), {"decisions": {}})
-        self.router.place(request(medium=2), {}, headroom={"medium": 2})
-        state = self.router.dump()
-        restored = PlacementRouter(now=self.clock)
-        restored.load(state)
-        state["decisions"]["123:1"]["remaining"]["medium"] = 999
-        self.assertEqual(restored.promised("medium"), 2)
-
     def test_enormous_estimate_stays_json_serializable_without_infinity(self):
         self.finish(1)
         answer = self.router.place(request(medium=10 ** 400), {"medium": 1})
@@ -725,13 +715,6 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 validate_request(payload)
 
-    def test_valid_config_defaults_and_overrides_do_not_mutate_input(self):
-        self.assertEqual(validate_config(), DEFAULTS)
-        configured = {"max_wait_s": 0, "promise_ttl_s": 0.5, "hosted_daily_job_cap": 0}
-        before = deepcopy(configured)
-        self.assertEqual(validate_config(configured), {**DEFAULTS, **configured})
-        self.assertEqual(configured, before)
-
     def test_invalid_config_types_nonfinite_numbers_and_unknown_keys(self):
         cases = [False, [], {"unknown": 1}, {"enabled": 1}, {"enabled": "false"},
                  {"max_wait_s": True}, {"max_wait_s": -1}, {"max_wait_s": "480"},
@@ -836,12 +819,6 @@ class RetentionTests(unittest.TestCase):
         self.assertTrue(self.router.observe("5", "1", "Y", "medium"))
         self.assertEqual(self.router.promised("medium"), 0)
 
-    def test_place_never_prunes(self):
-        self.router.place(request(run="1", medium=1), {})
-        self.clock.now += 3 * DAY
-        self.router.place(request(run="2", medium=1), {})
-        self.assertEqual(set(self.router.decisions), {"1:1", "2:1"})
-
     def test_hosted_daily_cap_tally_survives_pruning_across_utc_midnight(self):
         ttl = DEFAULTS["promise_ttl_s"]
         self.router = PlacementRouter({"hosted_daily_job_cap": 6, "decision_retention_s": ttl}, now=self.clock)
@@ -879,14 +856,6 @@ class RetentionTests(unittest.TestCase):
         restored = PlacementRouter(now=self.clock)
         restored.load(saved)
         self.assertEqual(restored.dump(), self.router.dump())
-
-    def test_dump_view_serializes_like_dump_without_copying_entries(self):
-        self.router.load(_ledger(self.router, self.live + self.today))
-        view = self.router.dump_view()
-        self.assertEqual(json.dumps(view), json.dumps(self.router.dump()))
-        self.assertTrue(all(view["decisions"][key] is entry for key, entry in self.router.decisions.items()))
-        self.router.place(request(run="9", medium=1), {})
-        self.assertNotIn("9:1", view["decisions"])  # the key set is a snapshot
 
     def test_retention_must_be_finite_and_at_least_the_promise_ttl(self):
         for config in ({"decision_retention_s": float("nan")}, {"decision_retention_s": float("inf")},

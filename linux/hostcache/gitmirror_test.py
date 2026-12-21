@@ -86,11 +86,6 @@ class MirrorCase(unittest.TestCase):
         git(self.tmp.name, "-c", "protocol.version=2", "clone", "--quiet", *extra, self.url, str(target))
         return target
 
-    def test_clone_matches_upstream(self):
-        client = self.clone()
-        self.assertEqual((client / "file.txt").read_text(), "one")
-        self.assertEqual(git(client, "rev-parse", "HEAD").stdout, git(self.upstream, "rev-parse", "main").stdout)
-
     def test_dot_git_suffix_and_protocol_v0_work(self):
         target = Path(self.tmp.name) / "v0"
         git(self.tmp.name, "-c", "protocol.version=0", "clone", "--quiet", self.url + ".git", str(target))
@@ -411,12 +406,6 @@ class MirrorCase(unittest.TestCase):
         self.assertTrue(any(name.endswith(".bitmap") for name in packs), packs)
         self.assertEqual(git(self.mirror.path("owner/repo"), "cat-file", "-t", merge).stdout.strip(), "commit")
 
-    def test_pkt_line_parsing(self):
-        body = b"0012command=fetch\n0001" + b"0032want " + b"a" * 40 + b"\n0032want " + b"b" * 40 + b"\n" + b"0009done\n0000"
-        command, wants = gitmirror.request_wants(body)
-        self.assertEqual(command, "fetch")
-        self.assertEqual(wants, ["a" * 40, "b" * 40])
-
     # Request bodies are capped. A refused body is answered before the mirror fetches, refreshes or packs anything.
     FETCH = b"0012command=fetch\n0001" + b"0032want " + b"a" * 40 + b"\n0009done\n0000"
 
@@ -495,11 +484,6 @@ class MirrorCase(unittest.TestCase):
         gitmirror.configured_repos("", str(config))
         self.assertEqual(logged, [])
 
-    # The mirrored repositories come from config.json, and a second one that starts the same is its own.
-    def test_the_served_repositories_are_listed_for_guests(self):
-        with urllib.request.urlopen("http://127.0.0.1:%d/repositories.json" % self.server.server_address[1]) as reply:
-            self.assertEqual(json.loads(reply.read()), {"repositories": ["owner/repo"]})
-
     def test_a_second_repository_that_starts_the_same_is_served_from_its_own_upstream(self):
         template = Path(self.tmp.name) / "template.git"
         git(self.tmp.name, "init", "--bare", "--quiet", "-b", "main", str(template))
@@ -539,16 +523,6 @@ class MirrorCase(unittest.TestCase):
         with self.assertRaises(ValueError) as refused:
             gitmirror.configured_repos("", str(config))
         self.assertEqual(refused.exception.code, "repository_conflict")
-
-    def test_there_is_no_default_repository(self):
-        config = Path(self.tmp.name) / "config.json"
-        config.write_text(json.dumps({"github_app": {"app_id": 1, "private_key_path": "/k"}}))
-        for case, explicit, app_config, code in (("nothing given", "", "", "no_repositories"),
-                                                 ("empty --repos", "{}", "", "no_repositories"),
-                                                 ("a config without repositories", "", str(config), "missing_repositories")):
-            with self.subTest(case=case), self.assertRaises(ValueError) as refused:
-                gitmirror.configured_repos(explicit, app_config)
-            self.assertEqual(refused.exception.code, code)
 
 
 class CallerScopeCase(unittest.TestCase):

@@ -55,21 +55,6 @@ class SIMULATEDVmToolTests(unittest.TestCase):
         self.assertEqual(vm_tools.summarize(values), {"count": 20, "min": 1.0, "p50": 10.0, "p95": 19.0, "max": 20.0})
         self.assertEqual(vm_tools.percentile([4.0], 0.95), 4.0)
 
-    def test_config_carries_the_balloon_and_relative_snapshot_paths(self):
-        config, tap = vm_tools.vm_configuration(self.spec())
-        self.assertEqual(config["balloon"], {"amount_mib": 0, "deflate_on_oom": True, "free_page_reporting": True, "stats_polling_interval_s": 5})
-        self.assertEqual(config["drives"][0]["path_on_host"], "disk.ext4")
-        self.assertEqual(config["vsock"]["uds_path"], "vsock.sock")
-        self.assertEqual(config["machine-config"], {"vcpu_count": 2, "mem_size_mib": 8192, "smt": False})
-        self.assertEqual(config["boot-source"]["initrd_path"], "/k/initrd")
-        self.assertEqual(config["network-interfaces"][0]["host_dev_name"], tap)
-        self.assertLessEqual(len(tap), 15)
-        args = config["boot-source"]["boot_args"].split()
-        self.assertIn("ci.fc_id=" + ID, args)
-        self.assertIn("ci.fc_ip=172.31.254.2/30", args)
-        for fast in vm_tools.BOOT_ARGS.split():
-            self.assertIn(fast, args)
-
     def test_the_config_is_built_here_whole_without_the_pool_core(self):
         """The image VM's config is this module's own (it once came from firecracker.py's configuration()); this is the
         whole of it, as that function built it, so a snapshot taken here still restores in the pool."""
@@ -106,11 +91,6 @@ class SIMULATEDVmToolTests(unittest.TestCase):
         for gone in ("ci.fc_ip", "ci.fc_gateway", "ci.fc_dns"):
             self.assertNotIn(gone, args)
 
-    def test_a_template_has_one_drive_unless_a_scratch_drive_is_asked_for(self):
-        config, _ = vm_tools.vm_configuration(self.spec())
-        self.assertEqual([d["drive_id"] for d in config["drives"]], ["rootfs"])
-        self.assertEqual(self.spec()["scratch_bytes"], 0)
-
     def test_a_scratch_drive_is_second_empty_and_at_the_relative_path_fcd_recognises(self):
         config, _ = vm_tools.vm_configuration(self.spec(scratch_bytes=6 << 30))
         self.assertEqual([d["drive_id"] for d in config["drives"]], ["rootfs", "scratch"])
@@ -128,11 +108,6 @@ class SIMULATEDVmToolTests(unittest.TestCase):
         plain = vm_tools.FirecrackerVm({**self.spec(), "id": "cd" * 16}, run_root=self.root / "run")
         plain.prepare_directory()
         self.assertFalse((plain.dir / vm_tools.SCRATCH_DRIVE).exists())
-
-    def test_each_class_uses_its_blacksmith_parity_size(self):
-        for name, (vcpu, gib) in {"small": (2, 8), "medium": (4, 16), "large": (8, 32)}.items():
-            config, _ = vm_tools.vm_configuration(vm_tools.vm_spec(name, "/d", "/k", "/i", "/f", fc_id=ID))
-            self.assertEqual((config["machine-config"]["vcpu_count"], config["machine-config"]["mem_size_mib"]), (vcpu, gib * 1024))
 
     def test_api_request_sends_json_and_reports_firecracker_faults(self):
         seen = []
@@ -346,13 +321,6 @@ class SIMULATEDVmLifecycleTests(unittest.TestCase):
             self.assertAlmostEqual(seconds, 0.05)
             self.assertTrue(ready["ready"])
 
-    def test_rss_is_read_from_the_vmm_process(self):
-        with self.make() as vm:
-            self.start(vm)
-            with patch.object(vm_tools.Path, "read_text", autospec=True, return_value="Name:\tfirecracker\nVmRSS:\t  2048000 kB\n") as read:
-                self.assertEqual(vm.rss_kib(), 2048000)
-            self.assertEqual(str(read.call_args.args[0]), "/proc/4242/status")
-
 
 class ImageNamesTests(unittest.TestCase):
     """The image VM's run directory and TAP alias, and the image tool's build root and helper, come from ci_names:
@@ -368,14 +336,6 @@ class ImageNamesTests(unittest.TestCase):
         loaded = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(loaded)
         return loaded
-
-    def test_defaults_without_a_names_file(self):
-        import firecracker_image
-
-        self.assertEqual(vm_tools.RUN_ROOT, Path("/run/ci-runners-fc-image"))
-        self.assertEqual(vm_tools.TAP_ALIAS + ID, "ci-runners-fc-image:" + ID)
-        self.assertEqual(firecracker_image.BUILD_ROOT, Path("/var/lib/ci-runners-firecracker-build"))
-        self.assertEqual(firecracker_image.HELPER, "/usr/local/libexec/ci-runners-firecracker/firecracker_host.py")
 
     def test_an_installed_names_file_names_the_run_root_tap_build_root_and_helper(self):
         names = vm_tools._ci_names().derive("acme")

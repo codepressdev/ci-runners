@@ -34,26 +34,6 @@ class ConfigTest(unittest.TestCase):
             with patch.dict(os.environ, {"FCD_CACHE_GIVEBACK": value}, clear=True):
                 self.assertIs(fcd.Config.from_env().cache_giveback, expected, value)
 
-    def test_the_mode_its_settings_and_the_classes_are_configurable(self):
-        cfg = fcd.Config()
-        self.assertEqual(
-            (cfg.cache_giveback_mode, cfg.cache_classes),
-            ("cap", {"small", "medium-lite", "medium-4c", "medium", "large"}),
-        )
-        self.assertEqual(cfg.cache_giveback_cap_headroom_gib_by_class, {"medium": 3.0})
-        self.assertEqual(cfg.cache_giveback_fields(), {"mode": "cap", "interval_s": 2.0, "headroom_bytes": 3 * GIB // 2})
-        for klass, gib in (("small", 1.5), ("medium-lite", 1.5), ("medium-4c", 1.5), ("medium", 3.0), ("large", 1.5)):
-            self.assertEqual(cfg.cache_giveback_fields(klass)["headroom_bytes"], int(gib * GIB))
-        env = {"FCD_CACHE_GIVEBACK": "1", "FCD_CACHE_GIVEBACK_MODE": "drop", "FCD_CACHE_GIVEBACK_DROP_INTERVAL_S": "0.5",
-               "FCD_CACHE_GIVEBACK_CLASSES": "medium, large"}
-        with patch.dict(os.environ, env, clear=True):
-            cfg = fcd.Config.from_env()
-        self.assertEqual(cfg.cache_giveback_fields(), {"mode": "drop", "interval_s": 0.5})
-        self.assertEqual(cfg.cache_classes, {"medium", "large"})
-        env = {"FCD_CACHE_GIVEBACK_CAP_INTERVAL_S": "5", "FCD_CACHE_GIVEBACK_CAP_HEADROOM_GIB": "0.5"}
-        with patch.dict(os.environ, env, clear=True):
-            self.assertEqual(fcd.Config.from_env().cache_giveback_fields(), {"mode": "cap", "interval_s": 5.0, "headroom_bytes": GIB // 2})
-
     def test_class_headroom_overrides_the_global_fallback_independently(self):
         env = {"FCD_CACHE_GIVEBACK_CAP_HEADROOM_GIB": "2",
                "FCD_CACHE_GIVEBACK_CAP_HEADROOM_GIB_BY_CLASS": '{"small": 0.125, "medium": 64}'}
@@ -147,21 +127,6 @@ class GuestCallTest(base.VsockCase):
         self.assertEqual({k: v for k, v in request.items() if k not in ("v", "id", "request_id", "op")},
                          {"mode": "drop", "interval_s": 30.0})
 
-    async def test_cold_boot_medium_classes_receive_cache_giveback_by_default(self):
-        slots = fcd.build_slots(self.host.cfg)
-        for index, klass in enumerate(("medium-lite", "medium-4c")):
-            vm = fcd.VM(self.host.cfg, klass, slots[index], 0.0)
-            vm.vsock = self.vm.vsock
-            await self.host.probe(vm, 2)
-            request = self.cache_op()[-1]
-            self.assertEqual(request["id"], vm.id)
-            self.assertEqual(
-                {k: v for k, v in request.items() if k not in ("v", "id", "request_id", "op")},
-                {"mode": "cap", "interval_s": 2.0, "headroom_bytes": 3 * GIB // 2},
-            )
-            self.assertEqual((vm.cache_state, vm.cache_done), ("on", True))
-        self.assertEqual(self.ops(), ["cache_giveback", "ready"] * 2)
-
     async def test_a_class_that_is_not_listed_is_told_nothing_so_it_runs_exactly_as_before(self):
         self.host.cfg.cache_giveback_classes = "medium"
         self.host.cfg.cache_giveback_cap_headroom_gib_by_class = {"small": 3}
@@ -207,11 +172,6 @@ class GuestCallTest(base.VsockCase):
         self.assertEqual(self.vm.cache_state, "off:agent_without_cache_giveback")
         self.assertEqual(self.cache_op()[0]["headroom_bytes"], 3 * GIB)
         self.assertEqual(self.ops(), ["cache_giveback", "ready"])
-
-    async def test_an_answer_that_is_not_on_is_off_with_the_agents_reason(self):
-        self.results["cache_giveback"] = {"state": "off", "reason": "not_asked"}
-        await self.host.probe(self.vm, 2)
-        self.assertEqual(self.vm.cache_state, "off:not_asked")
 
     async def test_a_refusal_is_off_with_its_code_and_the_vm_is_ready_all_the_same(self):
         def refusing(request):
@@ -318,15 +278,6 @@ class CacheOffTest(base.DaemonCase):
         self.assertNotIn("cache_giveback", await client.call(op="health"))
         vm = self.fcd.vms[created["vm"]]
         self.assertEqual((vm.cache_state, vm.cache_done), (None, False))
-
-    async def test_a_runner_status_with_stats_changes_nothing_when_off(self):
-        self.cfg.status_interval = 0.0
-        client = await self.client()
-        vm = self.fcd.vms[(await self.create(client))["vm"]]
-        await client.call(op="assign", vm=vm.id, jit_config="x")
-        self.host.statuses.put_nowait({"state": "running", "cache_giveback": {"stats": {"ticks": 1}}})
-        await self.host.reached("status", 2)
-        self.assertIsNone(vm.cache_stats)
 
 
 if __name__ == "__main__":

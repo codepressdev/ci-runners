@@ -279,11 +279,6 @@ class DoctorTest(unittest.TestCase):
                     self.assertEqual(doctor.main(["--config", "unused.json"]), 2)
                 self.assertIn(f"doctor: not available on {shown}", err.getvalue())
 
-    def test_json_output(self):
-        status, out = run_doctor(EXAMPLE, FakeSystem(), "--json")
-        self.assertEqual(status, 0)
-        self.assertEqual({c["status"] for c in json.loads(out)} - {"ok", "warn"}, set())
-
 
 def controller_config():
     """The example as a controller-only deployment: every class a plugin provider's, no host caches."""

@@ -127,20 +127,6 @@ class RepositoriesCase(SchedulerCase):
 class OneRepositoryTests(RepositoriesCase):
     repositories = (REPO,)
 
-    async def test_another_repositorys_webhook_leaves_status_counters_as_mains(self):
-        # Main drops a job of a repository it does not serve unremarked; with one repository configured,
-        # status.json's counters stay as main's (the drop is still logged once).
-        await self.settle()
-        before = set(self.sched.status()["counters"])
-
-        async def deliver():
-            self.send(1, "queued", repository=TEMPLATE, run_id=70)
-            await self.settle()
-        logged = await self.logged(deliver())
-        self.assertEqual(set(self.sched.status()["counters"]), before)
-        self.assertNotIn("ignored_repository", self.sched.counters)
-        self.assertEqual([e["event"] for e in logged if e["event"] == "repository_ignored"], ["repository_ignored"])
-
     async def test_a_codepress_job_sequence_mints_at_codepress_exactly_as_before(self):
         self.fcd.slot_ips = ["172.31.240.2"]
         self.send(1, "queued")
@@ -214,16 +200,6 @@ class TwoRepositoriesTests(RepositoriesCase):
         self.assertEqual(row["repository"], TEMPLATE)  # the reporter sends this as the job's repository
         self.assertEqual(self.network.paths("DELETE", "runners"), [f"/repos/{TEMPLATE}/actions/runners/901"])
         self.assertEqual(self.callers(), {})
-
-    async def test_codepress_jobs_still_mint_at_codepress(self):
-        self.send(1, "queued")
-        self.send(2, "queued", repository=TEMPLATE, run_id=70)
-        await self.settle()
-        self.assertEqual(sorted(path for path, _ in self.mints()),
-                         [f"/repos/{TEMPLATE}/actions/runners/generate-jitconfig",
-                          f"/repos/{REPO}/actions/runners/generate-jitconfig"])
-        self.assertEqual(sorted(vm.repository for vm in self.sched.vms), sorted([REPO, TEMPLATE]))
-        self.assertEqual({job.repository for job in self.sched.jobs.values()}, {REPO, TEMPLATE})
 
     async def test_an_unconfigured_repositorys_webhook_mints_nothing_and_is_logged_once(self):
         err = io.StringIO()

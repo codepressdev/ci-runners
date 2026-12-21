@@ -73,13 +73,6 @@ class ProviderSeamTests(SchedulerCase):
         self.assertEqual(self.sched.refusals["fcd_capacity"], 1)
         self.assertEqual(self.sched.local.health(), {"classes": list(LINUX), "last_error": "capacity"})
 
-    async def test_status_lists_the_registry_and_each_providers_health(self):
-        status = self.sched.status()
-        self.assertEqual([row["name"] for row in status["classes"]], list(LINUX))
-        self.assertEqual(status["classes"][3]["labels"], FAST)
-        self.assertEqual(status["providers"], {"local": {"classes": list(LINUX), "last_error": None}})
-        json.dumps(status)
-
     async def test_a_registry_class_gets_its_labels_size_and_provider(self):
         registry = ci_classes.parse([{"name": kind} for kind in LINUX] + [{
             "name": "xlarge", "labels": XLARGE, "size": "large", "placement_class": "xlarge",

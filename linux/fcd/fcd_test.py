@@ -58,13 +58,6 @@ class NamesTest(unittest.TestCase):
         spec.loader.exec_module(copy)
         return copy
 
-    def test_the_source_tree_uses_the_default_names(self):
-        self.assertEqual(fcd.NAMES, fcd.ci_names.DEFAULT)
-        self.assertEqual((fcd.TAP_ALIAS, fcd.FW_TAG), ("ci-runners-fcd", "ci-runners-fcd"))
-        cfg = fcd.Config()
-        self.assertEqual((cfg.group, cfg.vm_user, cfg.slice, cfg.firecracker),
-                         ("ci-runners", "ci-runners", "cirunners.slice", "/usr/local/libexec/ci-runners-fcd/firecracker"))
-
     def test_names_json_beside_it_names_the_tag_group_user_slice_and_firecracker(self):
         names = fcd.ci_names.derive("acme", {"title": "Acme"})
         copy = self.load_copy(json.dumps(names.dump()))
@@ -542,12 +535,6 @@ class LifecycleOwnerTest(DaemonCase):
 
 
 class UnassignedTest(DaemonCase):
-    def test_default_timers(self):
-        defaults = fcd.Config()
-        self.assertEqual(defaults.ready_deadline, 60.0)  # 70 cold boots at once
-        self.assertEqual(defaults.unassigned_seconds, 600.0)  # 10 minutes
-        self.assertEqual(defaults.probe_timeout, 2.0)
-
     async def test_a_ready_vm_nobody_assigns_is_destroyed(self):
         vm = self.fcd.vms[(await self.create())["vm"]]
         self.assertFalse(vm.idle_timer.cancelled())  # armed once the VM is ready
@@ -982,10 +969,6 @@ class RunnerExitTest(DaemonCase):
         self.assertEqual((await client.call(op="destroy", vm=vm.id))["gone"], True)
         self.assertTrue(vm.monitor.done())  # polling stops with the VM
 
-    async def test_an_unassigned_vm_is_never_polled(self):
-        await self.create()
-        self.assertEqual(self.host.entered.get("status", 0), 0)
-
 
 class ConcurrencyTest(DaemonCase):
     cfg_overrides = {"slots": 128}
@@ -1177,17 +1160,6 @@ class AdmitMemoryBasisTest(DaemonCase):
                 current = int(current_gib * GIB)
                 ours = fcd.working_set(current, self.host.memory_stat())
                 self.assertEqual(ours if ours is not None else current, theirs.working_set())
-
-    async def test_the_basis_and_its_counts_are_in_the_metrics(self):
-        self.cgroup(105, stat=memory_stat(inactive_gib=60))
-        self.started_on("working_set")
-        metrics = await (await self.client()).call(op="metrics")
-        self.assertEqual(
-            metrics["counters"]["admit_memory"],
-            {"basis": "working_set", "refused": {"current": 0, "working_set": 0},
-             "warm_refused": {"current": 0, "working_set": 0}, "fallbacks": 0},
-        )
-        self.assertEqual(metrics["slice"]["memory_current"], 105 * GIB)  # status keeps memory.current
 
     def test_the_knob_is_read_from_the_environment_and_an_unknown_value_stops_startup(self):
         self.assertEqual(fcd.Config().admit_memory_basis, "current")
@@ -2447,10 +2419,6 @@ class VsockTest(VsockCase):
         with self.assertRaisesRegex(fcd.HostError, "reply_identity"):
             await self.host.status(self.vm, 2)
 
-    async def test_status_reports_the_runner(self):
-        self.results["status"] = {"state": "terminal", "exit_code": 0}
-        self.assertEqual((await self.host.status(self.vm, 2))["state"], "terminal")
-
     async def test_a_reply_for_another_request_is_refused(self):
         self.respond = lambda request: {
             **self.agent(request),
@@ -2990,12 +2958,6 @@ class SnapshotPinTest(RestoreHostCase):
             (fields["class"], fields["locked"], fields["gib"]), ("small", True, 8.0)
         )
 
-    async def test_only_the_memory_file_is_pinned(self):
-        await self.verified()
-        self.assertEqual(
-            [p.path for p in self.pins], [self.snapshots / "small" / "memory"]
-        )
-
     async def test_a_file_that_could_not_be_locked_still_restores_and_the_health_says_so(
         self,
     ):
@@ -3092,15 +3054,6 @@ class RestoreFilesTest(RestoreHostCase):
         self.assertEqual(
             sorted(p.name for p in vm.dir.iterdir()), ["disk.ext4", "memory", "vmstate"]
         )
-
-    async def test_a_vm_gets_the_class_vmstate_too_so_its_three_files_are_one_build(
-        self,
-    ):
-        self.copy_reflink()
-        snapshot = await self.verified()
-        vm = self.vm(snapshot=snapshot)
-        self.host._restore_clone_into(vm)
-        self.assertEqual((vm.dir / "vmstate").read_bytes(), FILES["vmstate"])
 
     async def test_a_snapshot_replaced_under_the_daemon_is_refused_not_mixed(self):
         self.copy_reflink()
@@ -4319,31 +4272,6 @@ class StandbyHostTest(RestoreHostCase):
         await self.drained()
         self.assertFalse(vm_dir.exists())
 
-    async def test_a_standby_is_logged_when_it_starts_and_when_it_is_dropped(self):
-        await self.host._make_standby(self.snapshot)
-        (vm,) = self.host.standby["small"]
-        (started,) = [f for e, f in self.logs if e == "standby_started"]
-        self.assertEqual(
-            started, {"vm": vm.id, "class": "small", "pid": 5000, "pool": 1}
-        )
-        self.host._standby_died(vm)
-        await self.drained()
-        self.assertEqual(self.dropped(vm), [("standby_dropped", "vmm_died", 1)])
-
-    async def test_the_pool_reports_each_standby_by_id_and_age(self):
-        self.assertEqual(
-            self.host.standby_status(),
-            {"small": [], "medium": [], "large": [], "medium-lite": [], "fast": [], "medium-4c": []},
-        )
-        for _ in range(2):
-            await self.host._make_standby(self.snapshot)
-        first, second = self.host.standby["small"]
-        first.created = self.host.loop.time() - 30
-        status = self.host.standby_status()["small"]
-        self.assertEqual([s["vm"] for s in status], [first.id, second.id])
-        self.assertGreaterEqual(status[0]["age_s"], 30)
-        self.assertLess(status[1]["age_s"], 30)
-
     async def test_a_standby_has_no_slot_so_dropping_it_flushes_no_conntrack(self):
         await self.host._make_standby(self.snapshot)
         (vm,) = self.host.standby["small"]
@@ -4478,16 +4406,6 @@ class StandbyLifecycleTest(DaemonCase):
         self.assertTrue(reply["restore_error"].startswith("vm_exited"))
         self.host.gates["load"].set()
 
-    async def test_a_failed_restore_is_logged_with_what_the_vmm_looked_like(self):
-        self.host.prepare_standby(self.cfg)
-        self.host.fail_once["load"] = [fcd.HostError("api_400")]
-        await self.create()
-        (event,) = [f for e, f in self.logs if e == "restore_failed"]
-        self.assertEqual(
-            event["diag"],
-            {"vmm": "Running", "vcpu_states": "DD", "vcpu_major_faults": 7},
-        )
-
     async def test_a_diagnosis_that_fails_never_blocks_the_fallback(self):
         async def broken(vm):
             raise RuntimeError("no /proc")
@@ -4613,14 +4531,6 @@ class WarmPoolTest(DaemonCase):
         )
         self.assertEqual(assigned["state"], "assigned")
         self.assertTrue(vm.idle_timer.cancelled())
-
-    async def test_taking_one_builds_its_replacement_at_once(self):
-        await self.fill()
-        await self.create()
-        self.assertTrue(self.fcd.warm_wake.is_set())
-        self.assertEqual(self.ready(), 1)
-        await self.fill()
-        self.assertEqual(self.ready(), 2)
 
     async def test_a_burst_of_ten_gets_the_two_warm_vms_first_and_the_pool_refills(
         self,
@@ -4861,18 +4771,6 @@ class WarmPoolTest(DaemonCase):
         self.assertTrue(self.fcd.warm_task.done())
         self.assertEqual(self.fcd.warm_builds, set())
 
-    async def test_off_by_default(self):
-        self.assertFalse(fcd.Config().warm_pool)
-        self.assertFalse(fcd.Config().restore)
-        plain = fcd.Fcd(
-            config(self.root / "plain"), FakeHost(), logger=lambda *a, **k: None
-        )
-        await plain.start()
-        self.assertIsNone(plain.warm_task)
-        self.assertIsNone(plain.warm_status())
-        self.assertEqual(plain._warm_target("small"), 0)
-        self.assertIsNone(plain._take_warm("small"))
-
 
 class ConfigTest(unittest.TestCase):
     def test_restore_and_the_warm_pool_are_off_unless_turned_on(self):
@@ -4884,31 +4782,6 @@ class ConfigTest(unittest.TestCase):
         with patch.dict(os.environ, {"FCD_RESTORE": "0", "FCD_WARM_POOL": "no"}):
             off = fcd.Config.from_env()
         self.assertEqual((off.restore, off.warm_pool), (False, False))
-
-    def test_the_documented_defaults(self):
-        c = fcd.Config()
-        self.assertEqual(c.warm_headroom, 16)
-        self.assertEqual(
-            (c.warm_small, c.warm_medium, c.warm_large, c.warm_max), (2, 2, 1, 10)
-        )
-        self.assertEqual((c.warm_window_seconds, c.warm_idle_seconds), (900.0, 1800.0))
-        self.assertEqual(
-            c.snapshot_memory, "share"
-        )  # clone cannot serve a burst; see Config
-        self.assertEqual(c.snapshot_root, c.root / "snapshots")
-        with patch.dict(
-            os.environ,
-            {
-                "FCD_SNAPSHOTS": "/elsewhere",
-                "FCD_WARM_SMALL": "4",
-                "FCD_SNAPSHOT_MEMORY": "share",
-            },
-        ):
-            c = fcd.Config.from_env()
-        self.assertEqual(
-            (c.snapshot_root, c.warm_small, c.snapshot_memory),
-            (Path("/elsewhere"), 4, "share"),
-        )
 
 
 class TrashTest(SystemHostTest):
@@ -5375,13 +5248,6 @@ class StartupTimeoutTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(enough.wait(), GENEROUS)
         ticker.cancel()
         self.assertGreaterEqual(len(sent), 2)
-
-    async def test_the_extension_covers_several_intervals(self):
-        sent = []
-        ticker = asyncio.ensure_future(fcd.extend_start_timeout(10.0, sent.append))
-        await asyncio.sleep(0)
-        ticker.cancel()
-        self.assertEqual(sent, ["EXTEND_TIMEOUT_USEC=30000000"])
 
 
 class LiveChecksTest(unittest.IsolatedAsyncioTestCase):

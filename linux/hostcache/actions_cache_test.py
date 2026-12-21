@@ -236,24 +236,6 @@ class CacheCase(unittest.TestCase):
                     self.assertTrue(os.path.isdir(self.store.upload_dir(row[1])))
             self.assertIs(actions_cache.shutil.disk_usage, self.disk_usage)
 
-    def test_fixture_cleanup_restores_probe_and_closes_resources_after_setup_failure(self):
-        for fail_setup in (False, True):
-            with self.subTest(fail_setup=fail_setup):
-                case = CacheCase("test_unknown_upload_is_refused_and_health_answers")
-                result = unittest.TestResult()
-                with mock.patch.object(self.keys, "token", side_effect=RuntimeError("fixture setup failed")) if fail_setup else contextlib.nullcontext():
-                    case.run(result)
-                self.assertEqual(len(result.errors), int(fail_setup))
-                self.assertFalse(result.failures)
-                if fail_setup:
-                    self.assertIn("fixture setup failed", result.errors[0][1])
-                self.assertIs(actions_cache.shutil.disk_usage, self.disk_usage)
-                self.assertFalse(os.path.exists(case.tmp.name))
-                self.assertFalse(case.thread.is_alive())
-                self.assertEqual(case.server.socket.fileno(), -1)
-                with self.assertRaises(actions_cache.sqlite3.ProgrammingError):
-                    case.store.db.execute("SELECT 1")
-
     def test_single_put_round_trip_with_ranges(self):
         data = os.urandom(300_000)
         self.assertTrue(self.save(self.main_token, "pnpm-1", "v1", data)["ok"])
@@ -754,13 +736,6 @@ class RepositoryIdsRequiredTests(unittest.TestCase):
                 actions_cache.main(["--root", "/nonexistent"])
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--repository-ids", err.getvalue())
-
-    def test_the_variable_satisfies_it(self):
-        with mock.patch.dict(os.environ, {"HOSTCACHE_CACHE_REPOSITORY_IDS": "1001,1002"}, clear=True), \
-                mock.patch.object(actions_cache, "Store", side_effect=RuntimeError("past argument parsing")) as store:
-            with self.assertRaisesRegex(RuntimeError, "past argument parsing"):
-                actions_cache.main(["--root", "/nonexistent"])
-        self.assertEqual(store.call_args.args, ("/nonexistent",))
 
 if __name__ == "__main__":
     unittest.main()

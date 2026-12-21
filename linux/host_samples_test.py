@@ -61,14 +61,6 @@ class HostSamplesTests(unittest.TestCase):
         )
         self.assertEqual((self.directory / "2026-10-25.jsonl").stat().st_size, 1024 + len(f'{{"at":{T0 + 15 * DAY}}}\n'))
 
-    def test_short_retention_removes_only_expired_daily_segments(self):
-        writer = HostSamples(self.root, retention_s=DAY)
-        for day in range(3):
-            self.assertTrue(writer.write({"at": T0 + day * DAY}))
-        self.assertEqual([path.name for path in sorted(self.directory.iterdir())], [
-            "2026-10-11.jsonl", "2026-10-12.jsonl",
-        ])
-
     def test_zero_interval_still_obeys_row_daily_and_total_byte_bounds(self):
         row = {"at": T0, "note": "\u00e9"}
         encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode()

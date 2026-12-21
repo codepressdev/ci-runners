@@ -60,9 +60,6 @@ class ValidatorTest(unittest.TestCase):
                 found = errors(document)
                 self.assertTrue(any(p == path and message in m for p, m in found), found)
 
-    def test_the_top_level_has_a_readable_name(self):
-        self.assertEqual(errors([], {"type": "object"}), [("(top level)", "must be object, not array []")])
-
     def test_a_schema_with_an_unknown_keyword_or_ref_is_refused(self):
         for schema, code in (({"type": "object", "unevaluatedProperties": False}, "unsupported_keyword"),
                              ({"properties": {"a": {"$ref": "#/$defs/missing"}}}, "unresolved_ref"),

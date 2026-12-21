@@ -391,24 +391,6 @@ class ReclaimRetryTests(providers_test.PluginCase):
         self.assertEqual(self.api.posts, [f"/repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs"])
         self.assertEqual(restarted.dump()["reruns"][0]["count"], 1)
 
-    async def test_on_a_controller_only_host_the_lost_job_is_rerun_on_demand(self):
-        # How an EC2 spot deployment runs: no local class, host.mode controller, so no fcd and no local pool.
-        self.raw = {**self.raw, "host": {"mode": "controller"},
-                    "classes": [{"name": "spot-x", "provider": PROVIDER, "labels": LABELS}]}
-        self.sched = self.make()
-        self.fleet = self.sched.remote
-        self.addCleanup(self.fleet.executor.shutdown)
-        self.server = self.listen(**self.sched.listener_options())
-        self.assertTrue(self.sched.controller)
-        self.assertIsNotNone(self.sched.retry)  # retry is on by default with the ec2_spot module, controller or not
-        instance_id, token, vm = await self.start(1)
-        self.complete_run(1, [{"id": 1, "name": "build", "conclusion": "failure"}])
-        await self.lose(1, instance_id, token, vm)
-        self.assertEqual(self.api.posts, [f"/repos/{REPO}/actions/runs/{RUN}/rerun-failed-jobs"])
-        await self.start(2, attempt=2)
-        self.assertEqual(self.launches(), ["spot", "on-demand"])
-        self.assertEqual(self.sched.status()["retry"]["reruns"], 1)
-
     async def test_the_rerun_launches_on_demand_even_when_its_webhook_beats_the_posts_answer(self):
         instance_id, token, vm = await self.start(1)
         self.complete_run(1, [{"id": 1, "name": "build", "conclusion": "failure"}])

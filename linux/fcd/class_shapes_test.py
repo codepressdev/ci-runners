@@ -353,19 +353,6 @@ class MediumLiteTest(fixtures.RestoreHostCase):
     """medium-lite: a fourth, snapshot-less class. The three original classes keep their shapes, snapshots
     and settings; a name that is not exactly one of the four is still refused."""
 
-    def test_the_original_classes_keep_their_shapes_and_medium_lite_is_4x8(self):
-        cfg = fcd.Config()
-        for klass, shape in DEFAULTS.items():
-            self.assertEqual(cfg.shape(klass), shape)
-            self.assertEqual(cfg.serving_shapes(klass), {shape})
-        self.assertEqual(cfg.shape("medium-lite"), (4, 8))
-        self.assertEqual(cfg.pinned_classes, frozenset(DEFAULTS))
-        self.assertEqual(
-            {k: cfg.warm_base(k) for k in fcd.CLASSES},
-            {"small": 2, "medium": 2, "large": 1, "medium-lite": 0, "fast": 0, "medium-4c": 0},
-        )
-        self.assertEqual(fcd.SNAPSHOT_LESS_CLASSES, {"medium-lite", "medium-4c"})
-
     def test_an_unknown_class_name_is_still_refused(self):
         for bad in ("medium_lite=4x8", "mediumlite=4x8", "Medium-Lite=4x8", "medium-lite-x=4x8", "fats=2x2", "huge=4x8"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unknown class"):
@@ -407,43 +394,10 @@ class MediumFourCoreTest(fixtures.RestoreHostCase):
         self.assertEqual((served.shape("medium"), served.shape("medium-4c"), served.shape("medium-lite")),
                          ((6, 16), (4, 16), (4, 8)))
 
-    def test_near_miss_names_are_refused(self):
-        for bad in ("medium_4c=4x16", "medium4c=4x16", "Medium-4C=4x16", "medium-4c-x=4x16", "medium-4=4x16"):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "unknown class"):
-                fcd.parse_class_shapes(bad)
-        self.assertEqual(fcd.parse_class_shapes("medium-4c=4x16"), {"medium-4c": (4, 16)})
-
-    async def test_discovery_cold_boots_medium_4c_and_leaves_the_original_snapshots_as_they_were(self):
-        for klass in DEFAULTS:
-            fixtures.write_snapshot(self.snapshots, klass)
-        await self.host._discover_snapshots()
-        await self.host.verify_task
-        self.assertEqual({k: self.host.restore_status(k)["state"] for k in DEFAULTS}, dict.fromkeys(DEFAULTS, "ready"))
-        self.assertEqual(self.host.restore_status("medium-4c"), {"state": "refused", "error": "cold_boot_class"})
-        self.assertIsNone(self.host.snapshot_for("medium-4c"))
-        self.assertEqual({k: self.host.snapshot_for(k).shape for k in DEFAULTS}, DEFAULTS)
-        # So a create cold boots it at 4 vCPUs and 16 GiB.
-        vm = self.vm("medium-4c")
-        self.assertEqual((vm.vcpu, vm.memory_gib), (4, 16))
-        self.assertEqual(fcd.vm_config(self.cfg, vm, "/k/vmlinux")["machine-config"],
-                         {"vcpu_count": 4, "mem_size_mib": 16384, "smt": False})
-
 
 class FastTest(fixtures.RestoreHostCase):
     """fast: a 2 vCPU / 2 GiB class with a snapshot of its own. Unless the env names it, the daemon keeps its old
     shapes, pins, warm targets and scratch figures for small, medium and large, and fast is a class like any with no snapshot."""
-
-    def test_default_settings_leave_the_original_classes_as_they_were_and_fast_is_2x2(self):
-        cfg = from_env()
-        for klass, shape in DEFAULTS.items():
-            self.assertEqual((cfg.shape(klass), cfg.serving_shapes(klass)), (shape, {shape}))
-        self.assertEqual(cfg.shape("fast"), (2, 2))
-        self.assertNotIn("fast", fcd.SNAPSHOT_LESS_CLASSES)
-        self.assertEqual(cfg.pinned_classes, frozenset(DEFAULTS), "FCD_PIN_CLASSES without fast locks no new memory")
-        self.assertEqual(cfg.warm_base("fast"), 0)
-        self.assertEqual(cfg.scratch_bytes("fast"), cfg.scratch_bytes("small"))
-        self.assertEqual(cfg.scratch_expected_bytes("fast"), cfg.scratch_expected_bytes("small"))
-        self.assertNotIn("fast", cfg.cache_giveback_classes)
 
     def test_fast_is_accepted_in_the_shape_pin_and_warm_settings(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FCD_")}

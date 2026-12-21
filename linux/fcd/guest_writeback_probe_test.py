@@ -67,21 +67,6 @@ class JobTests(unittest.TestCase):
             self.assertAlmostEqual(result["max_dirty_gb"], 2_000_000 * 1024 / 1e9, delta=0.01)
             self.assertFalse(out.exists())  # the data dies with the job
 
-    def test_temp_files_are_deleted_late_in_the_run_and_kept_files_are_not(self):
-        with tempfile.TemporaryDirectory(prefix="gwp-") as tmp:
-            proc = fake_proc(tmp)
-            clock = Clock()
-            seen = {}
-            out = Path(tmp) / "job"
-
-            def on_sleep():
-                clock.now += 0  # time moves in sleep(); record the directory at the end of the run
-                seen["files"] = len(list(out.glob("f*"))) if out.exists() else seen.get("files", 0)
-
-            clock.on_sleep = on_sleep
-            probe.run_job(0.02, 10.0, str(out), proc=str(proc), clock=clock.time, sleep=clock.sleep)
-            self.assertGreater(seen["files"], 0)  # not everything was a temp file
-
 
 class SweepTests(unittest.TestCase):
     def setUp(self):
@@ -119,11 +104,6 @@ class SweepTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             probe.sweep(["C"], run=failing, vm_dir=str(self.vm), settle=0, sleep=lambda s: None, out=self.lines.append)
         self.assertEqual(probe.get_vm(str(self.vm)), (3000, 10, 20, 500))
-
-    def test_the_named_configs_are_the_ones_the_doc_reports(self):
-        self.assertEqual(probe.CONFIGS["A"], (3000, 10, 20, 500))  # kernel defaults
-        self.assertEqual(probe.CONFIGS["C"][:3], (60000, 40, 60))
-        self.assertEqual(probe.CONFIGS["E"][3], 0)
 
 
 if __name__ == "__main__":

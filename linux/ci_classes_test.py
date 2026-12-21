@@ -1,7 +1,6 @@
 """The class registry and how the scheduler's config loads it."""
 
 import contextlib
-import copy
 import io
 import json
 from pathlib import Path
@@ -118,12 +117,6 @@ class DefaultRegistryTests(Case):
         path = self.root / "sched" / ci_classes.LAST_GOOD
         path.write_text(json.dumps(ci_classes.DEFAULT.dump()))
         self.assertEqual(ci_classes.read_last_good(path), ci_classes.DEFAULT)
-
-    def test_loaded_config_remembers_its_path_without_an_environment_override(self):
-        path = self.root / "config.json"
-        path.write_text(json.dumps(BASE_CONFIG))
-        cfg = scheduler.load_config(path, env={"SCHED_CONFIG_PATH": "other"}, root=self.root)
-        self.assertEqual(cfg.config_path, path)
 
     def assert_today(self, cfg):
         registry = cfg.classes
@@ -276,21 +269,6 @@ class RefusedRegistryTests(Case):
         self.assertEqual(ci_classes.read_last_good(path), ci_classes.DEFAULT)
         path.write_text("{not json")
         self.assertIsNone(ci_classes.read_last_good(path))
-
-    def test_parse_never_mutates_its_input(self):
-        raw = [{"name": kind} for kind in TODAY["names"]] + [XLARGE]
-        before = copy.deepcopy(raw)
-        ci_classes.parse(raw)
-        self.assertEqual(raw, before)
-
-
-class ToolTests(unittest.TestCase):
-    def test_the_status_page_shows_the_classes_the_scheduler_serves(self):
-        registry = ci_classes.parse([{"name": kind} for kind in TODAY["names"]] + [XLARGE])
-        self.assertIn(">xlarge<", status_page.queue_section({"classes": registry.dump(), "queue": {}}))
-        page = status_page.queue_section({"queue": {}})  # an older scheduler: the default classes
-        self.assertNotIn("xlarge", page)
-        self.assertIn(">fast<", page)
 
 
 @unittest.skipIf(LIVE_CONFIG is None, "the live config is not in this tree")

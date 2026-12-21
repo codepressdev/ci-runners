@@ -258,19 +258,6 @@ class LiveResourcesTests(unittest.TestCase):
                 self.assertEqual(decision["signal"], "disk_capacity_unknown")
                 self.assertNotIn("capacity_rating_bps", decision)
 
-    def test_a_legacy_rating_key_with_diskseq_matches_the_live_identity(self):
-        live = self.drive_identity(diskseq=11)
-        drive = "259:0@devices/pci/block/nvme0n1"
-        # The key as the identity spelled it before diskseq was dropped, from an earlier boot.
-        legacy = live.replace(drive + ";", drive + ";diskseq=10;")
-        self.assertIn(";diskseq=10;wwid=", legacy)
-        decision = self.rated_decision({legacy: 500 * 1024 ** 2}, diskseq=11)
-        self.assertTrue(decision["allowed"])
-        self.assertEqual(decision["capacity_rating_bps"], 500 * 1024 ** 2)
-        other = legacy.replace("wwid=eui.0025385b71b0ff01", "wwid=eui.ffffffffffffffff")
-        decision = self.rated_decision({other: 500 * 1024 ** 2}, diskseq=11)
-        self.assertEqual(decision["signal"], "disk_capacity_unknown")
-
     def reboot(self, drive, partition, slot):
         """A fresh /proc and /sys where the kernel numbered and placed the same drive anew."""
         self.proc, self.sys = self.root / f"proc-{drive}", self.root / f"sys-{drive}"

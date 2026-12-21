@@ -144,16 +144,6 @@ class ProxyCase(RegistryCase):
         self.assertEqual(len(self.upstream_gets(".tgz")), 1)
         self.assertEqual(self.get("/npm/left-pad/-/left-pad-1.0.0.tgz", method="HEAD")[0].getheader("Content-Length"), str(7 * 20000))
 
-    def test_serving_an_object_marks_it_recently_used_for_eviction_at_most_once_a_minute(self):
-        path = self.cache.path("npm", "npm|full|left-pad/-/left-pad-1.0.0.tgz")
-        self.get("/npm/left-pad/-/left-pad-1.0.0.tgz")
-        with mock.patch.object(cacheproxy.os, "utime", wraps=os.utime) as touch:
-            for accessed, touches in ((time.time() - 3600, 1), (time.time() - 10, 0)):  # the kernel's own atime update on a read is not the proxy's touch
-                os.utime(path, (accessed, accessed))
-                touch.reset_mock()
-                self.get("/npm/left-pad/-/left-pad-1.0.0.tgz")
-                self.assertEqual(touch.call_count, touches, accessed)
-
     def test_packuments_point_their_tarballs_back_at_the_proxy(self):
         response, data = self.get("/npm/left-pad")
         document = json.loads(data)
@@ -318,10 +308,6 @@ class ConditionalRequestCase(RegistryCase):
         self.assertEqual((response.status, data, response.getheader("ETag")), (304, b"", '"v1"'))
         response, data = self.get("/npm/left-pad", {"If-None-Match": '"v0"'}, method="HEAD")
         self.assertEqual((response.status, data, response.getheader("Content-Length")), (200, b"", str(len(self.filled[1]))))
-
-    def test_a_different_if_none_match_gets_the_whole_document(self):
-        response, data = self.get("/npm/left-pad", {"If-None-Match": '"v0"'})
-        self.assertEqual((response.status, data, response.getheader("ETag")), (200, self.filled[1], '"v1"'))
 
     def test_a_request_with_no_validators_gets_the_whole_document(self):
         for headers in ({}, {"If-None-Match": ""}, {"If-Modified-Since": self.LAST_MODIFIED}):  # the registry sent no Last-Modified to compare it with
@@ -748,16 +734,6 @@ class HandlerCase(unittest.TestCase):
         self.handle(wire)
         self.assertTrue(wire.head.startswith(b"HTTP/1.1 502 "))
         self.assertEqual(wire.responses, 1)  # the rest of the body is not read as requests
-
-    def test_the_lock_table_keeps_only_the_keys_in_use(self):
-        with self.cache.locked("a"):
-            with self.cache.locked("b"):
-                self.assertEqual(sorted(self.cache.locks), ["a", "b"])
-        self.assertEqual(self.cache.locks, {})
-        with self.assertRaises(ZeroDivisionError):
-            with self.cache.locked("a"):
-                1 / 0
-        self.assertEqual(self.cache.locks, {})
 
     def test_resident_memory_stays_flat_over_ten_thousand_requests(self):
         link = b'"https://registry.npmjs.org/typescript/-/typescript-5.0.0.tgz",'

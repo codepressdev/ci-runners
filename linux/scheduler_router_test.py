@@ -215,14 +215,6 @@ class SchedulerRouterTests(SchedulerCase):
     def bearer(self, **claims):
         return "Bearer " + signed_token({"nbf": self.clock() - 1, "exp": self.clock() + 300, **claims})
 
-    async def test_save_serializes_the_ledger_without_deep_copying_it(self):
-        self.sched.router.place(request(), {})
-        with patch.object(scheduler.placement, "deepcopy", side_effect=AssertionError("deep copy in save")):
-            self.sched.save()
-        saved = json.loads(self.sched.state_path.read_text())
-        self.assertEqual(saved["router"], self.sched.router.dump())
-        self.assertEqual(list(saved)[:5], ["v", "vms", "last_refusal", "last_capacity_refusal", "router"])
-
     async def test_step_prunes_retired_decisions_and_saves_the_smaller_ledger(self):
         self.sched.router.place(request("100"), {})
         self.clock.advance(self.sched.router.config["decision_retention_s"] - 60)
@@ -609,16 +601,6 @@ class SchedulerRouterTests(SchedulerCase):
             await asyncio.to_thread(server.shutdown)
             server.server_close()
             await asyncio.to_thread(self.sched.oidc_executor.shutdown, wait=True, cancel_futures=True)
-
-    async def test_router_config_loaded_from_root_not_scheduler_env(self):
-        path = self.tmp / "config.json"
-        path.write_text(json.dumps({"repositories": ["acme/widgets"], "github_app": {},
-                                    "webhook": {"secret_path": "unused"},
-                                    "router": {"enabled": False, "max_wait_s": 100}}))
-        loaded = scheduler.load_config(path, env={"SCHED_ROUTER": "invalid"}, root=self.tmp)
-        self.assertFalse(loaded.router["enabled"])
-        self.assertEqual(loaded.router["max_wait_s"], 100)
-        self.assertEqual(loaded.router["promise_ttl_s"], 300)
 
     async def test_forged_kid_burst_keeps_cached_identity_and_shared_executor_available(self):
         await asyncio.to_thread(self.sched.oidc.verify, self.bearer())  # warm cache

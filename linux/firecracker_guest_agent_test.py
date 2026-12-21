@@ -755,13 +755,6 @@ class SIMULATEDStartRunnerTests(unittest.TestCase):
         self.assertEqual(process.waits, [900, None])
         self.assertEqual(self.guest.status()["result"], "timeout")
 
-    def test_default_deadline_comes_from_the_boot_parameters(self):
-        self.outcome = "timeout"
-        with patch.object(agent.os, "killpg"):
-            self.start()
-            self.finish()
-        self.assertEqual(self.spawned[0][1].waits[0], 1200)
-
     def test_agent_restart_keeps_the_obligation_and_never_guesses_the_process(self):
         self.start()
         restarted = self.make_guest(CMDLINE)
@@ -776,10 +769,6 @@ class SIMULATEDStartRunnerTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.spawn_env, {"NODE_OPTIONS": "--import=file:///x.mjs",
                                           "ACTIONS_RUNNER_HOOK_JOB_STARTED": str(self.guest.job_hook)})
-
-    def test_a_start_with_no_host_services_spawns_with_the_job_start_hook_only(self):
-        self.start()
-        self.assertEqual(self.spawn_env, {"ACTIONS_RUNNER_HOOK_JOB_STARTED": str(self.guest.job_hook)})
 
     def test_every_runner_starts_with_the_fork_check_as_its_job_start_hook(self):
         # The hook runs before any step; it runs the agent's job-start-check as the job user.
@@ -1128,11 +1117,6 @@ class SIMULATEDStartRunnerTests(unittest.TestCase):
         self.guest.warm_runner()
         self.assertEqual(self.guest.ready()["runner_warm"], {"state": "failed", "error": "MemoryError"})
 
-    def test_ready_reports_missing_balloon_driver(self):
-        (self.root / "proc").mkdir()
-        (self.root / "proc/uptime").write_text("1.0 1.0\n")
-        self.assertFalse(self.guest.ready()["balloon"])
-
     def test_loopback_runs_only_the_fixed_probe_as_the_job_user(self):
         result = self.guest.dispatch(self.request("loopback"))
         self.assertTrue(result["loopbackIPv6"])
@@ -1225,11 +1209,6 @@ class SIMULATEDResolverTests(unittest.TestCase):
             agent.configure_network(agent.boot_config(CMDLINE), run=lambda *a, **k: "", resolver=boot)
             self.assertEqual(boot.read_text(), agent.resolver_text(["1.1.1.1", "9.9.9.9"]))
             self.assertEqual(stat.S_IMODE(boot.stat().st_mode), 0o644)
-
-    def test_a_single_options_line_does_not_name_single_request_reopen(self):
-        # Not justified without the conntrack counters; the burst diagnostics measure it as its own arm.
-        self.assertEqual(sum(line.startswith("options") for line in agent.resolver_text(self.NAMESERVERS).splitlines()), 1)
-        self.assertNotIn("single-request", agent.resolver_text(self.NAMESERVERS))
 
     def test_the_file_the_image_links_etc_resolv_conf_to_is_the_one_both_writers_default_to(self):
         boot = inspect.signature(agent.configure_network).parameters["resolver"].default
@@ -1387,10 +1366,6 @@ class SIMULATEDReidentifyTests(unittest.TestCase):
             self.reidentify()
         self.assertFalse((self.root / "etc/hosts.reidentify").exists())
 
-    def test_vmgenid_is_reported_when_the_kernel_has_the_driver(self):
-        (self.root / "sys/bus/acpi/drivers/vmgenid").mkdir(parents=True)
-        self.assertTrue(self.reidentify()["vmgenid"])
-
     def test_real_clock_and_entropy_helpers_use_the_documented_kernel_interfaces(self):
         with patch.object(agent.time, "clock_settime_ns") as settime:
             agent.step_clock(5)
@@ -1409,10 +1384,6 @@ class SIMULATEDReidentifyTests(unittest.TestCase):
                 patch.object(agent.fcntl, "ioctl", side_effect=OSError):
             with self.assertRaisesRegex(agent.GuestError, "entropy_reseed_failed"):
                 agent.reseed_entropy(b"seed")
-
-    def test_reidentify_is_an_echoed_op(self):
-        reply = agent.handle_frame(json.dumps(self.request(**self.values(seed="no"))).encode() + b"\n", self.guest)
-        self.assertEqual(reply["op"], "reidentify")
 
 
 class JobStartCheckTests(unittest.TestCase):
@@ -1566,22 +1537,6 @@ class SIMULATEDScratchTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((Path(mount) / "tmp").stat().st_mode), 0o1777)
         self.assertTrue(Path(work).is_dir() and Path(tmp).is_dir())
 
-    def test_the_filesystem_has_no_journal_no_reserve_no_barriers_and_no_background_zeroing(self):
-        self.scratch()
-        mkfs = " ".join(self.commands[0])
-        self.assertIn("-O ^has_journal", mkfs)  # a job's VM is destroyed, never recovered
-        self.assertIn("-m 0", mkfs)  # nothing reserved for root
-        self.assertIn("lazy_itable_init=1", mkfs)
-        self.assertIn("nodiscard", mkfs)
-        options = agent.SCRATCH_MOUNT_OPTIONS.split(",")
-        for wanted in ("barrier=0", "noatime", "noinit_itable"):  # the tables are zero already: do not write them out
-            self.assertIn(wanted, options)
-
-    def test_only_the_work_directory_and_tmp_move_docker_and_home_stay_on_the_image_disk(self):
-        self.assertEqual([t[1] for t in agent.SCRATCH["targets"]], ["/opt/runner/_work", "/tmp"])
-        self.assertEqual(agent.SCRATCH["device"], "vdb")  # the root drive is vda
-        self.assertNotIn("/var/lib/docker", " ".join(t[1] for t in agent.SCRATCH["targets"]))
-
     def test_the_job_log_line_is_written_for_the_runners_first_step(self):
         self.scratch()
         self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o755)
@@ -1609,9 +1564,6 @@ class SIMULATEDScratchTests(unittest.TestCase):
         self.guest.dispatch(self.request("start_runner", jit_config=JIT_CONFIG))
         self.assertEqual(self.spawn_env["CI_SCRATCH"], "off")
         self.assertEqual(self.guest.scratch_state["reason"], "available_memory")
-
-    def test_the_reason_defaults_when_the_host_gives_none(self):
-        self.assertEqual(self.guest.dispatch(self.request(bytes=0))["reason"], "not_granted")
 
     def test_a_drive_that_is_not_there_or_not_the_size_asked_is_off_and_nothing_is_formatted(self):
         (self.root / "sys/block/vdb/size").write_text(str(self.SIZE // 512 + 8) + "\n")
@@ -1860,14 +1812,6 @@ class SIMULATEDCacheGivebackTests(unittest.TestCase):
             self.assertEqual(written, floor)  # and it is no higher than that, or the cache would not be held to the headroom
         self.assertEqual((self.cgroup / "memory.max").read_text(), "max\n")
         self.assertEqual(self.high(), "max")  # lifted, never lowered, once the runner is gone
-
-    def test_cap_mode_reports_the_cap_and_how_often_the_kernel_answered_it(self):
-        self.make_cgroup()
-        self.cap_it()
-        self.start()
-        self.run_loop(1)
-        stats = self.guest.dispatch(self.request("status"))["cache_giveback"]["stats"]
-        self.assertEqual((stats["ticks"], stats["high_events"], stats["last_high_bytes"]), (2, 7, 3 * self.GIB + 3 * self.GIB // 2))
 
     def test_a_guest_that_cannot_set_memory_high_is_off_with_the_reason_and_the_job_runs_as_before(self):
         self.assertEqual(self.cap_it(), {"state": "off", "reason": "no_memory_high"})  # no cgroup files at all

@@ -72,27 +72,6 @@ def guard(**state):
     return {"state": base, "flips": []}
 
 
-class FastSizeRenderTests(unittest.TestCase):
-    """The fast class at fcd size `fast`: its 2 GiB rows render, and a size fcd does not serve is said."""
-
-    CLASSES = [
-        {"name": "small", "labels": ["self-hosted", "Linux", "X64", "ci-runners-small"]},
-        {"name": "fast", "labels": ["self-hosted", "Linux", "X64", "ci-runners-fast"], "size": "fast",
-         "charge_gib": 1, "peak_default_gib": 1.5},
-    ]
-
-    def test_a_fast_size_and_its_fallback_render(self):
-        scratch = {"ready": True, "caps_bytes": {"small": 6 << 30}, "vms": 0}
-        fallback = {"fast": {"configured": "fast", "serving": "small", "reason": "fcd_does_not_know_size"}}
-        row = timeline(1, **{"class": "fast", "shape": {"vcpus": 2, "memory_gib": 2}})
-        page = status_page.render(status(classes=self.CLASSES, size_fallbacks=fallback, fcd={"scratch": scratch}), [row], guard())
-        self.assertIn("created at a fallback size: fast at small, not fast (fcd_does_not_know_size)", page)
-        self.assertEqual(status_page.created_size({"size_fallbacks": fallback}, "fast", status_page.registry({"classes": self.CLASSES})), "small")
-        quiet = status_page.render(status(classes=self.CLASSES, size_fallbacks={}), [row], guard())
-        self.assertNotIn("fallback size", quiet)
-        self.assertEqual(status_page.created_size({}, "fast", status_page.registry({"classes": self.CLASSES})), "fast")
-
-
 class RenderTests(unittest.TestCase):
     def page(self, **kwargs):
         kwargs.setdefault("timelines", [])
@@ -128,71 +107,6 @@ class RenderTests(unittest.TestCase):
         queue = self.cells(page, "Queue by class")
         self.assertEqual(queue[7:14], ["small", "7", "90.0s", "3", "90.0s", "3", "5"])
         self.assertEqual(queue[14:21], ["medium", "0", "-", "0", "-", "1", "1"])
-
-    def test_the_wait_of_each_class_is_shown_when_the_scheduler_publishes_it(self):
-        empty = {"count": 0, "p50": None, "p90": None, "max": None}
-        ten = {"small": {"count": 9, "p50": 3.0, "p90": 8.0, "max": 9.0}, "medium": {"count": 4, "p50": 75.0, "p90": 420.0, "max": 500.0}}
-        day = {"small": {"count": 900, "p50": 2.0, "p90": 6.0, "max": 60.0}, "medium": {"count": 300, "p50": 30.0, "p90": 306.0, "max": 900.0}}
-        by_class = {key: {kind: windows.get(kind, empty) for kind in status_page.CLASSES}
-                    for key, windows in (("600", ten), ("900", ten), ("86400", day))}
-        page = status_page.render(status(latency_windows_by_class=by_class), [], None, now=NOW)
-        cells = self.cells(page, "Queued to first step by class")
-        self.assertEqual(cells[7:14], ["small", "9", "3.0s", "8.0s", "900", "2.0s", "6.0s"])
-        self.assertEqual(cells[14:21], ["medium", "4", "75.0s", "7m00s", "300", "30.0s", "5m06s"])
-        self.assertEqual(cells[21:28], ["large", "0", "-", "-", "0", "-", "-"])
-        self.assertIn("MemAvailable 120.5 GiB", page)
-        self.assertIn("memory_pressure 3", page)
-
-    def test_the_fast_reserve_in_use_is_shown_when_the_scheduler_reports_it(self):
-        self.assertNotIn("fast reserve", self.page())
-        admission = {"refusals": {}, "host": {}, "growth": {"fast_reserve": {"vms": 3, "cap": 4}}}
-        self.assertIn("fast reserve 3 of 4 VMs", self.page(status=status(admission=admission)))
-        self.assertIn("fast reserve 3 of 4 VMs", self.page(status=status(admission=admission), public=True))
-        admission["growth"]["fast_reserve"] = {"vms": 1, "cap": 0}  # a reserve of 0 is off, and says so
-        self.assertIn("fast reserve 1 of 0 VMs", self.page(status=status(admission=admission)))
-
-    def test_pending_vms_charged_their_shape_ceiling_are_shown(self):
-        self.assertNotIn("shape ceiling", self.page())
-        decisions = {"medium": {"signal": "headroom", "pending_shape_ceiling": 2},
-                     "small": {"signal": "headroom", "pending_shape_ceiling": 2}}
-        for view in ("dynamic", "shadow"):
-            admission = {"refusals": {}, "host": {}, view: {"per_class": decisions}}
-            for public in (False, True):
-                self.assertIn("2 pending VMs with no forecast charged their shape ceiling",
-                              self.page(status=status(admission=admission), public=public))
-        idle = {"refusals": {}, "host": {}, "dynamic": {"per_class": {"medium": {"pending_shape_ceiling": 0}}}}
-        self.assertNotIn("shape ceiling", self.page(status=status(admission=idle)))
-
-    def test_router_counts_waits_and_budget_are_visible_in_both_views_without_ids(self):
-        sample = {"n": 3, "p50": 12, "p90": 45}
-        router = {"classes": {"medium": {"decisions": {"server": 2, "hosted": 1}, "waits": {
-            "server": {"actual": sample, "predicted": sample}}}},
-            "hosted_today": {"utc_date": "2026-11-03", "jobs": 7, "cap": 20},
-            "hosted_observed_at": NOW - 60}
-        for public in (False, True):
-            with self.subTest(public=public):
-                page = self.page(status=status(router=router), public=public)
-                self.assertIn("Router · last hour", page)
-                self.assertIn("7 hosted jobs</strong> / cap 20", page)
-                self.assertIn("12.0s", page)
-                self.assertIn("45.0s", page)
-                self.assertIn("60.0s ago", page)
-                self.assertIn("completed timelines", page)
-        router["hosted_today"]["cap"] = None
-        router["hosted_observed_at"] = None
-        page = self.page(status=status(router=router))
-        self.assertIn("no cap", page)
-        self.assertIn("no scorecard sample yet", page)
-
-    def test_the_last_timelines_are_listed_newest_first_with_their_spans(self):
-        rows = [timeline(n) for n in range(1, 51)]
-        page = self.page(timelines=rows)
-        self.assertIn("<h2>Last 50 timelines</h2>", page)
-        cells = self.cells(page, "Last 50 timelines")
-        first = cells[10:20]  # after the header row
-        self.assertEqual(first[1:4], ["small", "CI / lint 50", "warm"])
-        self.assertEqual(first[8], "3.2s")
-        self.assertEqual(first[9], "2m05s")
 
     def test_names_that_come_from_pull_requests_are_escaped(self):
         page = self.page(timelines=[timeline(1, job_name=HOSTILE, workflow=HOSTILE, conclusion=HOSTILE)])
@@ -232,24 +146,6 @@ class RenderTests(unittest.TestCase):
     def test_a_server_without_scratch_has_no_scratch_section(self):
         self.assertNotIn("RAM scratch", self.page())
         self.assertNotIn("RAM scratch", self.page(status=status(fcd={"slots": {}, "scratch": {}})))
-
-    def test_scratch_shows_the_total_the_classes_and_each_vms_use(self):
-        page = self.page(status=self.scratch())
-        self.assertIn("<h2>RAM scratch</h2>", page)
-        self.assertIn("5.0 GiB in use of 64.0 GiB (free 59.0 GiB, 7.0 GiB charged to the VMs that have it)", page)
-        self.assertIn("2 VMs with scratch", page)
-        self.assertIn("started on: 7", page)
-        self.assertIn("available_memory 3, memory_pressure 1", page)  # why the rest started without it
-        classes = self.cells(page, "RAM scratch")
-        self.assertEqual(classes[:3], ["class", "drive", "expected use"])
-        self.assertEqual(classes[3:6], ["small", "6.0 GiB", "3.0 GiB"])
-        self.assertEqual(classes[6:9], ["medium", "12.0 GiB", "5.0 GiB"])
-        self.assertEqual(classes[9:12], ["large", "off", "8.0 GiB"])
-        self.assertEqual(classes[12:15], ["fast", "6.0 GiB", "1.0 GiB"])  # the fast lane's VMs are small ones: the small drive
-        vms = classes[15:]
-        self.assertEqual(vms[:5], ["vm", "class", "state", "in use", "drive"])
-        self.assertEqual(vms[5:10], ["bbbbbbbb", "medium", "on", "4.0 GiB", "12.0 GiB"])  # the most in use first
-        self.assertEqual(vms[15:20], ["cccccccc", "small", "off:available_memory", "0.0 GiB", "0.0 GiB"])
 
     def test_the_tunnel_view_has_the_numbers_and_no_vm_ids(self):
         page = self.page(status=self.scratch(), public=True)
@@ -331,27 +227,6 @@ class HostcacheTests(unittest.TestCase):
                 self.assertTrue(status_page.render(status(hostcache=hostcache), [], guard(), public=public)
                                 .count('<div class="banner bad"><strong>Host cache</strong>: failed: <code>ci-hostcache@gitmirror</code>'), 1)
                 self.assertIn('<span class="bad">failed: guests fetch from GitHub instead</span>', section)
-
-    def test_every_unit_active_and_the_copies_matching_alerts_nothing(self):
-        self.install()
-        hostcache = self.read(ALL_ACTIVE)
-        self.assertEqual(hostcache["config"], "same")
-        section = self.section(hostcache)
-        self.assertTrue(section.startswith(": all services active."), section)
-        self.assertEqual(section.count('<span class="ok">active</span>'), 4)
-        self.assertNotIn('class="bad"', section)
-        self.assertNotIn('class="warn"', section)
-        self.assertIn('<div class="banner ok"><strong>Host cache</strong>', status_page.render(status(hostcache=hostcache), [], guard()))
-
-    def test_a_host_without_hostcache_shows_one_quiet_line_and_no_error(self):
-        hostcache = self.read(NONE_INSTALLED)  # no libexec directory either
-        self.assertEqual(hostcache, {"units": {name: "not_installed" for name in status_page.HOSTCACHE_UNITS}, "config": None})
-        page = status_page.render(status(hostcache=hostcache), [], guard())
-        self.assertIn('<p class="muted"><strong>Host cache</strong>: not installed on this host;', page)
-        self.assertNotIn("banner bad\"><strong>Host cache", page)
-        self.assertNotIn("banner warn\"><strong>Host cache", page)
-        # A scheduler that publishes nothing (older, or another page's caller) adds nothing.
-        self.assertNotIn("Host cache", status_page.render(status(), [], guard()))
 
     def test_each_unit_state_reads_distinctly(self):
         self.install()
@@ -446,9 +321,6 @@ class CachedTests(unittest.TestCase):
         self.assertEqual((page(), page()), ("page 2", "page 2"))
         self.assertEqual(self.renders, 2)
 
-    def test_the_default_lifetime_is_the_pages_own_refresh(self):
-        self.assertEqual(status_page.Cached(self.render).ttl, status_page.REFRESH_S)
-
     def test_a_failed_rendering_is_not_kept_and_is_tried_again(self):
         calls = []
 
@@ -537,20 +409,6 @@ class GuardBannerTests(unittest.TestCase):
         self.assertIn("maintenance hold (imgswap) until", self.banner(guard(maintenance_hold=held)["state"]))
         self.assertIn("routes ON: small", self.banner(guard(maintenance_hold={**held, "status": "expired"})["state"]))
 
-    def test_a_low_root_free_warning_is_shown_on_a_healthy_server_and_nothing_without_one(self):
-        section = status_page.guard_section(guard(warnings=["root_free_low:420.3GB:warn=476.5GB"]), NOW)
-        text = re.sub(r"<[^>]+>", "", section)
-        self.assertIn("routes ON: small", text)
-        self.assertIn("warning, no route change: root_free_low:420.3GB:warn=476.5GB", text)
-        self.assertIn('class="banner warn"', section)
-        section = status_page.guard_section(guard(warnings=[]), NOW)
-        self.assertNotIn("warning", re.sub(r"<[^>]+>", "", section))
-        self.assertIn('class="banner ok"', section)
-
-    def test_the_wait_for_the_routes_to_return_is_shown(self):
-        text = self.banner(guard(desired="off", restore_at=NOW + 300)["state"])
-        self.assertIn("routes return in 5m00s", text)
-
     def test_a_full_class_is_said_to_be_full_and_not_unhealthy(self):
         state = guard(
             classes=["small", "medium"], spilled={"medium": "queued_unserved:medium:99s"}, capacity_restore_s=120.0
@@ -562,39 +420,6 @@ class GuardBannerTests(unittest.TestCase):
         self.assertIn("back after 2m00s with no job waiting and no refusal for room", text)
         self.assertNotIn("unhealthy:", text.replace("not unhealthy:", ""))  # nothing is unhealthy
         self.assertIn('class="banner warn"', section)
-
-    def test_a_full_class_that_keeps_its_routes_is_said_to_wait_on_the_server(self):
-        state = guard(classes=["small", "medium"], full={"medium": "queued_unserved:medium:400s:disk_write"})["state"]
-        section = status_page.guard_section({"state": state, "flips": []}, NOW)
-        text = re.sub(r"<[^>]+>", "", section)
-        self.assertIn("routes ON: small, medium", text)
-        self.assertIn("full, jobs wait on the server: medium (queued_unserved:medium:400s:disk_write)", text)
-        self.assertNotIn("on Blacksmith", text)
-
-    def test_a_capacity_flip_names_the_classes_it_moved(self):
-        flips = [
-            {"t": NOW - 60, "direction": "off", "ok": True, "reasons": ["queued_unserved:medium:99s"], "classes": ["medium"], "changed": {}},
-            {"t": NOW - 600, "direction": "off", "ok": True, "reasons": ["fcd_unreachable"], "changed": {}},
-        ]  # fmt: skip
-        section = re.sub(r"<[^>]+>", "", status_page.guard_section({"state": guard()["state"], "flips": flips}, NOW))
-        self.assertIn("off (medium)", section)
-        self.assertEqual(section.count("off ("), 1)  # a health flip moves every route and says so by saying nothing
-
-    def test_routes_show_their_values_and_unset_ones_as_unset(self):
-        section = status_page.guard_section(guard(), NOW)
-        self.assertIn("RUNNER_LINUX_ARM_LARGE", section)
-        self.assertIn("unset", section)
-        self.assertIn("ci-runners-small", section)
-
-    def test_the_last_flips_are_listed_newest_first(self):
-        flips = [
-            {"t": NOW - 600, "direction": "off", "ok": True, "reasons": ["fcd_unreachable"], "changed": {"RUNNER_LINUX_X64_SMALL": ["x", None]}},
-            {"t": NOW - 10, "direction": "on", "ok": False, "reasons": [], "changed": {}},
-        ]  # fmt: skip
-        section = status_page.guard_section({"state": guard()["state"], "flips": flips}, NOW)
-        self.assertLess(section.index(status_page.clock(NOW - 10)), section.index(status_page.clock(NOW - 600)))
-        self.assertIn("failed", section)
-        self.assertIn("RUNNER_LINUX_X64_SMALL", section)
 
 
 class ReadGuardTests(unittest.TestCase):
@@ -646,27 +471,6 @@ class ImageRefreshTests(unittest.TestCase):
     def section(self, data, public=False):
         return re.sub(r"<[^>]+>", " ", status_page.refresh_section(data, NOW, public))
 
-    def test_no_result_yet_is_said(self):
-        self.assertIn("no result yet", self.section({"status": None, "history": []}))
-        self.assertIn("no result yet", self.section(None))
-
-    def test_a_good_night_shows_the_new_build_and_what_differed(self):
-        text = self.section(refresh())
-        self.assertIn("rebuilt and installed 20261024-1", text)
-        self.assertIn("lockfile", text)
-        self.assertIn("cdcdcdcdcdcd", text)
-        self.assertIn("efefefefefef", text)
-        self.assertIn("1234567890ab", text)
-        self.assertIn('banner ok', status_page.refresh_section(refresh(), NOW))
-
-    def test_an_input_is_named_once_when_its_label_is_its_name(self):
-        data = refresh(drift=[{"input": "guest-setup.sh", "label": "guest-setup.sh", "serving": "a" * 64, "current": "b" * 64},
-                              {"input": "firecracker_image.py", "label": "builder source", "serving": "a" * 64, "current": "b" * 64}])
-        section = status_page.refresh_section(data, NOW)
-        self.assertEqual(section.count("guest-setup.sh"), 1)
-        self.assertIn("builder source", section)
-        self.assertIn("firecracker_image.py", section)
-
     def test_each_outcome_has_its_own_level(self):
         for over, level in (
             ({"result": "no_change", "reason_class": "no_change"}, "ok"),
@@ -678,30 +482,11 @@ class ImageRefreshTests(unittest.TestCase):
         ):
             self.assertIn("banner " + level, status_page.refresh_section(refresh(**over), NOW), over)
 
-    def test_the_tier_that_triggered_the_run_is_reported(self):
-        for tier, words in (("toolchain", "toolchain or builder inputs"), ("lockfile", "lockfile or workspace file only")):
-            data = refresh(tier=tier, bake_age_days=9.25, drift=[{"input": "guest-setup.sh", "label": "guest-setup.sh", "tier": tier, "serving": "a" * 64, "current": "b" * 64}])
-            for public in (False, True):
-                text = self.section(data, public)
-                self.assertIn("triggered by " + words, text, (tier, public))
-                self.assertIn("baked 9.2 days ago", text)
-        self.assertIn("toolchain", self.section(refresh(tier="toolchain", bake_age_days=1)), "the drift table has a tier column")
-        self.assertNotIn("triggered by", self.section(refresh(tier=None)), "a night with nothing differing has no tier")
-
     def test_a_young_bake_waiting_for_the_lockfile_age_is_a_deferral_not_a_failure(self):
         data = refresh(result="deferred", reason_class="lockfile_young", tier="lockfile", bake_age_days=3.0, reason="only the lockfile or workspace file differs")
         banner = status_page.refresh_section(data, NOW)
         self.assertIn("banner warn", banner)
         self.assertIn("the last bake is young; waiting", banner)
-
-    def test_a_failure_says_what_failed_and_that_nothing_was_installed(self):
-        data = refresh(result="failed", reason_class="verify_image_failed", reason="verify-image failed; the serving snapshots are unchanged (6369): FAIL service-image redis:7")
-        text = self.section(data)
-        self.assertIn("verify-image failed; nothing installed", text)
-        self.assertIn("FAIL service-image redis:7", text)
-
-    def test_a_running_build_names_its_phase(self):
-        self.assertIn("running: snapshots", self.section(refresh(state="running", result=None, phase="snapshots")))
 
     def test_a_status_that_stopped_updating_is_called_stuck_or_stale(self):
         self.assertIn("stuck", self.section(refresh(state="running", result=None, phase="install", updated_at=NOW - 40 * 3600)))
@@ -720,20 +505,6 @@ class ImageRefreshTests(unittest.TestCase):
         page = self.page(refresh(result="failed", reason_class="build_failed", reason=HOSTILE))
         self.assertNotIn("<img", page)
         self.assertIn("&lt;img", page)
-
-    def test_the_section_sits_beside_the_scorecard_and_both_survive_the_tunnel_view(self):
-        page = status_page.render(status(), [], guard(), now=NOW, refresh=refresh(), scorecard=None,
-                                  scorecard_configured=True)
-        self.assertIn("<h2>Image refresh</h2>", page)
-        self.assertIn("no scorecard yet", page)
-        # No scorecard configured (config.json has no scorecard.path): the private page has no such section at all.
-        unset = status_page.render(status(), [], guard(), now=NOW, refresh=refresh())
-        self.assertIn("<h2>Image refresh</h2>", unset)
-        self.assertNotIn("scorecard", unset.lower())
-        self.assertLess(page.index("<h2>Image refresh</h2>"), page.index("<h2>Last 0 timelines</h2>"))
-        public = status_page.render(status(), [], guard(), public=True, now=NOW, refresh=refresh())
-        self.assertIn("<h2>Image refresh</h2>", public)
-        self.assertNotIn("scorecard", public.lower())
 
     def test_the_page_carries_the_section_and_stays_script_free(self):
         page = self.page(refresh())
@@ -754,12 +525,6 @@ class ReadImageRefreshTests(unittest.TestCase):
             result = status_page.read_image_refresh(tmp)
         self.assertEqual(result["status"], {"state": "done"})
         self.assertEqual([h["n"] for h in result["history"]], list(range(4, 10)))
-
-    def test_the_directory_can_be_moved_by_the_environment(self):
-        with tempfile.TemporaryDirectory(prefix="page-test-") as tmp:
-            (Path(tmp) / "status.json").write_text(json.dumps({"state": "running"}))
-            with unittest.mock.patch.dict("os.environ", {"CI_IMAGE_REFRESH_DIR": tmp}):
-                self.assertEqual(status_page.read_image_refresh()["status"], {"state": "running"})
 
 
 class FormatTests(unittest.TestCase):

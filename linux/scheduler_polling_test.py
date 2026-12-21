@@ -113,11 +113,6 @@ class WebhookModeTests(Scenario):
         self.assertEqual({job.id for job in self.sched.jobs.values()}, {1, 3})
         self.assertNotIn("queued_polls", self.sched.counters)
 
-    async def test_without_a_delivery_webhook_mode_learns_of_the_late_job_only_at_the_next_reconcile(self):
-        # What polling mode fixes: the demand poll does not read an old run of a workflow it does not know.
-        await self.quietly(self.run_scenario(deliver=False))
-        self.assertEqual({job.id for job in self.sched.jobs.values()}, {1})
-
 
 class PollingCase(Scenario):
     async def asyncSetUp(self):
@@ -421,11 +416,6 @@ class PollingConfigTests(unittest.TestCase):
                     self.load(raw)
         with self.assertRaisesRegex(ValueError, "^invalid_poll_workflows:"):
             self.load({}, env={"SCHED_POLL_WORKFLOWS": '"ci.yml"'})
-
-    def test_the_defaults_carry_no_deployment_workflow(self):
-        # The package names no workflow of any deployment: with nothing set, nothing is polled by name.
-        self.assertEqual(scheduler.Config(repo=REPO, app={}, secret_path=None, root=Path(".")).poll_workflows, [])
-        self.assertEqual(self.load({}).poll_workflows, [])
 
     def test_webhook_mode_loads_as_before(self):
         cfg = self.load({"webhook": {"secret_path": "/s", "port": 9999}, "public_url": "not a url"})

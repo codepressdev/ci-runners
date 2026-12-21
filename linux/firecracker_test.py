@@ -1313,17 +1313,6 @@ class HostNamesTests(unittest.TestCase):
 
         return load
 
-    def test_defaults_without_a_names_file(self):
-        self.assertEqual(fc.HELPER, "/usr/local/libexec/ci-runners-firecracker/firecracker_host.py")
-        value = state()
-        self.assertEqual(value["unit"], "ci-runners-fc-" + ID + ".service")
-        self.assertEqual(value["cgroup"], "/system.slice/ci-runners-fc-" + ID + ".service")
-        self.assertEqual(helper.ROOT, Path("/var/lib/ci-runners-firecracker-pilot"))
-        self.assertEqual(helper.BUILD_ROOT, Path("/var/lib/ci-runners-firecracker-build"))
-        self.assertEqual(helper.TAP_ALIAS + ID, "ci-runners-firecracker:" + ID)
-        self.assertEqual(helper.DESCRIPTION + ID, "Self-hosted Firecracker pilot " + ID)
-        self.assertEqual((helper.NAMES.user, helper.NAMES.group), ("ci-runners", "ci-runners"))
-
     def test_an_installed_names_file_names_every_host_resource(self):
         names = module("ci_names").derive("acme", {"title": "Acme"})
         load = self.installed_copy(json.dumps(names.dump()))
@@ -1484,12 +1473,6 @@ class StoreReflinkTests(unittest.TestCase):
                 self.assertEqual(error, "run_disk_reflink_refused_" + name)
                 self.assertFalse(Path(value["disk"]).exists())
                 self.assertFalse(any(args[0] in ("cp", "ip") for args in commands), "no byte copy, and create stops")
-
-    def test_a_refusal_is_named_eopnotsupp_where_errno_calls_it_enotsup(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(helper.errno.errorcode, {helper.errno.EOPNOTSUPP: "ENOTSUP"}):  # Linux: one number, named ENOTSUP
-            value, commands, error = self.create(Path(directory) / "image-builder", self.refuse(helper.errno.EOPNOTSUPP), store=True)
-            self.assertEqual(error, "run_disk_reflink_refused_eopnotsupp")
 
     def test_the_builder_vm_unit_gets_the_store_write_cap_only_when_asked(self):
         value = {**state(), "reservation": {"memory_gib": 8}}

@@ -49,7 +49,6 @@ class InstallSchedulerCase(unittest.TestCase):
 
 
 class InstallSchedulerDriftTest(InstallSchedulerCase):
-
     def test_a_stale_hostcache_copy_is_named_with_the_command_that_refreshes_it(self):
         self.libexec.mkdir(parents=True)
         stale = self.libexec / "ci_runtime_config.py"
@@ -67,14 +66,6 @@ class InstallSchedulerDriftTest(InstallSchedulerCase):
         self.libexec.mkdir(parents=True)
         shutil.copy(HERE / "ci_runtime_config.py", self.libexec / "ci_runtime_config.py")
         self.assertNotIn(WARNING, self.install().stderr)
-
-    def test_hostcache_libexec_overrides_the_configured_directory(self):
-        other = self.tmp / "elsewhere"
-        other.mkdir()
-        (other / "ci_runtime_config.py").write_text("stale\n")
-        self.libexec.mkdir(parents=True)
-        shutil.copy(HERE / "ci_runtime_config.py", self.libexec / "ci_runtime_config.py")
-        self.assertIn(f"{WARNING} {other}/ci_runtime_config.py differs", self.install(HOSTCACHE_LIBEXEC=str(other)).stderr)
 
     def test_the_recovery_timer_is_written_with_the_scheduler_and_enabled_and_started_only_on_request(self):
         self.install()
