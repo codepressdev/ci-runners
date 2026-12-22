@@ -593,15 +593,25 @@ def cached_marker_problem(path, expected):
     return None
 
 
+BASE_FILES_MARKER = Path("/var/lib/dpkg/info/base-files.md5sums")
+
+
 def linux_marker_fixture(modules=(unittest, dataclasses, json), probe=cached_marker_problem):
-    # Only borrow metadata of already loaded modules. Choose once, before
-    # assignment, so a daemon failure can never trigger a retry or a skip.
+    # Choose once, before assignment, so a daemon failure can never trigger a retry or a skip.
     failures = []
-    trusted = False
-    for module in modules:
-        marker = Path(getattr(module, "__file__", None) or "")
-        if not marker.is_absolute() or marker.suffix != ".py":
-            failures.append(f"{module.__name__} no source path")
+    trusted_source = False
+    for module in (*modules, None):
+        if module is None:
+            if not trusted_source:
+                return None  # e.g. a user-owned Python installation
+            # The loaded sources can all share an uncached ancestor. Borrow only
+            # metadata of the distribution's base-files package on Debian systems.
+            name, marker = "base-files", BASE_FILES_MARKER
+        else:
+            name = module.__name__
+            marker = Path(getattr(module, "__file__", None) or "")
+        if not marker.is_absolute() or (module is not None and marker.suffix != ".py"):
+            failures.append(f"{name} no source path")
             continue
         parents = list(reversed(marker.parents))
         metadata = {}
@@ -610,30 +620,28 @@ def linux_marker_fixture(modules=(unittest, dataclasses, json), probe=cached_mar
                 metadata[path] = path.lstat()
         except OSError as exc:
             stage = "leaf" if path == marker else f"parent[{parents.index(path)}]"
-            failures.append(f"{module.__name__} {stage} lstat {errno.errorcode.get(exc.errno, 'unknown errno')}")
+            failures.append(f"{name} {stage} lstat {errno.errorcode.get(exc.errno, 'unknown errno')}")
             continue
         info = metadata[marker]
         if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                 and all(stat.S_ISDIR(metadata[p].st_mode) for p in parents)
                 and all(m.st_dev == info.st_dev and m.st_uid == 0 and not m.st_mode & 0o022
                         for m in metadata.values())):
-            failures.append(f"{module.__name__} untrusted metadata")
+            failures.append(f"{name} untrusted metadata")
             continue
 
-        trusted = True
+        trusted_source = True
         # Check both directory walks against the same independent snapshot.
         before = [(f"before[{i}]", p) for i, p in enumerate(parents)]
         after = [(f"after[{i}]", p) for i, p in enumerate(parents)]
         for stage, path in [*before, ("leaf", marker), *after]:
             problem = probe(path, metadata[path])
             if problem:
-                failures.append(f"{module.__name__} {stage} {problem}")
+                failures.append(f"{name} {stage} {problem}")
                 break
         else:
             return marker, (info.st_dev, info.st_ino, info.st_ctime_ns), failures
-    if trusted:
-        raise AssertionError("no cached Linux marker fixture: " + ", ".join(failures))
-    return None  # e.g. a user-owned Python installation
+    raise AssertionError("no cached Linux marker fixture: " + ", ".join(failures))
 
 
 class MarkerFixtureTest(unittest.TestCase):
@@ -656,6 +664,68 @@ class MarkerFixtureTest(unittest.TestCase):
                 linux_marker_fixture(modules, lambda path, info: next(results))
             file.st_uid = 1
             self.assertIsNone(linux_marker_fixture(modules, lambda *_: self.fail("untrusted fixture probed")))
+
+    def test_shared_uncached_parent_requires_an_independently_cached_marker(self):
+        shared = Path("/usr")
+        modules = [SimpleNamespace(__name__=m.__name__, __file__=shared / f"{m.__name__}.py")
+                   for m in (unittest, dataclasses, json)]
+        failures = [f"{m.__name__} before[1] openat2 EAGAIN" for m in modules]
+        marker = BASE_FILES_MARKER
+        parents = list(reversed(marker.parents))
+        directory = dict(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_dev=1)
+        regular = dict(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_dev=1, st_nlink=1)
+        source = SimpleNamespace(**regular, st_ino=2, st_ctime_ns=3)
+        leaf = SimpleNamespace(**regular, st_ino=4, st_ctime_ns=5)
+        metadata = {p: SimpleNamespace(**directory) for p in [shared, *parents]}
+        metadata.update({m.__file__: source for m in modules})
+        metadata[marker] = leaf
+        calls = []
+
+        def lstat(path):
+            if path not in metadata:
+                raise FileNotFoundError(errno.ENOENT, "missing")
+            return metadata[path]
+
+        def probe(path, expected):
+            calls.append(path)
+            self.assertIs(expected, metadata[path])
+            if path == shared:
+                return "openat2 EAGAIN"
+
+        with patch.object(Path, "lstat", lstat):
+            with patch.object(source, "st_uid", 1):
+                self.assertIsNone(linux_marker_fixture(modules, probe))
+                self.assertEqual(calls, [])
+            self.assertEqual(linux_marker_fixture(modules, probe), (marker, (1, 4, 5), failures))
+            self.assertEqual(calls, [Path("/"), shared] * 3 + [*parents, marker, *parents])
+
+            def unavailable(reason, check=probe):
+                calls.clear()
+                with self.assertRaises(AssertionError) as caught:
+                    linux_marker_fixture(modules, check)
+                self.assertEqual(str(caught.exception), "no cached Linux marker fixture: "
+                                 + ", ".join([*failures, f"base-files {reason}"]))
+
+            unavailable("before[1] openat2 EAGAIN",
+                        lambda p, info: "openat2 EAGAIN" if p == parents[1] else probe(p, info))
+            unavailable("leaf statx identity changed",
+                        lambda p, info: "statx identity changed" if p == marker else probe(p, info))
+            unavailable("after[1] statx identity changed",
+                        lambda p, info: "statx identity changed" if p == parents[1] and marker in calls
+                        else probe(p, info))
+            for path, field, value in (
+                (marker, "st_nlink", 2),
+                (marker, "st_uid", 1),
+                (marker, "st_mode", stat.S_IFLNK | 0o644),
+                (parents[1], "st_mode", stat.S_IFDIR | 0o775),
+                (parents[1], "st_mode", stat.S_IFLNK | 0o755),
+                (parents[1], "st_dev", 2),
+            ):
+                with self.subTest(path=path, field=field, value=value), patch.object(metadata[path], field, value):
+                    unavailable("untrusted metadata")
+                    self.assertEqual(calls, [Path("/"), shared] * 3)
+            del metadata[marker]
+            unavailable("leaf lstat ENOENT")
 
 
 class RunnerExitTest(DaemonCase):
@@ -749,8 +819,9 @@ class RunnerExitTest(DaemonCase):
             print("fcd Linux marker socket check unavailable without a trusted stdlib fixture", flush=True)
             self.skipTest("no trusted stdlib fixture")
         marker, identity, failures = fixture
-        print(f"fcd Linux marker cached leaf and {len(marker.parents)} parents stable, rejected={len(failures)}"
-              f" first={failures[0] if failures else 'none'}", flush=True)
+        kind = "base-files" if marker == BASE_FILES_MARKER else "stdlib"
+        print(f"fcd Linux marker cached leaf and {len(marker.parents)} parents stable, source={kind}, "
+              f"rejected={len(failures)} ({', '.join(failures) or 'none'})", flush=True)
         missing = marker.with_name(".missing-fcd-runner-phases-test")
         with self.assertRaises(FileNotFoundError):
             missing.lstat()
