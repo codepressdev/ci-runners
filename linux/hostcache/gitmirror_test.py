@@ -711,6 +711,86 @@ class UpstreamTokenCase(unittest.TestCase):
         self.assertFalse(hasattr(gitmirror, "github_token_from_command"))
 
 
+class UpstreamAuthEnvCase(unittest.TestCase):
+    """#33714: the upstream auth header reaches git through GIT_CONFIG_* variables, never through argv, where
+    /proc/<pid>/cmdline shows it to every local account."""
+
+    TOKEN = "ghs_secretinstallationtoken"
+    HEADER = "AUTHORIZATION: basic " + __import__("base64").b64encode(("x-access-token:" + TOKEN).encode()).decode()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+
+    def mirror(self, upstream, token, code=0, err=b""):
+        def run(argv, cwd=None, input=None, timeout=900, **kwargs):
+            self.calls.append((list(argv), kwargs.get("env")))
+            return code, b"", err
+        return gitmirror.Mirror(Path(self.tmp.name) / "mirror", {"owner/repo": upstream}, refresh_seconds=0,
+                                token=token, run=run)
+
+    def refresh(self, mirror):
+        pending = concurrent.futures.Future()
+        mirror._refresh_now("owner/repo", pending)
+        return pending
+
+    def fetches(self):
+        return [(argv, env) for argv, env in self.calls if "fetch" in argv]
+
+    def test_the_authenticated_fetch_carries_the_header_in_the_environment_only(self):
+        mirror = self.mirror("https://github.com/owner/repo.git", lambda: self.TOKEN)
+        self.refresh(mirror).result(timeout=0)
+        mirror._git("owner/repo", "fetch", "--quiet", "origin", "a" * 40, auth=True)
+        fetches = self.fetches()
+        self.assertEqual(len(fetches), 2)
+        for argv, env in fetches:
+            joined = " ".join(argv)
+            for secret in ("extraheader", "AUTHORIZATION", self.TOKEN, self.HEADER.split()[-1]):
+                self.assertNotIn(secret, joined)
+            self.assertEqual(env, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
+                                   "GIT_CONFIG_VALUE_0": self.HEADER})
+
+    def test_no_token_or_a_non_github_upstream_sets_no_auth_variables_and_leaves_argv_alone(self):
+        for case, upstream, token in (("no token source", "https://github.com/owner/repo.git", None),
+                                      ("empty token", "https://github.com/owner/repo.git", lambda: ""),
+                                      ("non-github upstream", "https://example.com/owner/repo.git", lambda: self.TOKEN)):
+            with self.subTest(case=case):
+                self.calls.clear()
+                mirror = self.mirror(upstream, token)
+                self.refresh(mirror).result(timeout=0)
+                [(argv, env)] = self.fetches()
+                self.assertEqual(argv, [mirror.git, "--git-dir", mirror.path("owner/repo"), "fetch", "--quiet", "--no-tags",
+                                        "--prune", "origin", *gitmirror.REFSPECS])
+                self.assertIsNone(env)
+
+    def test_a_failed_fetch_error_does_not_carry_the_token(self):
+        mirror = self.mirror("https://github.com/owner/repo.git", lambda: self.TOKEN, code=128,
+                             err=b"fatal: unable to access 'https://github.com/owner/repo.git/': 403")
+        error = self.refresh(mirror).exception(timeout=0)
+        self.assertIsInstance(error, gitmirror.MirrorError)
+        self.assertNotIn(self.TOKEN, str(error))
+        self.assertNotIn(self.HEADER.split()[-1], str(error))
+
+    def test_run_adds_the_extra_variables_to_the_fixed_environment_and_git_reads_them(self):
+        mirror = gitmirror.Mirror(Path(self.tmp.name) / "mirror", {"owner/repo": "https://github.com/owner/repo.git"},
+                                  refresh_seconds=0)
+        seen = {}
+        real = subprocess.run
+
+        def spy(argv, **kwargs):
+            seen.update(kwargs["env"])
+            return real(argv, **kwargs)
+
+        with mock.patch.object(gitmirror.subprocess, "run", spy):
+            code, out, _ = mirror._run(["git", "config", "--get", "http.extraheader"],
+                                       env={"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
+                                            "GIT_CONFIG_VALUE_0": self.HEADER})
+        self.assertEqual((code, out.decode().strip()), (0, self.HEADER))
+        self.assertEqual(seen["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(seen["GIT_CONFIG_GLOBAL"], "/dev/null")
+
+
 class NoRepositoriesCase(unittest.TestCase):
     """With a GitHub App but nothing naming a repository, the mirror refuses to start: it never mirrors a default one."""
 

@@ -440,26 +440,32 @@ class Mirror:
             raise MirrorError("unknown repository")
         return os.path.join(self.root, "repos", name + ".git")
 
-    def _run(self, argv, cwd=None, input=None, timeout=900):
+    def _run(self, argv, cwd=None, input=None, timeout=900, env=None):
+        """env: extra variables for this one child (the upstream auth header), on top of the fixed environment."""
+        extra = env or {}
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": self.root, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env.update(extra)
         done = subprocess.run(argv, cwd=cwd, input=input, capture_output=True, timeout=timeout, env=env)
         return done.returncode, done.stdout, done.stderr
 
     def _git(self, name, *args, input=None, timeout=900, auth=False):
-        argv = [self.git, "--git-dir", self.path(name)]
-        if auth:
-            argv += self._auth_args(self.repos[name])
-        return self.run(argv + list(args), input=input, timeout=timeout)
+        argv = [self.git, "--git-dir", self.path(name)] + list(args)
+        env = self._auth_env(self.repos[name]) if auth else {}
+        if env:
+            return self.run(argv, input=input, timeout=timeout, env=env)
+        return self.run(argv, input=input, timeout=timeout)
 
-    def _auth_args(self, upstream):
+    def _auth_env(self, upstream):
+        """The upstream auth header as GIT_CONFIG_* variables: never in argv, where /proc/<pid>/cmdline shows it to
+        every local account."""
         if not (self.token and upstream.startswith("https://github.com/")):
-            return []
+            return {}
         token = self.token()
         if not token:
-            return []
+            return {}
         header = "AUTHORIZATION: basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()
-        return ["-c", "http.extraheader=" + header]
+        return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader", "GIT_CONFIG_VALUE_0": header}
 
     # -- lifecycle
 
