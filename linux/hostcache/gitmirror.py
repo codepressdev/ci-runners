@@ -44,6 +44,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -633,15 +634,63 @@ class Mirror:
         return removed
 
 
+# HOSTCACHE_GIT_SLOW_FIRST_BYTE_SECONDS (0: off): a fetch whose first byte comes later than this logs
+# mirror_slow_first_byte. CI jobs give up on a silent mirror at 90 s; the longest silence seen was about 55 s.
+SLOW_FIRST_BYTE_SECONDS = 70.0
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "hostcache-gitmirror"
     mirror = None  # set on the subclass made by make_server
     slots = None
     pack_cache = None  # PackCache, or None: every pack is built for its request
+    clock = staticmethod(time.monotonic)
+    slow_first_byte_seconds = SLOW_FIRST_BYTE_SECONDS  # 0: no mirror_slow_first_byte line
 
     def log_message(self, format, *args):  # structured log lines replace the default
         return
+
+    def parse_request(self):
+        self.request_started = self.clock()  # the request line has just been read
+        return super().parse_request()
+
+    def _client_gone(self):
+        """True when the client has already closed its end: an EOF (or a reset) waiting with no data before it. Never
+        blocks, and data waiting means the client is still there. A first write into a closed connection still succeeds
+        locally, so without this check a client that gave up would count as served."""
+        try:
+            if not _readable([self.connection]):
+                return False
+            timeout = self.connection.gettimeout()
+            self.connection.settimeout(0)
+            try:
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            finally:
+                self.connection.settimeout(timeout)
+        except ConnectionResetError:
+            return True
+        except OSError:  # nothing to read after all, or another error the send will meet: not proof the client left
+            return False
+
+    def _log_served(self, name, rest, status, sent, code, cache, started, first_byte, stderr):
+        """The mirror_served line; for an upload-pack answer it carries first_byte_s, the seconds from the request line
+        to the first body byte (None when no byte was sent), and a mirror_slow_first_byte line follows when the client
+        waited past slow_first_byte_seconds for it (or for the whole answer, when no byte came)."""
+        seconds = round(self.clock() - started, 3)
+        fields = {}
+        if rest == "/" + SERVICE:
+            # A first byte counts only once a body byte got out: a client gone before it leaves none sent.
+            fields["first_byte_s"] = None if first_byte is None or not sent else round(first_byte - started, 3)
+        log("mirror_served", repo=name, path=rest, status=status, bytes=sent, exit=code, caller=self.client_address[0],
+            authorized=getattr(self, "authorized", None), cache=cache, seconds=seconds, stderr=stderr, **fields)
+        if "first_byte_s" not in fields:
+            return
+        silence = seconds if fields["first_byte_s"] is None else fields["first_byte_s"]
+        threshold = self.slow_first_byte_seconds
+        if threshold and threshold > 0 and silence > threshold:
+            log("mirror_slow_first_byte", repo=name, caller=self.client_address[0], cache=cache, bytes=sent,
+                first_byte_s=fields["first_byte_s"], seconds=seconds, threshold_s=threshold)
 
     def _reply(self, status, body=b"", content_type="text/plain", headers=()):
         self.send_response(status)
@@ -704,7 +753,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._serve(body)
 
     def _serve(self, body):
-        started = time.monotonic()
+        started = getattr(self, "request_started", None)
+        started = self.clock() if started is None else started
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
             return self._reply(200, b"ok\n")
@@ -772,9 +822,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as error:  # the cache is an optimization: any failure serves the request directly
             log("mirror_pack_cache_bypassed", repo=name, key=key[:16], error=str(error)[:300])
             return False
-        sent = 0
+        sent, first_byte = 0, None
         try:
             size = os.fstat(stream.fileno()).st_size
+            if self._client_gone():
+                raise ConnectionResetError("client closed before the answer")
             self.send_response(meta["status"])
             for header, value in meta["headers"]:
                 if header.lower() not in ("content-length", "transfer-encoding"):
@@ -782,14 +834,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
             self.end_headers()
             self.wfile.flush()
-            sent = self.connection.sendfile(stream) if size else 0
+            if size:
+                first_byte = self.clock()  # the body goes to the socket from here
+                sent = self.connection.sendfile(stream)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+            sent = stream.tell() if first_byte is not None else 0  # sendfile leaves the file at the bytes it sent
         finally:
             stream.close()
-        log("mirror_served", repo=name, path=rest, status=meta["status"], bytes=sent, exit=0, caller=self.client_address[0],
-            authorized=getattr(self, "authorized", None), cache=outcome,
-            seconds=round(time.monotonic() - started, 3), stderr="")
+        self._log_served(name, rest, meta["status"], sent, 0, outcome, started, first_byte, "")
         return True
 
     def _start_backend(self, name, rest, query, body):
@@ -849,17 +902,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _run_backend(self, name, rest, query, body, started):
         process, feeder, status, headers = self._start_backend(name, rest, query, body)
-        self.send_response(status)
-        for key, value in headers:
-            self.send_header(key, value)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        sent = 0
+        sent, first_byte = 0, None
         try:
+            # Inside the try: a client gone before the headers stops the backend and still gets its mirror_served line.
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
             while True:
                 chunk = process.stdout.read1(1 << 20)
                 if not chunk:
                     break
+                if first_byte is None:
+                    if self._client_gone():
+                        raise ConnectionResetError("client closed before the first byte")
+                    first_byte = self.clock()
                 self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                 sent += len(chunk)
             self.wfile.write(b"0\r\n\r\n")
@@ -872,9 +930,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             code = process.wait()
             stderr = process.stderr.read()[-300:]
             process.stderr.close()
-        log("mirror_served", repo=name, path=rest, status=status, bytes=sent, exit=code, caller=self.client_address[0],
-            authorized=getattr(self, "authorized", None), cache="none",
-            seconds=round(time.monotonic() - started, 3), stderr=stderr.decode(errors="replace") if code else "")
+        self._log_served(name, rest, status, sent, code, "none", started, first_byte,
+                         stderr.decode(errors="replace") if code else "")
 
     @staticmethod
     def _feed(process, body):
@@ -1069,9 +1126,14 @@ class Server(DrainingServerMixin, QuietServerMixin, socketserver.ThreadingMixIn,
     request_queue_size = 256
 
 
-def make_server(address, mirror, concurrent_packs=32, pack_cache=None):
+def slow_first_byte_seconds(env=None):
+    return float((env if env is not None else os.environ).get("HOSTCACHE_GIT_SLOW_FIRST_BYTE_SECONDS", SLOW_FIRST_BYTE_SECONDS))
+
+
+def make_server(address, mirror, concurrent_packs=32, pack_cache=None, slow_first_byte=None):
     handler = type("BoundHandler", (Handler,), {"mirror": mirror, "slots": threading.BoundedSemaphore(concurrent_packs),
-                                                "pack_cache": pack_cache})
+                                                "pack_cache": pack_cache,
+                                                "slow_first_byte_seconds": slow_first_byte_seconds() if slow_first_byte is None else slow_first_byte})
     return Server(address, handler)
 
 

@@ -845,11 +845,12 @@ class PackCacheCase(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.url = "http://127.0.0.1:%d/owner/repo" % self.server.server_address[1]
         self.events = []
-        lock = threading.Lock()
+        lock = self.logged = threading.Condition()
 
         def record(event, **fields):
             with lock:
                 self.events.append(dict(fields, event=event))
+                lock.notify_all()
 
         original = gitmirror.log
         gitmirror.log = record
@@ -1009,6 +1010,181 @@ class PackCacheCase(unittest.TestCase):
         self.assertNotEqual(key("o/r", "", "version=2", b"deepen 1"), key("o/r", "", "version=2", b"deepen 2"))
         self.assertNotEqual(key("o/r", "", "version=2", b"x"), key("o/r", "", None, b"x"))
         self.assertNotEqual(key("o/r", "", "version=2", b"x"), key("o/s", "", "version=2", b"x"))
+
+    def timed(self, start_delay, tail_delay=0.0, empty=False, threshold=70.0, cache=True, hold=None):
+        """The handler's clock, driven by the backend: its first output comes start_delay seconds after the request
+        line and the rest tail_delay seconds after that, without any real waiting. empty: the backend's answer has no
+        body. hold: (reached, go) events the backend start waits on."""
+        now = [0.0]
+        handler = self.server.RequestHandlerClass
+        start = gitmirror.Handler._start_backend
+
+        class Stdout:
+            def __init__(self, inner):
+                self.inner, self.reads = inner, 0
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def read1(self, size):
+                self.reads += 1
+                if self.reads == 2:
+                    now[0] += tail_delay
+                if empty:
+                    self.inner.read()
+                    return b""
+                return self.inner.read1(size)
+
+        def delayed(handler_self, *args):
+            if hold:
+                hold[0].set()
+                hold[1].wait(30)
+            process, feeder, status, headers = start(handler_self, *args)
+            now[0] += start_delay
+            process.stdout = Stdout(process.stdout)
+            return process, feeder, status, headers
+
+        for name, value in (("clock", staticmethod(lambda: now[0])), ("_start_backend", delayed),
+                            ("slow_first_byte_seconds", threshold), ("pack_cache", self.cache if cache else None)):
+            if name not in vars(handler):  # a later call in the same test replaces the earlier one
+                self.addCleanup(delattr, handler, name)
+            setattr(handler, name, value)
+
+    def served_line(self):
+        """The upload-pack mirror_served line, once logged: the handler logs it after the client has its answer."""
+        with self.logged:
+            self.assertTrue(self.logged.wait_for(lambda: self.served(), timeout=30))
+        return self.served()[-1]
+
+    def served(self, path="/git-upload-pack"):
+        return [e for e in self.events if e["event"] == "mirror_served" and e["path"] == path]
+
+    def slow_lines(self):
+        return [e for e in self.events if e["event"] == "mirror_slow_first_byte"]
+
+    def post_ls_refs(self):
+        """A protocol v2 ls-refs request: an upload-pack answer that is never cached."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=30)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/owner/repo/git-upload-pack", body=b"0014command=ls-refs\n0000",
+                           headers={"Git-Protocol": "version=2", "Content-Type": "application/x-git-upload-pack-request"})
+        response = connection.getresponse()
+        return response.status, response.read()
+
+    def test_first_byte_s_is_the_wait_for_the_first_byte_not_for_the_whole_answer(self):
+        self.timed(start_delay=2, tail_delay=100, cache=False)
+        self.ci_fetch()
+        packs = self.served()
+        self.assertTrue(packs)
+        for line in packs:
+            self.assertEqual(line["first_byte_s"], 2.0)
+            self.assertEqual(line["seconds"], 102.0)
+            self.assertGreater(line["bytes"], 0)
+        self.assertNotIn("first_byte_s", self.served("/info/refs")[0])  # only upload-pack answers carry it
+        self.assertEqual(self.slow_lines(), [])  # a long answer that started at once is not a silence
+
+    def test_a_first_byte_past_the_threshold_logs_one_slow_line(self):
+        self.timed(start_delay=80, threshold=70)
+        self.ci_fetch()
+        self.ci_fetch()
+        built = [line for line in self.served() if line["cache"] == "built"]
+        hit = [line for line in self.served() if line["cache"] == "hit"]
+        self.assertEqual((len(built), len(hit)), (1, 1))
+        self.assertEqual(built[0]["first_byte_s"], 80.0)
+        self.assertEqual(hit[0]["first_byte_s"], 0.0)  # sent from disk at once
+        slow = [line for line in self.served() if line["first_byte_s"] > 70]
+        self.assertEqual(len(self.slow_lines()), len(slow))  # exactly one line per slow answer
+        line = next(e for e in self.slow_lines() if e["cache"] == "built")
+        self.assertEqual({k: line[k] for k in ("repo", "caller", "bytes", "first_byte_s", "seconds")},
+                         {"repo": "owner/repo", "caller": "127.0.0.1", "bytes": built[0]["bytes"], "first_byte_s": 80.0,
+                          "seconds": built[0]["seconds"]})
+
+    def test_no_slow_line_under_the_threshold_or_with_the_threshold_off(self):
+        for start_delay, threshold in ((60, 70), (80, 0)):
+            with self.subTest(start_delay=start_delay, threshold=threshold):
+                self.events.clear()
+                self.timed(start_delay=start_delay, threshold=threshold, cache=False)
+                self.assertEqual(self.post_ls_refs()[0], 200)
+                self.assertEqual(self.served_line()["first_byte_s"], float(start_delay))
+                self.assertEqual(self.slow_lines(), [])
+
+    def test_an_empty_answer_has_no_first_byte_and_warns_only_past_the_threshold(self):
+        for start_delay, slow in ((2, 0), (80, 1)):
+            with self.subTest(start_delay=start_delay):
+                self.events.clear()
+                self.timed(start_delay=start_delay, empty=True, cache=False)
+                self.assertEqual(self.post_ls_refs(), (200, b""))
+                line = self.served_line()
+                self.assertEqual((line["first_byte_s"], line["bytes"]), (None, 0))
+                self.assertEqual(len(self.slow_lines()), slow)  # the client waited out the whole answer
+
+    def test_the_closed_client_check_never_blocks_and_counts_only_an_eof_or_a_reset(self):
+        def gone(prepare):
+            server, client = socket.socketpair()
+            self.addCleanup(server.close)
+            self.addCleanup(client.close)
+            server.settimeout(30)  # as a served connection is: the check must not wait on it
+            prepare(client)
+            handler = gitmirror.Handler.__new__(gitmirror.Handler)
+            handler.connection = server
+            answer = handler._client_gone()
+            self.assertEqual(server.gettimeout(), 30)
+            return answer
+
+        self.assertFalse(gone(lambda client: None))  # connected and quiet: a normal fetch
+        self.assertFalse(gone(lambda client: client.sendall(b"GET /next HTTP/1.1\r\n")))  # data waiting: still here
+        self.assertTrue(gone(lambda client: client.close()))
+        self.assertTrue(gone(lambda client: client.shutdown(socket.SHUT_WR)))
+        # A reset over TCP is in the client-gone test below. Of the errors a peek can meet, only a reset means gone:
+        # any other one is left to the send that follows.
+        class Failing:
+            def __init__(self, error):
+                self.error = error
+
+            def gettimeout(self):
+                return 30
+
+            def settimeout(self, timeout):
+                pass
+
+            def recv(self, size, flags=0):
+                raise self.error
+
+        for error, expected in ((ConnectionResetError(), True), (OSError(107, "not connected"), False),
+                                (ConnectionAbortedError(), False), (BlockingIOError(), False)):
+            handler = gitmirror.Handler.__new__(gitmirror.Handler)
+            handler.connection = Failing(error)
+            self.assertEqual(handler._client_gone(), expected, type(error).__name__)
+
+    def test_a_client_gone_before_any_byte_is_logged_without_a_first_byte(self):
+        for reset in (True, False):
+            for cache in (False, True):
+                with self.subTest(reset=reset, cache=cache):
+                    self.events.clear()
+                    self.client_gone_before_any_byte(reset, cache)
+
+    def client_gone_before_any_byte(self, reset, cache):
+        reached, go = threading.Event(), threading.Event()
+        self.timed(start_delay=2, cache=cache, hold=(reached, go))
+        client = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=30)
+        body = b"0014command=ls-refs\n0000"
+        if cache:  # a fetch from nothing, answered through the pack cache
+            body = b"".join(b"%04x" % (len(line) + 4) + line if line else b"0001"
+                            for line in (b"command=fetch\n", None, b"want %s\n" % self.sha.encode(),
+                                         b"deepen %d\n" % (1 + reset), b"done\n")) + b"0000"  # each its own cache entry
+        client.sendall(b"POST /owner/repo/git-upload-pack HTTP/1.1\r\nHost: x\r\nGit-Protocol: version=2\r\n"
+                       b"Content-Type: application/x-git-upload-pack-request\r\n"
+                       b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        self.assertTrue(reached.wait(30))
+        if reset:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        client.close()  # gone (a reset, or a plain close as git does on its low-speed timeout) before any byte
+        go.set()
+        line = self.served_line()
+        self.assertEqual((line["first_byte_s"], line["bytes"], line["cache"]), (None, 0, "built" if cache else "none"))
+        self.assertEqual(self.slow_lines(), [])
+        with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % self.server.server_address[1], timeout=30) as reply:
+            self.assertEqual(reply.status, 200)  # the server still answers
 
 
 # A stop drains in flight requests. The service runs in its own process so SIGTERM and the exit code are real;
