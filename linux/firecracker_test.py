@@ -64,6 +64,11 @@ class FakeSocket:
         return self.stream
 
 
+def by_name(sock, path):
+    """A FakeSocket has no file to open: these tests are about the frames, not the connect."""
+    sock.connect(path)
+
+
 class ProtocolTests(unittest.TestCase):
     def test_private_launch_frame_and_exact_reply_identity(self):
         response = {
@@ -75,7 +80,9 @@ class ProtocolTests(unittest.TestCase):
             "result": {"state": "starting", "launch_request_id": REQUEST},
         }
         sock = FakeSocket(json.dumps(response).encode() + b"\n")
-        client = fc.Client("/private/vsock.sock", ID, connector=lambda: sock)
+        client = fc.Client(
+            "/private/vsock.sock", ID, connector=lambda: sock, connect=by_name
+        )
         result = client.request(
             "launch", REQUEST, jit_config="test-private-jit", runner_name="fc-ci-" + ID
         )
@@ -107,7 +114,9 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(reply=reply[:30]):
                 sock = FakeSocket(reply)
                 with self.assertRaises(RuntimeError):
-                    fc.Client("/unused", ID, connector=lambda: sock).request(
+                    fc.Client(
+                        "/unused", ID, connector=lambda: sock, connect=by_name
+                    ).request(
                         "status", REQUEST
                     )
                 self.assertEqual(len(sock.sent), 2, "no automatic retry")
@@ -124,6 +133,32 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 with self.assertRaises(RuntimeError):
                     client.request(operation, REQUEST, **fields)
+
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "O_PATH and /proc/self/fd are Linux")
+    def test_the_vsock_is_never_reached_through_a_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            other = Path(directory) / "other.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(server.close)
+            server.bind(str(other))
+            server.listen(4)
+            server.setblocking(False)
+            link = Path(directory) / "vsock.sock"
+            link.symlink_to(other)
+            with self.assertRaisesRegex(RuntimeError, "guest_reply_uncertain"):
+                fc.Client(link, ID).request("status", REQUEST, timeout=1)
+            with self.assertRaises(BlockingIOError):
+                server.accept()  # nothing connected through the link
+            plain = Path(directory) / "plain"
+            plain.write_bytes(b"")
+            with self.assertRaises(ConnectionRefusedError):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    fc.connect_no_follow(sock, plain)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                fc.connect_no_follow(sock, other)  # the socket itself, by its own name
+                accepted, _ = server.accept()
+                accepted.close()
 
 
 class FakeHost:
@@ -680,8 +715,27 @@ class RunDirectoryTests(unittest.TestCase):
                     returncode=1 if args[0] == "iptables" else 0, stdout=""
                 )
 
+            handed_over, chowned = {}, []
+            disk = Path(value["disk"])
+            sentinel = root / "root-only"
+            sentinel.write_bytes(b"root\n")
+
+            def chown(path, uid, gid, follow_symlinks=True):
+                # The modes are set while root still owns the folder, never by path after the handover.
+                if Path(path) == run:
+                    return
+                chowned.append((Path(path), os.path.islink(path), follow_symlinks))
+                handed_over[Path(path)] = {
+                    name: os.stat(run / name).st_mode & 0o777
+                    for name in ("vm/config.json", disk.relative_to(run))
+                }
+                if Path(path) == run / "vm" and disk.exists():
+                    # The folder's new owner puts a link where the disk was.
+                    disk.rename(run / "disk.kept")
+                    disk.symlink_to(sentinel)
+
             with (
-                patch.object(helper.os, "chown"),
+                patch.object(helper.os, "chown", side_effect=chown),
                 patch.object(fc.os, "fsync"),
                 patch.object(helper, "command", side_effect=command),
                 patch.object(host, "tap", return_value=None),
@@ -696,6 +750,12 @@ class RunDirectoryTests(unittest.TestCase):
                         host.create(value, IMAGE)
                 finally:
                     os.umask(old_mask)
+            if disk.is_symlink():
+                disk.unlink()
+                (run / "disk.kept").rename(disk)
+            # The disk first, then its folder: nothing is chowned after the handover, and never through a link.
+            self.assertEqual(chowned, [(disk, False, False), (run / "vm", False, False)])
+            self.assertEqual(sentinel.read_bytes(), b"root\n")
             for path, mode in (
                 (run, 0o750),
                 (run / "state.json", 0o600),
@@ -704,6 +764,9 @@ class RunDirectoryTests(unittest.TestCase):
                 (run / "vm/config.json", 0o444),
             ):
                 self.assertEqual(path.stat().st_mode & 0o777, mode)
+            self.assertEqual(set(handed_over), {run / "vm", disk})
+            for modes in handed_over.values():
+                self.assertEqual(sorted(modes.values()), [0o444, 0o600])
 
 
 class BuilderSealTests(unittest.TestCase):

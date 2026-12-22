@@ -394,6 +394,15 @@ class MirrorCase(unittest.TestCase):
                 urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.server.server_address[1], path))
             self.assertIn(caught.exception.code, (400, 403, 404))
 
+    def test_percent_encoded_dot_dot_segments_are_refused_before_any_repository_lookup(self):
+        # Decoded, each is a `..` segment: refused as a path ("not found"), never taken as a repository name.
+        with mock.patch.object(self.mirror, "authorize", side_effect=AssertionError("authorize reached")):
+            for path in ("/owner/%2e%2e/info/refs?service=git-upload-pack", "/%2e%2e/owner/repo/info/refs",
+                         "/owner/.%2E/info/refs?service=git-upload-pack", "/owner/repo/%2e%2e/%2e%2e/etc/passwd"):
+                with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen("http://127.0.0.1:%d%s" % (self.server.server_address[1], path))
+                self.assertEqual((caught.exception.code, caught.exception.read()), (404, b"not found\n"))
+
     def test_repack_writes_a_bitmap_and_keeps_fetched_objects(self):
         self.clone()
         git(self.work, "checkout", "--quiet", "-b", "side")

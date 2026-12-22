@@ -9,6 +9,8 @@ RefuseManualStop=yes
 
 [Service]
 Type=oneshot
+# A root unit: a fixed PATH, so no command it runs by bare name resolves from /usr/local or anywhere else.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 /usr/local/lib/ci-firecracker-build/firecracker_image_builder.py
 RemainAfterExit=yes
 TimeoutStartSec=21600

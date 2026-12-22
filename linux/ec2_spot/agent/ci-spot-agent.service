@@ -7,6 +7,8 @@ After=network-online.target
 
 [Service]
 Type=simple
+# A root unit: a fixed PATH, so no command it runs by bare name resolves from /usr/local or anywhere else.
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 /opt/ci-runners/ec2_spot_agent.py
 Restart=no
 StandardOutput=journal

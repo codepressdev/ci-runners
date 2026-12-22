@@ -2462,6 +2462,18 @@ class VsockTest(VsockCase):
 # ------------------------------------------------------------------ snapshot restore
 
 
+def copy_clone(src, dst, mode=0o600):
+    """fcd.ficlone's stand-in where there is no reflink: a new file `dst` made like ficlone makes it (O_EXCL,
+    never through a link, `mode`) holding a copy of `src`, a path or an open descriptor (left open)."""
+    if isinstance(src, int):
+        data = os.pread(src, os.fstat(src).st_size, 0)
+    else:
+        data = Path(src).read_bytes()
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -2756,8 +2768,7 @@ class RestoreHostCase(unittest.IsolatedAsyncioTestCase):
         return fcd.VM(self.cfg, klass, fcd.build_slots(self.cfg)[index], 0.0, snapshot)
 
     def copy_reflink(self):
-        copy = lambda src, dst, mode=0o600: shutil.copyfile(src, dst)  # noqa: E731
-        patcher = patch.object(fcd, "ficlone", copy)
+        patcher = patch.object(fcd, "ficlone", copy_clone)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -3103,6 +3114,30 @@ class RestoreFilesTest(RestoreHostCase):
         self.assertFalse(vm.dir.exists())
         self.assertEqual(list((self.cfg.root / "spare").iterdir()), [])
 
+    async def test_restore_files_are_handed_over_before_their_folder_never_through_a_link(self):
+        self.copy_reflink()
+        snapshot = await self.verified()
+        target = self.cfg.root / "spare" / "x"
+        sentinel = self.cfg.root / "root-only"
+        sentinel.write_bytes(b"root\n")
+        chowned = []
+
+        def chown(path, uid, gid, follow_symlinks=True):
+            chowned.append((Path(path), os.path.islink(path), follow_symlinks))
+            if Path(path) == target:
+                # The folder's new owner puts a link where the vmstate was.
+                (target / "vmstate").unlink()
+                (target / "vmstate").symlink_to(sentinel)
+
+        with patch.object(fcd.os, "chown", side_effect=chown):
+            self.host._make_restore_files(snapshot, target)
+        self.assertEqual(chowned[-1], (target, False, False))
+        self.assertEqual(
+            sorted(chowned[:-1]),
+            sorted((target / name, False, False) for name in ("vmstate", fcd.DRIVE_NAME, "memory")),
+        )
+        self.assertEqual(sentinel.read_bytes(), b"root\n")
+
     async def test_a_pair_made_before_a_swap_is_not_used_after_it(self):
         self.copy_reflink()
         snapshot = await self.verified()
@@ -3233,6 +3268,125 @@ class RestoreVmmTest(RestoreHostCase):
         self.host._main_pid = lambda v: 4242
         await self.host.start(vm)
         self.assertFalse(vm.config.exists())
+
+    def sentinel(self, data=b"root-only secret\n"):
+        """A file only root may read, standing in for any root file the VM user would like to see."""
+        path = self.root / "sentinel"
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path, data
+
+    async def cold_started(self, plant=None):
+        """A cold VM started with its VMM faked; `plant(vm)` runs first, as the VM user could have."""
+        vm = self.vm(klass="medium-4c")
+        vm.dir.mkdir()
+
+        async def fake_run(argv, **kwargs):
+            return 0, "", ""
+
+        self.host.run = fake_run
+        self.host._main_pid = lambda v: 4242
+        if plant is not None:
+            plant(vm)
+        await self.host.start(vm)
+        return vm
+
+    async def test_console_tail_never_reads_a_root_file_through_a_link(self):
+        sentinel, secret = self.sentinel()
+        # The VM's own folder is the VM user's: a console.log link there is not what fcd reads or systemd appends to.
+        vm = await self.cold_started(lambda vm: os.symlink(sentinel, vm.dir / "console.log"))
+        argv = self.host.systemd_run_argv(vm)
+        self.assertIn("--property=StandardOutput=append:" + str(vm.console), argv)
+        self.assertEqual(vm.console.parent, self.cfg.root / fcd.VM_HOST_DIR / vm.id)
+        info = os.lstat(vm.console)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o600))
+        self.assertEqual(stat.S_IMODE(os.stat(vm.host_dir).st_mode), 0o711)
+        self.assertEqual(self.host.console_tail(vm), "")
+        with open(vm.console, "ab") as console:
+            console.write(b"x" * 5000 + b"guest said goodbye\n")
+        tail = self.host.console_tail(vm)
+        self.assertEqual(len(tail), fcd.CONSOLE_TAIL_BYTES)
+        self.assertTrue(tail.endswith("guest said goodbye\n"))
+        # Even a link or another file put in its place in fcd's own folder is never read.
+        for swap in (os.symlink, os.link):
+            vm.console.unlink()
+            swap(sentinel, vm.console)
+            self.assertNotIn("secret", self.host.console_tail(vm))
+        self.assertEqual(sentinel.read_bytes(), secret)
+
+    async def test_a_failed_create_reports_no_byte_of_a_linked_root_file(self):
+        sentinel, secret = self.sentinel()
+        vm = await self.cold_started(lambda vm: os.symlink(sentinel, vm.dir / "console.log"))
+        daemon = fcd.Fcd(self.cfg, self.host, logger=lambda *a, **k: None)
+        daemon.loop = asyncio.get_running_loop()
+        vm.exited.set()
+        vm.console.write_bytes(b"kernel panic\n")
+        with self.assertRaises(fcd.ApiError) as error:
+            await daemon._wait_ready(vm)
+        self.assertEqual((error.exception.code, error.exception.detail), ("vm_exited", "kernel panic\n"))
+        vm.console.unlink()
+        os.symlink(sentinel, vm.console)
+        with self.assertRaises(fcd.ApiError) as error:
+            await daemon._wait_ready(vm)
+        self.assertEqual(error.exception.code, "vm_exited")
+        self.assertEqual(error.exception.detail, "")
+
+    async def test_a_linked_config_json_is_never_written_or_chmodded(self):
+        sentinel, secret = self.sentinel()
+
+        def plant(vm):
+            os.symlink(sentinel, vm.dir / "config.json")
+            # Even one already in fcd's own folder (a stale name) is replaced, never followed.
+            for directory in (vm.host_dir.parent, vm.host_dir):
+                directory.mkdir(0o711)
+                directory.chmod(0o711)
+            os.symlink(sentinel, vm.config)
+
+        vm = await self.cold_started(plant)
+        self.assertEqual(sentinel.read_bytes(), secret)
+        self.assertEqual(stat.S_IMODE(os.stat(sentinel).st_mode), 0o600)
+        info = os.lstat(vm.config)
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o444))
+        self.assertIn("boot-source", json.loads(vm.config.read_text()))
+        self.assertTrue(os.path.islink(vm.dir / "config.json"))  # the VM user's link, left alone
+
+    async def test_destroy_removes_the_vms_root_owned_folder(self):
+        vm = await self.cold_started()
+        self.host.proc = self.root / "proc"
+        vm.pid = None
+        await self.host.destroy(vm)
+        self.assertFalse(os.path.lexists(vm.host_dir))
+        self.assertFalse(vm.dir.exists())
+
+    async def test_vm_sockets_are_never_reached_through_a_link(self):
+        directory = Path(tempfile.mkdtemp(prefix="fcs", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        served = []
+
+        async def serve(reader, writer):
+            served.append(True)
+            writer.close()
+
+        other = directory / "other.sock"
+        server = await asyncio.start_unix_server(serve, path=str(other))
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        link = directory / "api.sock"
+        os.symlink(other, link)
+        with self.assertRaises(ConnectionRefusedError):
+            await fcd.open_vm_socket(link)
+        regular = directory / "v.sock"
+        regular.write_text("not a socket")
+        with self.assertRaises(ConnectionRefusedError):
+            await fcd.open_vm_socket(regular)
+        with self.assertRaises(FileNotFoundError):
+            await fcd.open_vm_socket(directory / "missing.sock")
+        self.assertEqual(served, [])
+        reader, writer = await fcd.open_vm_socket(other)
+        writer.close()
+        await writer.wait_closed()
 
     def test_a_restored_vm_keeps_its_templates_id_and_vsock_path_until_reidentified(
         self,

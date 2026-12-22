@@ -19,9 +19,11 @@ prints the summary. It judges nothing: it is the evidence for a decision.
 
 import argparse
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import time
 
@@ -119,10 +121,23 @@ def threads(pid):
     return out
 
 
+async def open_vm_socket(path):
+    """A connection to a socket in a VM's folder, which belongs to the VM user: the name is opened O_PATH|O_NOFOLLOW,
+    must be a socket, and is reached through /proc/self/fd, so a link put there is never followed (fcd.py's own
+    open_vm_socket)."""
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "not a socket", str(path))
+        return await asyncio.open_unix_connection(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
 async def api_state(path):
     """Firecracker's `GET /`: the VMM's own view of whether the guest is running."""
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path), 0.5)
+        reader, writer = await asyncio.wait_for(open_vm_socket(path), 0.5)
         writer.write(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         raw = await asyncio.wait_for(reader.read(4096), 0.5)
         writer.close()
@@ -135,7 +150,7 @@ async def vsock_probe(path):
     """A bare CONNECT: how the guest's vsock stack answers, and how fast."""
     start = time.monotonic()
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path), 0.5)
+        reader, writer = await asyncio.wait_for(open_vm_socket(path), 0.5)
         writer.write(b"CONNECT 9000\n")
         line = await asyncio.wait_for(reader.readline(), 1.0)
         writer.close()
@@ -147,6 +162,13 @@ async def vsock_probe(path):
     except OSError as e:
         result = "os:" + type(e).__name__
     return result, round(time.monotonic() - start, 3)
+
+
+def console_bytes(path):
+    """A VM's console.log, which fcd keeps in its own folder (fcd.py VM_HOST_DIR); never read through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as console:
+        return console.read()
 
 
 async def sampler(args, out, stop, t0, seen):
@@ -192,7 +214,7 @@ async def sampler(args, out, stop, t0, seen):
             ):
                 try:  # the console is only there while the VM is
                     (Path(args.out) / f"console-{vm}.log").write_bytes(
-                        (vm_dir / "console.log").read_bytes()
+                        console_bytes(Path(args.root) / "vm-host" / vm / "console.log")
                     )
                 except OSError:
                     pass

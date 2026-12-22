@@ -171,6 +171,11 @@ HASH_CHUNK = 8 * 1024 * 1024
 API_SOCKET = (
     "api.sock"  # the VMM's API socket, relative to its working directory
 )
+# The files of a VM that fcd itself writes or reads as root (its boot config.json and console.log) live in
+# <root>/vm-host/<id>, which stays root's: the VM's own folder <root>/vms/<id> is handed to the VM user, who could
+# put a link there in place of either file and have root write, chmod or read whatever it points at.
+VM_HOST_DIR = "vm-host"
+CONSOLE_TAIL_BYTES = 2048
 TAP_PREFIX = "fcdt"
 TAP_ALIAS = NAMES.fcd_tag
 UNIT_PREFIX = "fcd-vm-"
@@ -816,19 +821,108 @@ class Snapshot:
 
 
 def file_stamp(path):
-    info = os.stat(path)
+    return info_stamp(os.stat(path))
+
+
+def info_stamp(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def read_snapshot(directory, klass, firecracker_version, shapes=None):
+# Opening a name another user may control: never through a link, never blocking on a FIFO, never inherited.
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+MANIFEST_MAX_BYTES = 1 << 20
+
+
+def read_file_at(dir_fd, name, limit):
+    """The bytes of regular file `name` in the open folder `dir_fd`, opened without following a link.
+    OSError when it cannot be opened or is not a regular file, ValueError when it is over `limit` bytes."""
+    fd = os.open(name, READ_FLAGS, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", name)
+        if info.st_size > limit:
+            raise ValueError(f"{name} is over {limit} bytes")
+        data = os.pread(fd, limit + 1, 0)
+        if len(data) > limit:
+            raise ValueError(f"{name} is over {limit} bytes")
+        return data
+    finally:
+        os.close(fd)
+
+
+# snapshot_stage imports only from <root>/snapshots.refresh-<name>: an image refresh makes that folder as root in
+# fcd's root, which only root may write, and fills it with `cp -a` (copying a build folder's `.` even gives the folder
+# itself the build folder's owner), so what is inside may belong to the builder's user and is read accordingly.
+STAGE_INPUT = re.compile(r"snapshots\.refresh-[A-Za-z0-9._-]{1,200}\Z")
+
+
+def open_stage_input(root, path):
+    """Descriptor of a snapshot_stage input: exactly <root>/snapshots.refresh-<name> (STAGE_INPUT), a folder
+    reached without following a link, in a root owned by this user and writable by no one else, and itself not
+    writable by everyone. SnapshotRefused with the reason otherwise. The caller closes it."""
+    path = Path(path)
+    if path.parent != Path(root) or not STAGE_INPUT.fullmatch(path.name):
+        raise SnapshotRefused("stage_input_outside_staging")
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        info = os.fstat(root_fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise SnapshotRefused("stage_root_not_owned")
+        try:
+            fd = os.open(path.name, DIR_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            raise SnapshotRefused("stage_input_missing") from None
+        except OSError:  # ELOOP or ENOTDIR: a link, or not a folder
+            raise SnapshotRefused("stage_input_not_a_folder") from None
+    finally:
+        os.close(root_fd)
+    if os.fstat(fd).st_mode & 0o002:
+        os.close(fd)
+        raise SnapshotRefused("stage_input_world_writable")
+    return fd
+
+
+def open_stage_class(root, directory):
+    """Descriptor of class folder `directory` of a staged input (open_stage_input), each component opened
+    without following a link. SnapshotRefused with the reason otherwise; the caller closes it."""
+    directory = Path(directory)
+    input_fd = open_stage_input(root, directory.parent)
+    try:
+        return os.open(directory.name, DIR_FLAGS, dir_fd=input_fd)
+    except FileNotFoundError:
+        raise SnapshotRefused("snapshot_missing") from None
+    except OSError:
+        raise SnapshotRefused("snapshot_dir_not_a_folder") from None
+    finally:
+        os.close(input_fd)
+
+
+def seal_file(path, mode):
+    """Set `path`'s mode on its descriptor, opened without following a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def read_snapshot(directory, klass, firecracker_version, shapes=None, dir_fd=None):
     """The class's snapshot, if its manifest is coherent with this daemon and VMM.
 
     `shapes`: the (vCPUs, GiB) the manifest may declare (None: the class's CLASSES shape alone).
+    `dir_fd`: the class folder, already open (a staged input another user may own): every name in it is then
+    read relative to it and never through a link, and `directory` only names it.
     Cheap (one small file and the sizes of three): the hashes are checked separately
     because they read every byte. Raises SnapshotRefused with the reason."""
     directory = Path(directory)
     try:
-        manifest = json.loads((directory / "manifest.json").read_text())
+        if dir_fd is None:
+            manifest = json.loads((directory / "manifest.json").read_text())
+        else:
+            manifest = json.loads(read_file_at(dir_fd, "manifest.json", MANIFEST_MAX_BYTES))
     except FileNotFoundError:
         raise SnapshotRefused("snapshot_missing") from None
     except (OSError, ValueError):
@@ -886,13 +980,17 @@ def read_snapshot(directory, klass, firecracker_version, shapes=None):
             ):
                 raise SnapshotRefused("manifest_unexpected")
             try:
-                info = (directory / filename).stat()
+                info = (
+                    (directory / filename).stat()
+                    if dir_fd is None
+                    else os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                )
             except OSError:
                 raise SnapshotRefused(f"{name}_missing") from None
             if not stat.S_ISREG(info.st_mode) or info.st_size != size:
                 raise SnapshotRefused(f"{name}_size_mismatch")
             files[name] = (digest, size)
-            stamp[name] = file_stamp(directory / filename)
+            stamp[name] = info_stamp(info)
     except (KeyError, TypeError):
         raise SnapshotRefused("manifest_unexpected") from None
     boot_args = manifest["template"].get("boot_args")
@@ -1222,8 +1320,10 @@ class VM:
         self.timer = None
         self.dir = cfg.root / "vms" / self.id
         self.disk = self.dir / DRIVE_NAME
-        self.config = self.dir / "config.json"
-        self.console = self.dir / "console.log"
+        self.host_dir = cfg.root / VM_HOST_DIR / self.id  # root's, never the VM user's (VM_HOST_DIR)
+        self.config = self.host_dir / "config.json"
+        self.console = self.host_dir / "console.log"
+        self.console_identity = None  # (device, inode) of the console.log fcd made, once made
         self.unit = UNIT_PREFIX + self.id + ".service"
         self.runner_name = "fc-ci-" + self.id
         self.runner = None  # last runner status result once assigned
@@ -1407,13 +1507,16 @@ async def run_command(argv, *, input=None, timeout=60, check=True):
     return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
 
 
+# A file fcd makes in a folder: always a new name, never through a link, never inherited by a child.
+NEW_FILE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
 def ficlone(src, dst, mode=0o600):
-    """Reflink src to a new file dst; never falls back to copying (cp --reflink=always)."""
-    src_fd = os.open(src, os.O_RDONLY)
+    """Reflink src (a path, or a descriptor open for reading, which stays open) to a new file dst; never falls
+    back to copying (cp --reflink=always)."""
+    src_fd = src if isinstance(src, int) else os.open(src, os.O_RDONLY | os.O_CLOEXEC)
     try:
-        dst_fd = os.open(
-            dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode
-        )
+        dst_fd = os.open(dst, NEW_FILE_FLAGS | os.O_WRONLY, mode)
         try:
             fcntl.ioctl(dst_fd, FICLONE, src_fd)
         except BaseException:
@@ -1423,7 +1526,22 @@ def ficlone(src, dst, mode=0o600):
             raise
         os.close(dst_fd)
     finally:
-        os.close(src_fd)
+        if src_fd is not src:
+            os.close(src_fd)
+
+
+async def open_vm_socket(path, **kwargs):
+    """asyncio.open_unix_connection to a socket in a VM's folder, which the VM user owns. The name is opened
+    with O_PATH|O_NOFOLLOW and must be a socket, and the connect goes through /proc/self/fd to that inode: a link
+    the VM user put in its place is never followed to another service's socket. FileNotFoundError while the
+    VMM has not made it yet; ConnectionRefusedError for anything that is not a socket."""
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "not a socket", str(path))
+        return await asyncio.open_unix_connection(f"/proc/self/fd/{fd}", **kwargs)
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------- the trash
@@ -2004,11 +2122,11 @@ class SystemHost:
         # thousands of extents and removing a few thousand of them takes minutes, which
         # held up the first start past TimeoutStartSec. purge_trash deletes them once the
         # daemon is serving.
-        vms = c.root / "vms"
-        if vms.is_dir():
-            for entry in vms.iterdir():
-                if HEX32.fullmatch(entry.name):
-                    self._trash(entry)
+        for parent in (c.root / "vms", c.root / VM_HOST_DIR):
+            if parent.is_dir() and not parent.is_symlink():
+                for entry in parent.iterdir():
+                    if HEX32.fullmatch(entry.name):
+                        self._trash(entry)
         # A fixed name the trash left in place is never used again: _make_shards then makes a
         # fresh, uniquely named folder (shards.<hex>, spare.<hex>), which the next sweep sets aside too.
         # Every image folder's: a staged, previous or retired image left shards too (image_stage makes them).
@@ -3370,12 +3488,17 @@ class SystemHost:
     def _import_generation(self, sources, destination):
         """Import each class's files as owned inodes under `destination`; return how they got there.
 
+        The input belongs to the builder (open_stage_input): each class folder and file is opened without
+        following a link, must be a regular file, and must be the very file read_snapshot sized (its stamp)
+        before and after it is copied, from that descriptor. Every import stays 0600, root's alone, until its
+        hashes are checked (_verify_staged_class seals it 0444); a refused one is deleted.
         A file on the destination's device must reflink: if FICLONE fails there the import is
         refused (`reflink_failed_same_device:<errno>`), never turned into a silent full copy.
         Only a file on another device is copied, and the returned counts and a log line say so.
         A refused or failed import removes the class directories it made, so no partial
         generation is left behind."""
         counts = {"files": 0, "reflinked": 0, "copied": 0, "copied_bytes": 0}
+        names = {filename: name for name, filename in SNAPSHOT_FILES.items()}
         made = []
         try:
             for klass, snapshot in sources.items():
@@ -3386,34 +3509,17 @@ class SystemHost:
                 made.append(directory)
                 os.chmod(directory, 0o755)
                 copied, copied_bytes = 0, 0
-                for filename in ("manifest.json", *SNAPSHOT_FILES.values()):
-                    source, target = snapshot.dir / filename, directory / filename
-                    if not stat.S_ISREG(source.lstat().st_mode):
-                        raise SnapshotRefused("snapshot_file_not_regular")
-                    # Own an independent inode even for read-only sources: their owner
-                    # can change them later without changing this verified generation.
-                    # The unprivileged VMM must be able to read the imported memory.
-                    counts["files"] += 1
-                    try:
-                        ficlone(source, target)
-                    except OSError as error:
-                        if same_device(source, directory):
-                            code = errno.errorcode.get(error.errno, str(error.errno))
-                            log(
-                                "generation_import_refused",
-                                gen=destination.name,
-                                file=filename,
-                                error=code,
-                                **{"class": klass},
-                            )
-                            raise SnapshotRefused(
-                                "reflink_failed_same_device:" + code
-                            ) from None
-                        copied_bytes += self._copy_file(source, target)
-                        copied += 1
-                    else:
-                        counts["reflinked"] += 1
-                    os.chmod(target, 0o444)
+                class_fd = open_stage_class(self.cfg.root, snapshot.dir)
+                try:
+                    for filename in ("manifest.json", *SNAPSHOT_FILES.values()):
+                        copied_one = self._import_file(
+                            snapshot, class_fd, filename, names.get(filename), directory, counts
+                        )
+                        if copied_one is not None:
+                            copied_bytes += copied_one
+                            copied += 1
+                finally:
+                    os.close(class_fd)
                 if copied:
                     log(
                         "generation_import_copied",
@@ -3424,8 +3530,6 @@ class SystemHost:
                     )
                 counts["copied"] += copied
                 counts["copied_bytes"] += copied_bytes
-                if not snapshot.unchanged():
-                    raise SnapshotRefused("snapshot_replaced")
         except concurrent.futures.CancelledError:
             raise
         except Exception:
@@ -3434,14 +3538,56 @@ class SystemHost:
             raise
         return counts
 
+    def _import_file(self, snapshot, class_fd, filename, name, directory, counts):
+        """Import one file of a class from its open input folder into `directory`, mode 0600. Returns the
+        bytes copied when it had to be copied (another device), None when it was reflinked."""
+        try:
+            source = os.open(filename, READ_FLAGS, dir_fd=class_fd)
+        except OSError:  # ELOOP for a link; missing
+            raise SnapshotRefused("snapshot_file_not_regular") from None
+        try:
+            info = os.fstat(source)
+            if not stat.S_ISREG(info.st_mode):
+                raise SnapshotRefused("snapshot_file_not_regular")
+            expected = None if name is None or snapshot.stamp is None else snapshot.stamp[name]
+            if expected is not None and info_stamp(info) != expected:
+                raise SnapshotRefused("snapshot_replaced")
+            target = directory / filename
+            # Own an independent inode even for read-only sources: their owner
+            # can change them later without changing this verified generation.
+            counts["files"] += 1
+            result = None
+            try:
+                ficlone(source, target)
+            except OSError as error:
+                if same_device(source, directory):
+                    code = errno.errorcode.get(error.errno, str(error.errno))
+                    log(
+                        "generation_import_refused",
+                        gen=directory.parent.name,
+                        file=filename,
+                        error=code,
+                        **{"class": directory.name},
+                    )
+                    raise SnapshotRefused("reflink_failed_same_device:" + code) from None
+                result = self._copy_file(source, target)
+            else:
+                counts["reflinked"] += 1
+            if expected is not None and info_stamp(os.fstat(source)) != expected:
+                raise SnapshotRefused("snapshot_replaced")
+            return result
+        finally:
+            os.close(source)
+
     def _copy_file(self, source, target):
-        """Byte-copy a file from another device in cancellable chunks; return the bytes copied."""
+        """Byte-copy open descriptor `source` (another device) to a new file `target`, mode 0600, in
+        cancellable chunks; return the bytes copied."""
         copied = 0
-        with source.open("rb") as reader, target.open("wb") as writer:
+        with os.fdopen(os.open(target, NEW_FILE_FLAGS | os.O_WRONLY, 0o600), "wb") as writer:
             while True:
                 if self.verify_stop.is_set():
                     raise concurrent.futures.CancelledError()
-                chunk = reader.read(HASH_CHUNK)
+                chunk = os.pread(source, HASH_CHUNK, copied)
                 if not chunk:
                     return copied
                 writer.write(chunk)
@@ -3475,18 +3621,39 @@ class SystemHost:
                     "snapshot_not_ready", "Firecracker version not discovered"
                 )
             sources, statuses = {}, {}
-            for klass in CLASSES:
-                source = Path(path) / klass
-                if not source.exists():
-                    continue
-                try:
-                    sources[klass] = read_snapshot(
-                        source, klass, self.firecracker_version, {expected[klass]}
-                    )
-                except SnapshotRefused as error:
-                    statuses[klass] = {"state": "refused", "error": str(error)}
-                else:
-                    statuses[klass] = {"state": "verifying", "error": None}
+            try:
+                input_fd = open_stage_input(self.cfg.root, path)
+            except SnapshotRefused as error:
+                raise ApiError(
+                    "bad_request",
+                    f"path must be a folder {self.cfg.root}/snapshots.refresh-<name>, reached without a link"
+                    f" ({error})",
+                ) from None
+            try:
+                for klass in CLASSES:
+                    try:
+                        class_fd = os.open(klass, DIR_FLAGS, dir_fd=input_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:  # a link, or not a folder
+                        statuses[klass] = {"state": "refused", "error": "snapshot_dir_not_a_folder"}
+                        continue
+                    try:
+                        sources[klass] = read_snapshot(
+                            Path(path) / klass,
+                            klass,
+                            self.firecracker_version,
+                            {expected[klass]},
+                            dir_fd=class_fd,
+                        )
+                    except SnapshotRefused as error:
+                        statuses[klass] = {"state": "refused", "error": str(error)}
+                    else:
+                        statuses[klass] = {"state": "verifying", "error": None}
+                    finally:
+                        os.close(class_fd)
+            finally:
+                os.close(input_fd)
             if not statuses:
                 raise ApiError("bad_request", "path contains no snapshot classes")
             pin_bytes = sum(
@@ -3561,9 +3728,27 @@ class SystemHost:
                 if isinstance(error, SnapshotRefused)
                 else "snapshot_stage_error:" + type(error).__name__
             )
-            for klass, status in entry["classes"].items():
+            for klass, status in list(entry["classes"].items()):
                 if status["state"] == "verifying":
                     entry["classes"][klass] = {"state": "refused", "error": reason}
+                    await self._discard_import(entry, gen, klass)
+
+    async def _discard_import(self, entry, gen, klass):
+        """Delete a refused class's import at once (it is 0600, never sealed) and forget it: nothing was ever
+        served or probed from it, since only a ready class is."""
+        pinned = entry["pins"].pop(klass, None)
+        if pinned is not None:
+            pinned.close()
+        entry["snapshots"].pop(klass, None)
+        removed = self.generations[klass].pop(gen, None)
+        if removed is not None:
+            self.snapshot_refs.pop(id(removed), None)
+        await asyncio.get_running_loop().run_in_executor(
+            self.pool,
+            shutil.rmtree,
+            self.cfg.root / "snapshots.gen" / gen / klass,
+            True,
+        )
 
     async def _verify_staged_class(self, entry, snapshot):
         t0, loop = time.monotonic(), asyncio.get_running_loop()
@@ -3592,6 +3777,9 @@ class SystemHost:
                 raise SnapshotRefused(",".join(name + "_hash_mismatch" for name in bad))
             if not snapshot.unchanged():
                 raise SnapshotRefused("snapshot_replaced")
+            # Verified: now the unprivileged VMM may read it (memory and vmstate are mapped by every restore).
+            for filename in ("manifest.json", *SNAPSHOT_FILES.values()):
+                seal_file(snapshot.dir / filename, 0o444)
             if not entry["pin_deferred"]:
                 await self._pin_memory(snapshot, entry["pins"])
             if self.verify_stop.is_set():
@@ -3610,6 +3798,7 @@ class SystemHost:
                 else "snapshot_verify_error:" + type(error).__name__
             )
             entry["classes"][snapshot.klass] = {"state": "refused", "error": reason}
+            await self._discard_import(entry, snapshot.generation, snapshot.klass)
 
     def staged_snapshot(self, gen, klass):
         entry = self.staged.get(gen)
@@ -3941,8 +4130,9 @@ class SystemHost:
             ficlone(snapshot.path("disk"), target / DRIVE_NAME, 0o600)
             if self.cfg.snapshot_memory != "share":
                 ficlone(snapshot.path("memory"), target / "memory", 0o600)
-            for path in (target, *target.iterdir()):
-                os.chown(path, self.uid, self.gid)
+            # The files before their folder, while no one else can rename in it; never through a link.
+            for path in (*target.iterdir(), target):
+                os.chown(path, self.uid, self.gid, follow_symlinks=False)
         except OSError as e:
             shutil.rmtree(target, ignore_errors=True)
             raise HostError(f"reflink_failed:{e.strerror or e.errno}") from None
@@ -4023,28 +4213,30 @@ class SystemHost:
                     raise HostError(f"clone_failed:{e.strerror or e.errno}") from None
         finally:
             self._wake_refill()
-        os.chown(vm.disk, self.uid, self.gid)
-        os.chown(vm.dir, self.uid, self.gid)
+        os.chown(vm.disk, self.uid, self.gid, follow_symlinks=False)
+        os.chown(vm.dir, self.uid, self.gid, follow_symlinks=False)
         if vm.scratch_want:
             self._scratch_attach_cold(vm)
 
     async def start(self, vm):
         c = self.cfg
+        config = None
         if vm.snapshot is None:
             image_dir = vm.image_dir or self.image_dir  # the image its disk was cloned from
             initrd = image_dir / "initrd"
-            vm.config.write_text(
-                json.dumps(
-                    vm_config(
-                        c,
-                        vm,
-                        image_dir / "vmlinux",
-                        initrd if initrd.is_file() else None,
-                    )
+            config = json.dumps(
+                vm_config(
+                    c,
+                    vm,
+                    image_dir / "vmlinux",
+                    initrd if initrd.is_file() else None,
                 )
-            )
-            os.chmod(vm.config, 0o444)
+            ).encode()
             (vm.dir / API_SOCKET).unlink(missing_ok=True)
+        try:
+            self._vm_host_files(vm, config)
+        except OSError as e:
+            raise HostError(f"vm_host_files:{e.strerror or e.errno}") from None
         step = asyncio.ensure_future(self.run(self.systemd_run_argv(vm), timeout=60))
         self._track(vm, step)
         await asyncio.shield(step)
@@ -4053,6 +4245,59 @@ class SystemHost:
             raise HostError("vmm_not_running")
         vm.pid = pid
         return pid
+
+    def _vm_host_files(self, vm, config=None):
+        """Make the VM's root-owned folder <root>/vm-host/<id> (VM_HOST_DIR) with its console.log, and its
+        config.json when `config` (bytes) is given. Every name is made new, relative to an open folder, with
+        O_CREAT|O_EXCL|O_NOFOLLOW and its mode set on the descriptor: nothing the VM user can reach is followed.
+        The VM user may traverse the folder and read config.json (the VMM loads it); console.log is root's alone,
+        and systemd appends the VMM's output to it."""
+        parent = self.cfg.root / VM_HOST_DIR
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(parent, 0o711)
+        parent_fd = os.open(parent, DIR_FLAGS)
+        try:
+            info = os.fstat(parent_fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise OSError(errno.EPERM, "vm-host folder is not root's alone")
+            os.fchmod(parent_fd, 0o711)
+            try:
+                os.mkdir(vm.id, 0o711, dir_fd=parent_fd)
+            except FileExistsError:
+                pass  # this VM's own, made by an earlier start of it: the parent is root's alone
+            dir_fd = os.open(vm.id, DIR_FLAGS, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        try:
+            info = os.fstat(dir_fd)
+            if info.st_uid != os.geteuid():
+                raise OSError(errno.EPERM, "vm-host folder is not root's")
+            os.fchmod(dir_fd, 0o711)
+            if vm.console_identity is None:
+                fd = os.open(
+                    "console.log", NEW_FILE_FLAGS | os.O_WRONLY, 0o600, dir_fd=dir_fd
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                    info = os.fstat(fd)
+                    vm.console_identity = (info.st_dev, info.st_ino)
+                finally:
+                    os.close(fd)
+            if config is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink("config.json", dir_fd=dir_fd)
+                fd = os.open(
+                    "config.json", NEW_FILE_FLAGS | os.O_WRONLY, 0o600, dir_fd=dir_fd
+                )
+                try:
+                    view = memoryview(config)
+                    while view:
+                        view = view[os.write(fd, view) :]
+                    os.fchmod(fd, 0o444)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(dir_fd)
 
     def systemd_run_argv(self, vm):
         c = self.cfg
@@ -4157,9 +4402,7 @@ class SystemHost:
         async def call():
             while True:
                 try:
-                    reader, writer = await asyncio.open_unix_connection(
-                        str(vm.dir / API_SOCKET)
-                    )
+                    reader, writer = await open_vm_socket(vm.dir / API_SOCKET)
                     break
                 except (FileNotFoundError, ConnectionRefusedError):
                     await asyncio.sleep(0.005)
@@ -4309,9 +4552,7 @@ class SystemHost:
             raise HostError("request_too_large")
 
         async def attempt():
-            reader, writer = await asyncio.open_unix_connection(
-                str(vm.vsock), limit=MAX_FRAME + 1
-            )
+            reader, writer = await open_vm_socket(vm.vsock, limit=MAX_FRAME + 1)
             try:
                 writer.write(b"CONNECT 9000\n")
                 if not re.fullmatch(rb"OK [0-9]+\n", await reader.readline()):
@@ -4474,6 +4715,12 @@ class SystemHost:
         )
         if vm.dir.exists():
             raise HostError("vm_dir_present")
+        if os.path.lexists(vm.host_dir):  # made by start (VM_HOST_DIR)
+            await asyncio.get_running_loop().run_in_executor(
+                self.pool, shutil.rmtree, vm.host_dir, True
+            )
+            if os.path.lexists(vm.host_dir):
+                raise HostError("vm_host_dir_present")
         self.snapshot_release(vm)
         self.image_release(vm)
 
@@ -4492,13 +4739,29 @@ class SystemHost:
         return argv[:3] == [self.cfg.firecracker.encode(), b"--id", vm.id.encode()]
 
     def console_tail(self, vm):
+        """The end of the console.log fcd made for this VM, or "" when that exact file is not what the name
+        opens: never through a link, and only a regular file of this user's with the identity recorded when it
+        was made (VM_HOST_DIR)."""
+        if vm.console_identity is None:
+            return ""
         try:
-            with open(vm.console, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - 2048))
-                return f.read().decode(errors="replace")
+            fd = os.open(vm.console, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError:
             return ""
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or (info.st_dev, info.st_ino) != vm.console_identity
+            ):
+                return ""
+            start = max(0, info.st_size - CONSOLE_TAIL_BYTES)
+            return os.pread(fd, CONSOLE_TAIL_BYTES, start).decode(errors="replace")
+        except OSError:
+            return ""
+        finally:
+            os.close(fd)
 
     # -- readbacks
 

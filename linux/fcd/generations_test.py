@@ -9,6 +9,7 @@ import mmap
 import os
 from pathlib import Path
 import shutil
+import stat
 import threading
 from unittest.mock import patch
 
@@ -83,6 +84,7 @@ class GenerationsCase(fixtures.RestoreHostCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        self.cfg.root.chmod(0o755)  # root's alone, as installed, whatever the umask (fcd.open_stage_input)
         self.copy_reflink()
         self.pins = []
 
@@ -100,7 +102,8 @@ class GenerationsCase(fixtures.RestoreHostCase):
         self.addAsyncCleanup(self.daemon.shutdown)
 
     def source(self, gen, classes=("small",)):
-        root = self.root / ("source-" + gen)
+        # Where rebuild-plan.sh stages it: snapshot_stage takes nothing else (fcd.STAGE_INPUT).
+        root = self.cfg.root / ("snapshots.refresh-" + gen)
         for klass in classes:
             directory = fixtures.write_snapshot(root, klass)
             manifest_path = directory / "manifest.json"
@@ -330,8 +333,11 @@ class SnapshotGenerationsTest(GenerationsCase):
         source = self.source("failed")
         (source / "small" / "memory").write_bytes(b"Xailed:memory")
         await self.stage("failed", source)
-        failed_input = self.cfg.root / "snapshots.refresh-failed"
-        shutil.copytree(source, failed_input)
+        failed_input = source
+        # The refused import is deleted as soon as it is refused, before any reclaim.
+        self.assertFalse(
+            (self.cfg.root / "snapshots.gen" / "failed" / "small").exists()
+        )
         before_reclaim = stored_bytes()
         generations = self.cfg.root / "snapshots.gen"
         one_set = sum(
@@ -344,7 +350,7 @@ class SnapshotGenerationsTest(GenerationsCase):
         self.assertLess(stored_bytes(), before_reclaim)
         self.assertLessEqual(stored_bytes(), before_night + one_set)
         self.assertIn("snapshots.gen/" + legacy + "/small", result["reclaimed"])
-        self.assertIn("snapshots.gen/failed/small", result["reclaimed"])
+        self.assertNotIn("snapshots.gen/failed/small", result["reclaimed"])
         self.assertIn(failed_input.name, result["reclaimed"])
         self.assertNotIn("failed", self.host.staged)
         self.assertEqual(self.generations()["previous"], "one")
@@ -444,8 +450,7 @@ class SnapshotGenerationsTest(GenerationsCase):
     async def test_reclaim_waits_for_active_import_and_releases_completed_unused_pins(
         self,
     ):
-        source = self.cfg.root / "snapshots.refresh-next"
-        shutil.copytree(self.source("next", ("small", "medium")), source)
+        source = self.source("next", ("small", "medium"))
         (source / "medium" / "memory").write_bytes(b"Xext:memory")
         entered, release = threading.Event(), threading.Event()
         importing = self.host._import_generation
@@ -821,3 +826,166 @@ class SnapshotGenerationsTest(GenerationsCase):
         )
         vm = await self.create()
         self.assertEqual(self.effects.mapped[vm.id][:], b"owned:memory")
+
+
+class StageInputNoFollowTest(GenerationsCase):
+    """snapshot_stage reads a folder the builder's user filled: it takes only <root>/snapshots.refresh-<name>, never
+    follows a link in it, and nothing it imports is readable by others until its hashes match."""
+
+    def sentinel(self, data=b"root-only secret"):
+        path = self.root / "sentinel"
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def assert_nothing_imported(self, gen):
+        destination = self.cfg.root / "snapshots.gen" / gen
+        left = (
+            [p for p in destination.rglob("*") if p.is_file()]
+            if destination.exists()
+            else []
+        )
+        self.assertEqual(left, [])
+
+    async def assert_refused_request(self, gen, path):
+        with self.assertRaises(fcd.ApiError) as error:
+            await self.daemon.op_snapshot_stage(
+                {"gen": gen, "path": str(path)}, fixtures.Present()
+            )
+        self.assertEqual(error.exception.code, "bad_request")
+        self.assertNotIn(gen, self.host.staged)
+        self.assertFalse((self.cfg.root / "snapshots.gen" / gen).exists())
+
+    async def test_a_path_outside_the_staging_folder_is_refused(self):
+        valid = self.source("valid")
+        elsewhere = self.root / "elsewhere"
+        shutil.copytree(valid, elsewhere)
+        await self.assert_refused_request("outside", elsewhere)
+        other_name = self.cfg.root / "other-name"
+        shutil.copytree(valid, other_name)
+        await self.assert_refused_request("named", other_name)
+        await self.assert_refused_request(
+            "dotdot", self.cfg.root / "snapshots.refresh-x" / ".." / valid.name
+        )
+        await self.assert_refused_request("nested", valid / "small")
+        link = self.cfg.root / "snapshots.refresh-link"
+        os.symlink(elsewhere, link)
+        await self.assert_refused_request("link", link)
+        valid.chmod(0o777)
+        await self.assert_refused_request("writable", valid)
+        valid.chmod(0o755)
+        # The staging folder is fcd's root: one that others may write is not root's alone.
+        self.cfg.root.chmod(0o775)
+        await self.assert_refused_request("open-root", valid)
+        self.cfg.root.chmod(0o755)
+        # `cp -a` of a build folder's `.` gives the input that folder's owner and mode: that alone is no refusal.
+        valid.chmod(0o750)
+        await self.stage("valid", valid)
+        self.assertEqual(
+            self.host.staged_status()["valid"]["classes"]["small"]["state"], "ready"
+        )
+
+    async def test_a_linked_class_folder_or_file_is_refused_and_nothing_is_left(self):
+        secret = self.sentinel()
+        linked_class = self.source("linked-class")
+        elsewhere = self.root / "elsewhere-small"
+        shutil.move(linked_class / "small", elsewhere)
+        os.symlink(elsewhere, linked_class / "small")
+        await self.stage("linked-class", linked_class)
+        self.assertEqual(
+            self.host.staged_status()["linked-class"]["classes"]["small"],
+            {"state": "refused", "error": "snapshot_dir_not_a_folder"},
+        )
+        self.assert_nothing_imported("linked-class")
+        for filename, error in (
+            ("memory", "memory_size_mismatch"),
+            ("manifest.json", "manifest_unreadable"),
+        ):
+            gen = "linked-" + filename.replace(".", "-")
+            source = self.source(gen)
+            (source / "small" / filename).unlink()
+            os.symlink(secret, source / "small" / filename)
+            await self.stage(gen, source)
+            self.assertEqual(
+                self.host.staged_status()[gen]["classes"]["small"],
+                {"state": "refused", "error": error},
+            )
+            self.assert_nothing_imported(gen)
+        self.assertEqual(secret.read_bytes(), b"root-only secret")
+        self.assertIs(self.host.snapshot_for("small"), self.original)
+
+    async def test_a_file_swapped_for_a_link_after_it_was_read_is_never_copied(self):
+        importing = self.host._import_generation
+        for gen, swap, error in (
+            ("swap-link", os.symlink, "snapshot_file_not_regular"),
+            ("swap-hardlink", os.link, "snapshot_replaced"),
+        ):
+            source = self.source(gen)
+            memory = source / "small" / "memory"
+            # The worst case: the root file even holds the bytes the manifest's hash names.
+            secret = self.root / (gen + "-secret")
+            secret.write_bytes(memory.read_bytes())
+            secret.chmod(0o600)
+
+            def swapped(*args, memory=memory, secret=secret, swap=swap):
+                memory.unlink()
+                swap(secret, memory)
+                return importing(*args)
+
+            with patch.object(self.host, "_import_generation", swapped):
+                await self.stage(gen, source)
+            self.assertEqual(
+                self.host.staged_status()[gen]["classes"]["small"],
+                {"state": "refused", "error": error},
+            )
+            self.assert_nothing_imported(gen)
+            self.assertNotIn(gen, self.generations()["generations"])
+
+    async def test_imports_stay_root_only_until_their_hashes_match_and_refused_ones_are_deleted(
+        self,
+    ):
+        entered, release = threading.Event(), threading.Event()
+        real_hash = fcd.hash_file
+        modes = {}
+
+        def gated(path, stop=None):
+            if not entered.is_set():
+                directory = Path(path).parent
+                modes.update(
+                    {
+                        p.name: stat.S_IMODE(p.stat().st_mode)
+                        for p in directory.iterdir()
+                    }
+                )
+                entered.set()
+                release.wait()
+            return real_hash(path, stop)
+
+        bad = self.source("bad")
+        (bad / "small" / "memory").write_bytes(b"Xad:memory")
+        with patch.object(fcd, "hash_file", gated):
+            try:
+                await self.daemon.op_snapshot_stage(
+                    {"gen": "bad", "path": str(bad)}, fixtures.Present()
+                )
+                await asyncio.wait_for(
+                    asyncio.to_thread(entered.wait), fixtures.GENEROUS
+                )
+            finally:
+                release.set()
+                await self.host.staged["bad"]["task"]
+        self.assertEqual(
+            modes, dict.fromkeys(("manifest.json", *fcd.SNAPSHOT_FILES.values()), 0o600)
+        )
+        self.assertEqual(
+            self.host.staged_status()["bad"]["classes"]["small"],
+            {"state": "refused", "error": "memory_hash_mismatch"},
+        )
+        self.assertFalse((self.cfg.root / "snapshots.gen" / "bad" / "small").exists())
+        self.assertNotIn("bad", self.generations()["generations"])
+        await self.stage("good")
+        directory = self.cfg.root / "snapshots.gen" / "good" / "small"
+        self.assertEqual(
+            {p.name: stat.S_IMODE(p.stat().st_mode) for p in directory.iterdir()},
+            dict.fromkeys(("manifest.json", *fcd.SNAPSHOT_FILES.values()), 0o444),
+        )

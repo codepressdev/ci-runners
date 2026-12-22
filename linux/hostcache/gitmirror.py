@@ -706,8 +706,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/repositories.json":
             body = json.dumps({"repositories": self.mirror.visible(address)}).encode()
             return self._reply(200, body, "application/json")
-        match = REPO_PATH.match(urllib.parse.unquote(parsed.path))
-        if not match or ".." in parsed.path:
+        # The `..` check is on the decoded path: `%2e%2e` is a `..` once unquoted, and the name below is taken from it.
+        decoded = urllib.parse.unquote(parsed.path)
+        match = REPO_PATH.match(decoded)
+        if not match or ".." in decoded or ".." in parsed.path:
             return self._reply(404, b"not found\n")
         name, rest = match.group(1), match.group(2)
         # Before known(): a pattern must not admit a repository for a caller that may not read it. The answer is the

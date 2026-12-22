@@ -6,6 +6,11 @@
 # Usage: guest-setup.sh RUNNER_VERSION RUNNER_SHA256 [PNPM_VERSION PNPM_SHA256]   (the pnpm pin only when the profile installs pnpm)
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+# The image builder unit runs this as root with only /usr/sbin:/usr/bin:/sbin:/bin. The bake installs Node, pnpm, uv,
+# gh and the AWS CLI into /usr/local/bin and then runs them by name, here and in the profile's bake.sh, so this script
+# names its own fixed PATH with that prefix. It never extends an inherited one. /usr/local is root's own in a new guest
+# that no job has run in yet.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # needrestart (apt's post-invoke hook) only lists what it would restart. In its default mode it restarted the image
 # builder's own service mid-build. The env covers every apt call below as root; the conf.d file
 # (write_needrestart_list_mode) also covers apt run through sudo or another env, and stays in the final image, where

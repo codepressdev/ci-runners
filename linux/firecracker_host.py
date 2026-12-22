@@ -502,10 +502,13 @@ class Host:
                 ROOT / "assets/initrd" if "initrd" in image else None,
             ),
         )
-        for path in (vm, disk):
-            os.chown(path, state["uid"], state["gid"])
+        # Modes first, while the folder is still root's alone: once it is handed over, its owner could put a
+        # link where either name was, and a chmod by path would follow it to a root file.
         os.chmod(disk, 0o600)
         os.chmod(vm / "config.json", 0o444)
+        # The disk before its folder, while no one else can rename in that folder; neither through a link.
+        for path in (disk, vm):
+            os.chown(path, state["uid"], state["gid"], follow_symlinks=False)
         state["phase"] = "networking"
         self.persist(state)
         command(

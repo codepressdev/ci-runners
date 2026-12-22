@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """One-job Firecracker pilot contracts. No GitHub credential or shell RPC."""
 
+import errno
 import hashlib
 import importlib.util
 import ipaddress
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -313,9 +315,23 @@ def network_rules(state, denied, egress):
     return rules
 
 
+def connect_no_follow(sock, path):
+    """Connect `sock` to the unix socket named `path`, never through a link. The run folder that holds a VM's
+    vsock.sock belongs to the VM user, who could put a link there. The name is opened O_PATH|O_NOFOLLOW, must be a
+    socket, and is reached through /proc/self/fd, so the connect cannot follow anything."""
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "not a socket", path)
+        sock.connect(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
 class Client:
-    def __init__(self, path, fc_id, connector=None):
+    def __init__(self, path, fc_id, connector=None, connect=connect_no_follow):
         self.path, self.fc_id = str(path), hex_id(fc_id)
+        self.connect = connect
         self.connector = connector or (
             lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         )
@@ -333,7 +349,7 @@ class Client:
         try:
             with self.connector() as sock:
                 sock.settimeout(timeout)
-                sock.connect(self.path)
+                self.connect(sock, self.path)
                 sock.sendall(b"CONNECT 9000\n")
                 with sock.makefile("rb") as stream:
                     require(
