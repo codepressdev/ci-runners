@@ -27,6 +27,7 @@ import collections
 import concurrent.futures
 from copy import copy as shallow_copy, deepcopy
 import dataclasses
+import functools
 import gzip
 import http.client
 import json
@@ -105,6 +106,20 @@ RUNNER_HEALTH_WINDOWS_S = (300, *LATENCY_WINDOWS_S)
 # A failure more than this long after the class's previous one starts a new failure_streak run: a lone
 # failure, a quiet class, then another failure hours later is two transient failures, not a sustained one.
 FAILURE_RUN_GAP_S = 600.0
+# A runner mint (generate-jitconfig) that fails on a transient network error is tried again before the booted VM is
+# thrown away: at most MINT_ATTEMPTS calls per VM, waiting MINT_RETRY_S[n] after the (n+1)th failure. Everything
+# from the first call to the last answer (calls, waits, a 409's clean-up) fits in MINT_RETRY_BUDGET_S: an attempt
+# that could not finish inside it is not started, so a booted VM never idles longer than that on its mint.
+MINT_ATTEMPTS = 3
+MINT_RETRY_S = (1.0, 3.0)
+MINT_RETRY_BUDGET_S = 20.0
+# One mint POST's own timeout: a healthy generate-jitconfig answers in well under a second, and a timeout is
+# ambiguous anyway (the 409 clean-up covers a runner it did register). Every other request keeps REQUEST_TIMEOUT_S.
+MINT_TIMEOUT_S = 8.0
+REQUEST_TIMEOUT_S = 30
+# What is worth another try: no answer at all (a connect or TLS timeout, a connection reset or closed without a
+# response) or a gateway error. Any other answer, a rate limit's included, is GitHub's decision and stands.
+MINT_TRANSIENT_STATUSES = (None, 502, 503, 504)
 # A plugin fleet that stalls (its optional stalled(), providers.py): the scheduler exits with this status, and
 # systemd (Restart=always) starts it again with fresh state. EX_TEMPFAIL: a temporary failure, try again.
 STALL_EXIT_CODE = 75
@@ -1185,15 +1200,17 @@ class GitHub:
         sibling.repo, sibling.unreadable_runs = repository, set()
         return sibling
 
-    def request(self, method, path, body=None, memo=False):
+    def request(self, method, path, body=None, memo=False, deadline=None):
         """`memo`: a GET sent with the last answer's ETag. An unchanged answer is a 304, which GitHub
         does not count against the rate limit, and the remembered body is returned.
         A GET whose answer never fully arrived (no reply, a 5xx, a body cut off mid-way) is tried
-        again after a backoff; any other request may already have taken effect, so it is not."""
-        attempts = self.attempts if method == "GET" else 1
+        again after a backoff; any other request may already have taken effect, so it is not.
+        `deadline` (self.now() seconds): the request is sent once and must be answered by then (the
+        scheduler's mint budget); None waits up to REQUEST_TIMEOUT_S, as every other request does."""
+        attempts = self.attempts if method == "GET" and deadline is None else 1
         for attempt in range(attempts):
             try:
-                return self.send(method, path, body, memo)
+                return self.send(method, path, body, memo, deadline)
             except GithubError as error:
                 if not error.ambiguous or attempt == attempts - 1:
                     raise
@@ -1224,11 +1241,15 @@ class GitHub:
         if self.hold_while_limited and self.limit.holding(self.now()):
             raise GithubError(429, "rate limited: held until the reset", path, reset_at=self.limit.until)
 
-    def send(self, method, path, body, memo):
+    def send(self, method, path, body, memo, deadline=None):
         cached = self.memo.get(path) if memo else None
         for attempt in range(2):
             self.held(path)  # (the token's own mint requests are checked by its opener)
             token = self.token.get()
+            # Measured after the token, which a refresh can take time to get: a deadline counts that time too.
+            timeout = REQUEST_TIMEOUT_S if deadline is None else deadline - self.now()
+            if timeout <= 0:
+                raise GithubError(None, "not sent: its time budget is spent", path)
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
@@ -1245,7 +1266,7 @@ class GitHub:
                 headers=headers,
             )
             try:
-                with self.opener(request, timeout=30) as response:
+                with self.opener(request, timeout=timeout) as response:
                     raw = response.read()
                     seen = getattr(response, "headers", None) or {}
                     if seen.get("x-ratelimit-remaining") is not None:
@@ -1282,11 +1303,12 @@ class GitHub:
         text = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
         self.errors["last"] = {"status": status, "path": path.split("?", 1)[0], "detail": text[:200], "at": self.now()}
 
-    def pages(self, path, key, memo=False, per_page=100):
+    def pages(self, path, key, memo=False, per_page=100, deadline=None):
         joiner = "&" if "?" in path else "?"
         values = []
         for page in range(1, 51):
-            chunk = self.request("GET", f"{path}{joiner}per_page={per_page}&page={page}", memo=memo)[key]
+            chunk = self.request("GET", f"{path}{joiner}per_page={per_page}&page={page}", memo=memo,
+                                 **({} if deadline is None else {"deadline": deadline}))[key]
             values += chunk
             if len(chunk) < per_page:
                 break
@@ -1298,8 +1320,8 @@ class GitHub:
             if self.now() - used > older_than:
                 self.memo.pop(path, None)
 
-    def mint(self, name, kind, extra_labels=()):
-        """A JIT runner config for `name`: (encoded config, runner id)."""
+    def mint(self, name, kind, extra_labels=(), timeout=None):
+        """A JIT runner config for `name`: (encoded config, runner id). `timeout`: seconds the one POST may take."""
         reply = self.request(
             "POST",
             f"/repos/{self.repo}/actions/runners/generate-jitconfig",
@@ -1309,15 +1331,19 @@ class GitHub:
                 "labels": self.classes.labels(kind) + list(extra_labels),
                 "work_folder": self.work_folder,
             },
+            **({} if timeout is None else {"deadline": self.now() + timeout}),
         )
         return reply["encoded_jit_config"], reply["runner"]["id"]
 
-    def runners(self):
-        return self.pages(f"/repos/{self.repo}/actions/runners", "runners")
+    def runners(self, timeout=None):
+        """Every registered runner. `timeout`: seconds the whole listing may take, each page sent once."""
+        deadline = None if timeout is None else self.now() + timeout
+        return self.pages(f"/repos/{self.repo}/actions/runners", "runners", deadline=deadline)
 
-    def delete_runner(self, runner_id):
+    def delete_runner(self, runner_id, timeout=None):
         try:
-            self.request("DELETE", f"/repos/{self.repo}/actions/runners/{runner_id}")
+            self.request("DELETE", f"/repos/{self.repo}/actions/runners/{runner_id}",
+                         **({} if timeout is None else {"deadline": self.now() + timeout}))
         except GithubError as error:
             if error.status != 404:  # already gone is the goal
                 raise
@@ -2009,14 +2035,17 @@ class Scheduler:
             return self
         return self.other_signals.get(repository, self.stray_signals)
 
-    def held(self, kind, repository):
+    def held(self, kind, repository, own_probe=None):
         """Whether `repository`'s VMs of `kind` wait instead of being minted. The primary waits on the class's block
         (any failure, its own mints included), as every VM did before multi-repository serving. Another repository waits on its own
         mint backoff, its own never-online backoff, and the class's block, except a block its mints do not share: the
-        primary's failed mint. Nothing of another repository's holds the primary."""
+        primary's failed mint. Nothing of another repository's holds the primary. `own_probe`: the never-online hold
+        the asking VM's own mint armed (mint_runner), which holds the others but not that VM's retries."""
         if repository == self.cfg.repo:
             return self.blocked(kind)
-        if self.repository_waits(repository) or self.clock() < self.signals(repository).never_online_until[kind]:
+        never_online_until = self.signals(repository).never_online_until[kind]
+        probe_hold = self.clock() < never_online_until and (own_probe is None or never_online_until != own_probe)
+        if self.repository_waits(repository) or probe_hold:
             return True  # its own mint backoff, or its own runners' never-online backoff
         return self.blocked(kind) and self.blocked_until[kind] != self.mint_block.get(kind)
 
@@ -3610,22 +3639,9 @@ class Scheduler:
     async def hand_over(self, vm):
         """Mint a JIT config for a claimed VM and assign it."""
         try:
-            async with self.mint_gate:
-                if self.held(vm.kind, vm.repository or self.cfg.repo) and vm.pending_reason is None:
-                    vm.state, vm.claimed_t, vm.repository = "ready", None, None  # a sibling just failed: wait
-                    return
-                signals = self.signals(vm.repository)
-                if signals is not self and signals.never_online_streak[vm.kind] >= self.cfg.never_online_threshold:
-                    # This runner is another repository's probe: re-arm its backoff as it is minted (create() does
-                    # the class's for the primary), so the next probe waits for this one's outcome.
-                    signals.never_online_until[vm.kind] = self.clock() + signals.never_online_delay[vm.kind]
-                tools_label = self.classes.tools_label_of(vm.kind)
-                mint_args = ([tools_label],) if vm.tools_ready and tools_label else ()
-                # POST /repos/<vm.repository>/actions/runners/generate-jitconfig: the repository claim() chose.
-                jit, vm.runner_id = await self.blocking(
-                    self.client(vm.repository).mint, vm.runner_name, vm.kind, *mint_args)
+            jit = await self.mint_runner(vm)
         except GithubError as error:
-            vm.registration_unknown = error.ambiguous
+            # mint_runner set vm.registration_unknown: whether any attempt's runner may still be registered.
             if vm.repository not in (None, self.cfg.repo):
                 await self.mint_failed_elsewhere(vm, error)
                 return
@@ -3635,6 +3651,8 @@ class Scheduler:
                 **({"repo": self.cfg.repo} if len(self.repositories) > 1 else {}))
             await self.retire(vm, "mint_failed")
             return
+        if jit is None:
+            return  # back to the ready pool, or retired, while it waited to mint again
         self.repository_backoff.pop(vm.repository, None)
         vm.state = "assigning"
         # Before the runner starts: the guest reads the mirror's /repositories.json as it starts the runner.
@@ -3658,6 +3676,137 @@ class Scheduler:
         if vm.pending_reason:
             await self.retire(vm, vm.pending_reason)
         self.kick()
+
+    async def mint_runner(self, vm):
+        """A claimed VM's JIT config, minted for its repository in at most MINT_ATTEMPTS calls, all of it inside
+        MINT_RETRY_BUDGET_S. Returns the config; None when the VM went back to the ready pool (its class or repository
+        became held) or was retired (it went away) before it could try again; raises the last GithubError once the
+        attempts or the budget are spent or an answer is not worth another try. Sets vm.registration_unknown before
+        it raises or retires.
+
+        mint_gate is held for each call alone, never across a wait, so one VM's retries never stall another's mint.
+        Whether the VM is gone or held is checked under the gate just before each call. A POST with no answer or a
+        5xx may have registered the runner. A later attempt GitHub refuses with 409 (the name is in use) then finds
+        that runner by name and deletes it: its JIT config never reached the VM, so it never ran. The next attempt
+        mints it afresh."""
+        deadline = self.clock() + MINT_RETRY_BUDGET_S
+        unknown = False  # an earlier attempt may have registered this runner, and it has not been deleted since
+        failure = None
+        own_probe = None  # the never-online hold this VM's own first attempt armed: it does not stop its retries
+        for attempt in range(1, MINT_ATTEMPTS + 1):
+            stop = None
+            async with self.mint_gate:
+                repository = vm.repository or self.cfg.repo
+                if attempt > 1 and vm.pending_reason is not None:
+                    stop = "gone"
+                elif self.held(vm.kind, repository, own_probe) and vm.pending_reason is None:
+                    if not unknown:
+                        vm.state, vm.claimed_t, vm.repository = "ready", None, None  # a sibling just failed: wait
+                        return None
+                    stop = "held"  # handled below, once the gate is released
+                elif attempt > 1 and self.clock() + MINT_TIMEOUT_S > deadline:
+                    stop = "budget"
+                else:
+                    jit, failure, armed = await self.mint_once(vm, arm_probe=attempt == 1)
+                    own_probe = armed if attempt == 1 else own_probe
+                    if failure is None:
+                        if attempt > 1:
+                            self.counters["mint_recovered"] += 1
+                            log("mint_recovered", vm=vm.id, attempts=attempt)
+                        return jit
+            # The gate is released: the clean-ups and waits below never hold another VM's mint.
+            if stop == "gone":
+                # It went away (its host lost, say) while it minted or waited: stop, as hand_over does once assigned.
+                vm.registration_unknown = unknown
+                await self.retire(vm, vm.pending_reason)
+                return None
+            if stop == "held":
+                # Held after an unanswered attempt: its runner may be registered under this name in this repository.
+                # Remove it before the VM goes back to the pool for any repository; retire the VM if that fails or if
+                # the VM went away meanwhile.
+                deleted = await self.drop_mint_attempt(vm, deadline)
+                if not deleted:
+                    vm.registration_unknown = True  # retire looks it up once more
+                if not deleted or vm.pending_reason is not None:
+                    await self.retire(vm, vm.pending_reason or "mint_failed")
+                    return None
+                vm.state, vm.claimed_t, vm.repository = "ready", None, None
+                return None
+            if stop == "budget":
+                vm.registration_unknown = unknown
+                raise failure
+            now = self.clock()
+            last = attempt == MINT_ATTEMPTS
+            if failure.status == 409 and unknown and not last:
+                # Our own earlier attempt registered the name: remove that never-used runner and mint it again
+                # (the next pass checks the budget, the hold and whether the VM is gone first).
+                if not await self.drop_mint_attempt(vm, deadline, found_by_409=True):
+                    vm.registration_unknown = True
+                    raise failure
+                unknown = False
+                self.counters["mint_retry"] += 1
+                log("mint_retry", vm=vm.id, attempt=attempt, status=failure.status, detail=failure.detail)
+                continue
+            unknown = unknown or failure.ambiguous
+            delay = MINT_RETRY_S[min(attempt, len(MINT_RETRY_S)) - 1]
+            if (last or failure.status not in MINT_TRANSIENT_STATUSES or failure.reset_at is not None
+                    or now + delay + MINT_TIMEOUT_S > deadline):
+                vm.registration_unknown = unknown
+                raise failure
+            if vm.pending_reason is None:
+                self.counters["mint_retry"] += 1
+                log("mint_retry", vm=vm.id, attempt=attempt, status=failure.status, detail=failure.detail)
+                await self.sleep(delay)
+        raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
+
+    async def mint_once(self, vm, arm_probe=True):
+        """One generate-jitconfig call of at most MINT_TIMEOUT_S, made under mint_gate: (JIT config, None, armed) or
+        (None, the GithubError, armed). `armed`: the never-online hold this call set for its repository's probe."""
+        armed = None
+        signals = self.signals(vm.repository)
+        if (arm_probe and signals is not self
+                and signals.never_online_streak[vm.kind] >= self.cfg.never_online_threshold):
+            # This runner is another repository's probe: re-arm its backoff as it is minted (create() does
+            # the class's for the primary), so the next probe waits for this one's outcome.
+            armed = signals.never_online_until[vm.kind] = self.clock() + signals.never_online_delay[vm.kind]
+        tools_label = self.classes.tools_label_of(vm.kind)
+        mint_args = ([tools_label],) if vm.tools_ready and tools_label else ()
+        try:
+            # POST /repos/<vm.repository>/actions/runners/generate-jitconfig: the repository claim() chose.
+            jit, vm.runner_id = await self.blocking(
+                functools.partial(self.client(vm.repository).mint, timeout=MINT_TIMEOUT_S),
+                vm.runner_name, vm.kind, *mint_args)
+        except GithubError as error:
+            return None, error, armed
+        return jit, None, armed
+
+    async def drop_mint_attempt(self, vm, deadline, found_by_409=False):
+        """Delete the runner an earlier, unanswered mint may have registered under vm.runner_name in its repository,
+        within what is left of the mint budget (`deadline`, on self.clock()). True when it is gone. Not finding it is
+        True too, unless a 409 just said the name is in use (`found_by_409`): a listing that lags proves nothing."""
+        client = self.client(vm.repository)
+        match = None
+        try:
+            left = deadline - self.clock()
+            if left <= 0:
+                raise GithubError(None, "not sent: the mint budget is spent")
+            match = next((r for r in await self.blocking(functools.partial(client.runners, timeout=left))
+                          if r["name"] == vm.runner_name), None)
+            if match is None and found_by_409:
+                raise KeyError(f"{vm.runner_name} not listed although GitHub said its name is in use")
+            if match is not None:
+                left = deadline - self.clock()
+                if left <= 0:
+                    raise GithubError(None, "not sent: the mint budget is spent")
+                # A 404 counts as gone.
+                await self.blocking(functools.partial(client.delete_runner, timeout=left), match["id"])
+                self.counters["registrations_deleted"] += 1
+        except (GithubError, KeyError, TypeError, ValueError) as error:
+            self.counters["registration_delete_failed"] += 1
+            log("mint_cleanup_failed", vm=vm.id, status=getattr(error, "status", None), detail=str(error)[:200])
+            return False
+        log("mint_cleanup", vm=vm.id, runner_id=match and match["id"])
+        return True
 
     async def mint_failed_elsewhere(self, vm, error):
         """A mint for a repository other than the primary failed (the App is not installed there, say). That
@@ -4154,6 +4303,9 @@ class Scheduler:
                     await self.sleep(self.cfg.destroy_retry_s)
         self.adoption_pending = False
         for vm in rows:
+            if vm.state == "minting" and vm.runner_id is None:
+                # Stopped mid-mint (between retries, say): an unanswered attempt may have registered its runner.
+                vm.registration_unknown = True
             # A row written before providers existed has no `provider`: it is the local pool's.
             if vm.id not in listed.get(vm.provider, ()):
                 self.spawn(self.drop_registration(vm))  # lost while we were away, or its provider is gone

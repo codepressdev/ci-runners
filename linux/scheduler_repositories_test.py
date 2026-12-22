@@ -5,6 +5,7 @@ the requests GitHub would get. fcd, the host and the clock are scheduler_test's 
 """
 
 import contextlib
+import http.client
 import io
 import json
 from pathlib import Path
@@ -43,6 +44,7 @@ class FakeNetwork:
         self.heads = {}  # (repository, run id) -> head repository full_name (default: the repository itself)
         self.registered = {}  # repository -> listed runners
         self.refuse_mint = {}  # repository -> HTTP status its mints get
+        self.mint_answers = {}  # repository -> statuses its next mints get, one each (None: no answer), then refuse_mint's
         self.down = set()  # repositories every request about fails for (404: the App is not installed there)
         self.queued_runs = {}  # repository -> [(run, [workflow_job])]: its queued runs and their jobs
         self.job_lookup_fails = set()  # repositories whose single-job lookups get a 500 (their listings still work)
@@ -56,6 +58,11 @@ class FakeNetwork:
         if repository in self.down:
             raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b"{}"))
         if rest == "runners/generate-jitconfig":
+            if self.mint_answers.get(repository):
+                status = self.mint_answers[repository].pop(0)
+                if status is None:
+                    raise http.client.RemoteDisconnected("Remote end closed connection without response")
+                raise urllib.error.HTTPError(request.full_url, status, "Unavailable", {}, io.BytesIO(b"{}"))
             if repository in self.refuse_mint:
                 raise urllib.error.HTTPError(request.full_url, self.refuse_mint[repository], "Not Found", {}, io.BytesIO(b"{}"))
             self.minted += 1
@@ -304,6 +311,53 @@ class TwoRepositoriesTests(RepositoriesCase):
         self.clock.advance(self.sched.cfg.backoff_max_s)
         await self.settle()
         self.assertEqual(sorted(v.repository for v in self.sched.vms), sorted([REPO, TEMPLATE]))
+
+    async def test_a_transient_mint_failure_for_app_template_is_tried_again(self):
+        # The same bounded retry as the primary's, before mint_failed_elsewhere's own backoff.
+        self.network.mint_answers[TEMPLATE] = [503, None]
+        events = await self.logged(self.run_template_job())
+        self.assertEqual(len(self.mints()), 3)
+        [vm] = self.sched.vms
+        self.assertEqual((vm.state, vm.repository), ("assigned", TEMPLATE))
+        self.assertEqual([e["event"] for e in events if e["event"].startswith("mint_")],
+                         ["mint_retry", "mint_retry", "mint_recovered"])
+        self.assertNotIn(TEMPLATE, self.sched.repository_backoff)
+
+    async def test_app_template_mints_that_keep_failing_take_its_own_backoff_after_three_attempts(self):
+        self.network.mint_answers[TEMPLATE] = [502, 502, 502, 502]
+        events = await self.logged(self.run_template_job())
+        self.assertEqual(len(self.mints()), 3)
+        self.assertEqual(self.network.mint_answers[TEMPLATE], [502])  # no 4th attempt
+        [failed] = [e for e in events if e["event"] == "mint_failed"]
+        self.assertEqual((failed["repo"], failed["status"]), (TEMPLATE, 502))
+        self.assertIn(TEMPLATE, self.sched.repository_backoff)
+        self.assertFalse(self.sched.blocked("small"))  # the primary's class is not held
+        self.assertEqual(self.sched.counters["failed_mint_repository"], 1)
+
+    async def test_an_app_template_probe_is_retried_despite_the_hold_its_own_mint_armed(self):
+        # A never-online probe arms its repository's hold as it mints; that hold stops the others, not its own retry.
+        signals = self.sched.signals(TEMPLATE)
+        signals.never_online_streak["small"] = self.sched.cfg.never_online_threshold
+        signals.never_online_delay["small"] = 300
+        self.network.mint_answers[TEMPLATE] = [503]
+        await self.logged(self.run_template_job())
+        self.assertEqual(len(self.mints()), 2)
+        [vm] = self.sched.vms
+        self.assertEqual((vm.state, vm.repository), ("assigned", TEMPLATE))
+        self.assertGreater(signals.never_online_until["small"], self.clock())  # still holds the next probe
+
+    async def run_template_job(self):
+        self.send(1, "queued", repository=TEMPLATE, run_id=70)
+        await self.settle()
+
+    async def test_a_rate_limited_mint_is_not_tried_again_and_the_hold_applies(self):
+        self.network.mint_answers[REPO] = [429, 429]
+        self.send(1, "queued")
+        await self.logged(self.settle(passes=4))
+        self.assertEqual(len(self.mints()), 1)
+        self.assertIsNotNone(self.sched.github.limit.until)  # GitHub.send noted the rate-limit hold
+        self.assertGreater(self.sched.github.limit.until, self.sched.github.now())
+        self.assertEqual(self.sched.counters["failed_mint"], 1)
 
     async def test_a_failed_codepress_mint_does_not_hold_back_app_template(self):
         # A refused mint for the primary blocks the class exactly as before multi-repository serving (/status.json's blocked_until, which

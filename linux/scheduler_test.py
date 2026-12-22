@@ -136,6 +136,7 @@ class FakeGithub:
         self.minted, self.deleted, self.registered = [], [], []
         self.extra_labels = {}  # runner name -> the labels minted beside its class's
         self.mint_errors = []
+        self.mint_timeouts = []  # each mint call's timeout, as the scheduler asked for it
         self.active, self.jobs = [], {}
         self.run_repo = {}
         self.run_calls = []
@@ -152,7 +153,8 @@ class FakeGithub:
         self.rate_remaining = None
         self.fork_prs, self.fork_errors, self.fork_reads = False, [], 0  # the repo's fork-PR workflow setting
 
-    def mint(self, name, kind, extra_labels=None):
+    def mint(self, name, kind, extra_labels=None, timeout=None):
+        self.mint_timeouts.append(timeout)
         if self.mint_errors:
             raise self.mint_errors.pop(0)
         self.minted.append((name, kind))
@@ -160,13 +162,13 @@ class FakeGithub:
             self.extra_labels[name] = list(extra_labels)  # a class's tools label (ci_classes.py)
         return "jit-" + name, 100 + len(self.minted)
 
-    def delete_runner(self, runner_id):
+    def delete_runner(self, runner_id, timeout=None):
         if self.delete_errors:
             raise self.delete_errors.pop(0)
         self.events.append(("delete_runner", runner_id))
         self.deleted.append(runner_id)
 
-    def runners(self):
+    def runners(self, timeout=None):
         """The registered list plus every runner minted so far, online unless the test says not."""
         self.listed_runners += 1
         minted = [
@@ -1207,9 +1209,436 @@ class JobLifecycleTests(SchedulerCase):
         self.assertEqual(len(self.fcd.ops("assign")), 40)
 
 
+class MintRetryTests(SchedulerCase):
+    """A runner mint that fails on a transient network error is tried again (at most MINT_ATTEMPTS calls,
+    backing off without holding mint_gate) before the booted VM is thrown away."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.sleeps = []
+        self.during_sleep = None  # a test's hook, run inside each backoff
+
+        async def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.clock.advance(seconds)
+            if self.during_sleep is not None:
+                await self.during_sleep()
+            await asyncio.sleep(0)
+
+        self.sched.sleep = sleep
+        self.mint_calls = 0
+        mint = self.gh.mint
+
+        def counted(*args, **kwargs):
+            self.mint_calls += 1
+            return mint(*args, **kwargs)
+
+        self.gh.mint = counted
+
+    async def run_logged(self, passes=4):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            await self.settle(passes)
+        return [json.loads(line) for line in err.getvalue().splitlines() if line.startswith("{")]
+
+    @staticmethod
+    def named(events, *names):
+        return [event for event in events if event["event"] in names]
+
+    async def test_a_transient_failure_then_success_assigns_the_vm_after_two_mints(self):
+        self.gh.mint_errors = [GithubError(None, "URLError(TimeoutError('_ssl.c:984: The handshake operation timed out'))")]
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        vm = self.only_vm()
+        self.assertEqual(vm.state, "assigned")
+        self.assertEqual(self.mint_calls, 2)
+        self.assertEqual(self.fcd.ops("destroy"), [])
+        self.assertEqual(self.sleeps, [scheduler.MINT_RETRY_S[0]])
+        retry, recovered = self.named(events, "mint_retry", "mint_recovered")
+        self.assertEqual((retry["event"], retry["vm"], retry["attempt"], retry["status"]), ("mint_retry", vm.id, 1, None))
+        self.assertIn("handshake", retry["detail"])
+        self.assertEqual(recovered, {"event": "mint_recovered", "vm": vm.id, "attempts": 2})
+        self.assertEqual(self.named(events, "mint_failed"), [])
+        counters = self.sched.status()["counters"]
+        self.assertEqual((counters["mint_retry"], counters["mint_recovered"], counters.get("failed_mint", 0)), (1, 1, 0))
+        self.assertFalse(self.sched.blocked("small"))
+
+    async def test_a_409_after_an_unanswered_mint_deletes_that_runner_and_mints_again(self):
+        answers = []
+
+        def mint(name, kind, extra_labels=None, timeout=None):
+            self.mint_calls += 1
+            if self.mint_calls == 1:  # GitHub registered it, but the answer never arrived
+                self.gh.registered.append({"id": 77, "name": name})
+                answers.append(None)
+                raise GithubError(None, "RemoteDisconnected('Remote end closed connection without response')")
+            if any(r["name"] == name for r in self.gh.registered if r["id"] not in self.gh.deleted):
+                answers.append(409)
+                raise GithubError(409, "Already exists - A runner with the name already exists.")
+            answers.append(201)
+            self.gh.minted.append((name, kind))
+            return "jit-" + name, 501
+
+        self.gh.mint = mint
+        self.gh.registered.append({"id": 66, "name": "fc-ci-someone-else"})
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        vm = self.only_vm()
+        self.assertEqual((vm.state, vm.runner_id), ("assigned", 501))
+        self.assertEqual(answers, [None, 409, 201])
+        self.assertEqual(self.gh.deleted, [77])  # the same-named runner, nobody else's
+        self.assertEqual([e["status"] for e in self.named(events, "mint_retry")], [None, 409])
+        self.assertEqual(self.named(events, "mint_recovered")[0]["attempts"], 3)
+        self.assertEqual(self.sleeps, [scheduler.MINT_RETRY_S[0]])  # the clean-up is not a backoff
+
+    async def test_a_failed_clean_up_after_a_409_retires_the_vm_with_its_registration_unknown(self):
+        self.gh.mint_errors = [GithubError(None, "timed out"), GithubError(409, "Already exists")]
+        listings = []
+
+        def runners(timeout=None):
+            listings.append(1)
+            raise GithubError(None, "timed out")
+
+        self.gh.runners = runners
+        retired = []
+        retire = self.sched.retire
+
+        async def watch(vm, reason):
+            retired.append((reason, vm.registration_unknown))
+            await retire(vm, reason)
+
+        self.sched.retire = watch
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        self.assertEqual(self.mint_calls, 2)
+        self.assertEqual(retired, [("mint_failed", True)])
+        self.assertEqual(len(listings), 2)  # the clean-up's, then retire's own look for the registration
+        [failed] = self.named(events, "mint_failed")
+        self.assertEqual(failed["status"], 409)
+        self.assertEqual(self.sched.counters["failed_mint"], 1)
+
+    async def test_three_transient_failures_retire_the_vm_as_before_and_make_no_fourth_attempt(self):
+        self.gh.mint_errors = [GithubError(502, "bad gateway"), GithubError(None, "timed out"),
+                               GithubError(504, "gateway timeout"), GithubError(503, "unused")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        self.assertEqual(self.mint_calls, 3)
+        self.assertEqual(len(self.gh.mint_errors), 1)  # no 4th attempt
+        self.assertEqual(self.sched.vms, [])
+        self.assertEqual(len(self.fcd.ops("destroy")), 1)
+        self.assertEqual(self.gh.deleted, [77])  # the last attempt was unanswered: retire looked the name up
+        self.assertEqual(self.sched.counters["failed_mint"], 1)  # fail(kind, "mint"), once
+        self.assertTrue(self.sched.blocked("small"))
+        self.assertEqual(self.sched.mint_block["small"], self.sched.blocked_until["small"])
+        self.assertEqual([e["attempt"] for e in self.named(events, "mint_retry")], [1, 2])
+        [failed] = self.named(events, "mint_failed")
+        self.assertEqual((failed["status"], failed["detail"]), (504, "gateway timeout"))
+        self.assertEqual([e["reason"] for e in self.named(events, "vm_gone")], ["mint_failed"])
+        self.assertEqual(self.sleeps, list(scheduler.MINT_RETRY_S))
+        self.assertLess(sum(self.sleeps), scheduler.MINT_RETRY_BUDGET_S)
+
+    async def test_a_refusal_other_than_409_is_not_tried_again(self):
+        for status in (422, 404, 409, 500):  # a 409 with no unanswered attempt before it is GitHub's answer too
+            with self.subTest(status=status):
+                await self.asyncSetUp()
+                self.gh.mint_errors = [GithubError(status, "no")]
+                self.deliver(1, "queued")
+                events = await self.run_logged()
+                self.assertEqual(self.mint_calls, 1)
+                self.assertEqual(self.sched.vms, [])
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(self.named(events, "mint_retry"), [])
+                self.assertEqual(self.sched.counters["failed_mint"], 1)
+
+    async def test_a_rate_limit_answer_is_not_tried_again(self):
+        for status in (403, 429):
+            with self.subTest(status=status):
+                await self.asyncSetUp()
+                self.gh.mint_errors = [GithubError(status, "rate limit", reset_at=self.clock() + 60)]
+                self.deliver(1, "queued")
+                await self.run_logged()
+                self.assertEqual((self.mint_calls, self.sleeps), (1, []))
+                self.assertEqual(self.sched.vms, [])
+                self.assertTrue(self.sched.blocked("small"))
+
+    async def test_the_gate_is_free_while_a_vm_backs_off_and_another_vm_mints_meanwhile(self):
+        self.sched = sched = self.make(mint_concurrency=1)
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        seen = []
+
+        async def sleep(seconds):
+            seen.append(sched.mint_gate.locked())
+            for _ in range(50):  # let the other VM's hand-over run while this one waits
+                if len(self.gh.minted) == 1:
+                    break
+                await asyncio.sleep(0)
+            seen.append([name for name, _ in self.gh.minted])
+
+        sched.sleep = sleep
+        for job_id in (1, 2):
+            sched.on_webhook("workflow_job", payload(job_id, "queued"))
+        await self.settle()
+        first_retrying = seen[1]
+        self.assertFalse(seen[0])  # mint_gate (one slot) is not held during the backoff
+        self.assertEqual(len(first_retrying), 1)  # the second VM minted before the first's backoff ended
+        self.assertEqual(sorted(vm.state for vm in sched.vms), ["assigned", "assigned"])
+
+    async def test_when_every_attempt_times_out_the_whole_mint_stays_inside_the_budget(self):
+        started = []
+
+        def timed_out(*_args, timeout=None, **_kwargs):
+            started.append(self.clock())
+            self.mint_calls += 1
+            self.gh.mint_timeouts.append(timeout)
+            self.clock.advance(timeout)  # the POST hangs until its own timeout
+            raise GithubError(None, "URLError(TimeoutError('_ssl.c:984: The handshake operation timed out'))")
+
+        self.gh.mint = timed_out
+        self.deliver(1, "queued")
+        retired = []
+        retire = self.sched.retire
+
+        async def watch(vm, reason):
+            retired.append((reason, self.clock()))
+            await retire(vm, reason)
+
+        self.sched.retire = watch
+        await self.run_logged()
+        # 8 s, a 1 s wait, 8 s: a third attempt (3 s wait + 8 s) would end past MINT_RETRY_BUDGET_S, so it never starts.
+        self.assertEqual(self.mint_calls, 2)
+        self.assertEqual(self.gh.mint_timeouts, [scheduler.MINT_TIMEOUT_S] * 2)
+        self.assertEqual(self.sleeps, [scheduler.MINT_RETRY_S[0]])
+        [(reason, retired_at)] = retired
+        self.assertEqual(reason, "mint_failed")
+        self.assertLessEqual(retired_at - started[0], scheduler.MINT_RETRY_BUDGET_S)
+        self.assertEqual(retired_at - started[0], 2 * scheduler.MINT_TIMEOUT_S + scheduler.MINT_RETRY_S[0])
+
+    async def test_each_mint_call_asks_for_the_short_mint_timeout(self):
+        self.gh.mint_errors = [GithubError(503, "unavailable"), GithubError(None, "reset")]
+        self.deliver(1, "queued")
+        await self.run_logged()
+        self.assertEqual(self.only_vm().state, "assigned")
+        self.assertEqual(self.gh.mint_timeouts, [scheduler.MINT_TIMEOUT_S] * 3)
+        self.assertEqual(self.sleeps, list(scheduler.MINT_RETRY_S))
+
+    async def test_the_whole_retry_fits_the_budget(self):
+        self.assertEqual(len(scheduler.MINT_RETRY_S), scheduler.MINT_ATTEMPTS - 1)
+        self.assertLessEqual(scheduler.MINT_RETRY_BUDGET_S, 20)
+        # Fast failures: all three attempts fit. Timeouts: the budget stops them (test above).
+        self.assertLessEqual(sum(scheduler.MINT_RETRY_S) + scheduler.MINT_TIMEOUT_S, scheduler.MINT_RETRY_BUDGET_S)
+
+    async def test_a_vm_that_goes_away_during_the_409_clean_up_is_not_minted_again(self):
+        self.gh.mint_errors = [GithubError(None, "timed out"), GithubError(409, "Already exists")]
+        name = "fc-ci-" + f"{1:032x}"
+        self.gh.registered = [{"id": 77, "name": name}]
+        runners = self.gh.runners
+
+        def runners_while_the_host_goes(timeout=None):
+            [vm] = self.sched.vms
+            self.sched.vm_done(vm, "host_lost")  # what remote_vm_gone does for a VM that is minting
+            return runners(timeout)
+
+        self.gh.runners = runners_while_the_host_goes
+        self.deliver(1, "queued")
+        events = await self.run_logged(passes=1)
+        events += await self.run_logged(passes=1)
+        self.assertEqual(self.mint_calls, 2)  # no third POST for a VM that is gone
+        self.assertIn(77, self.gh.deleted)
+        self.assertEqual([e["reason"] for e in self.named(events, "vm_gone")], ["host_lost"])
+
+    async def test_a_409_whose_runner_is_not_listed_retires_the_vm_with_its_registration_unknown(self):
+        self.gh.mint_errors = [GithubError(None, "timed out"), GithubError(409, "Already exists")]
+        listed = []
+        runners = self.gh.runners
+
+        def lagging(timeout=None):
+            listed.append(timeout)
+            return [] if len(listed) == 1 else runners()  # the clean-up's listing lags; retire's sees it
+
+        self.gh.runners = lagging
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+        retired = []
+        retire = self.sched.retire
+
+        async def watch(vm, reason):
+            retired.append((reason, vm.registration_unknown))
+            await retire(vm, reason)
+
+        self.sched.retire = watch
+        self.deliver(1, "queued")
+        await self.run_logged()
+        self.assertEqual(self.mint_calls, 2)
+        self.assertEqual(retired[0], ("mint_failed", True))
+        self.assertIn(77, self.gh.deleted)  # retire looked again and found it
+        self.assertIsNotNone(listed[0])  # the clean-up's listing ran on what was left of the budget
+        self.assertLessEqual(listed[0], scheduler.MINT_RETRY_BUDGET_S)
+
+    async def test_a_vm_that_goes_away_during_the_backoff_stops_the_retries(self):
+        self.gh.mint_errors = [GithubError(503, "unavailable")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+
+        async def cancel():
+            [vm] = self.sched.vms
+            self.sched.jobs[1].status = "completed"  # no VM is planned for the job again
+            self.sched.vm_done(vm, "host_lost")
+
+        self.during_sleep = cancel
+        retired = []
+        retire = self.sched.retire
+
+        async def watch(vm, reason):
+            retired.append((reason, vm.registration_unknown))
+            await retire(vm, reason)
+
+        self.sched.retire = watch
+        self.deliver(1, "queued")
+        await self.run_logged()
+        self.assertEqual(self.mint_calls, 1)
+        self.assertEqual(retired, [("host_lost", True)])
+        self.assertEqual(self.gh.deleted, [77])  # the unanswered attempt's runner is still looked for
+        self.assertEqual(self.sched.counters["failed_mint"], 0)
+        self.assertEqual(self.sched.vms, [])
+
+    async def test_a_vm_that_goes_away_while_the_mint_fails_is_not_tried_again(self):
+        def mint(name, kind, extra_labels=None, timeout=None):
+            self.mint_calls += 1
+            [vm] = self.sched.vms
+            self.sched.jobs[1].status = "completed"  # no VM is planned for the job again
+            self.sched.vm_done(vm, "host_lost")  # the host is lost while the request is out
+            raise GithubError(None, "timed out")
+
+        self.gh.mint = mint
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        self.assertEqual((self.mint_calls, self.sleeps), (1, []))
+        self.assertEqual(self.named(events, "mint_retry"), [])
+        self.assertEqual([e["reason"] for e in self.named(events, "vm_gone")], ["host_lost"])
+        self.assertEqual(self.sched.vms, [])
+
+    async def test_a_vm_that_goes_away_during_the_held_clean_up_is_retired_not_made_ready(self):
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+        runners = self.gh.runners
+
+        async def hold():
+            self.sched.blocked_until["small"] = self.clock() + 600
+
+        def runners_while_the_host_goes(timeout=None):
+            [vm] = self.sched.vms
+            self.sched.vm_done(vm, "host_lost")
+            return runners(timeout)
+
+        self.during_sleep = hold
+        self.gh.runners = runners_while_the_host_goes
+        self.deliver(1, "queued")
+        events = await self.run_logged()
+        self.assertEqual(self.mint_calls, 1)
+        self.assertEqual(self.sched.vms, [])  # retired, never back in the pool
+        self.assertEqual([e["reason"] for e in self.named(events, "vm_gone")], ["host_lost"])
+
+    async def test_a_restart_between_attempts_looks_up_the_runner_an_unanswered_attempt_may_have_registered(self):
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        name = "fc-ci-" + f"{1:032x}"
+        self.gh.registered = [{"id": 77, "name": name}]
+        saved = []
+
+        async def restart():
+            if not saved:
+                self.sched.state_path = self.tmp / "state.json"
+                self.sched.save()  # the state a stop during the backoff leaves behind: the VM still minting
+                shutil.copy(self.sched.state_path, self.tmp / "stopped.json")
+                saved.append(True)
+
+        self.during_sleep = restart
+        self.deliver(1, "queued")
+        await self.run_logged()  # this scheduler then carries on; its retry succeeds, so it looks nothing up
+        self.assertEqual(saved, [True])
+        self.assertNotIn(77, self.gh.deleted)
+        later = self.make()  # a scheduler started on the saved state
+        later.state_path = self.tmp / "stopped.json"
+        await later.adopt()
+        for _ in range(3):
+            await later.idle()
+        self.assertIn(77, self.gh.deleted)
+
+    async def test_a_restart_that_finds_a_minting_vm_gone_still_looks_up_its_runner(self):
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+        saved = []
+
+        async def stop():
+            if not saved:
+                self.sched.state_path = self.tmp / "state.json"
+                self.sched.save()
+                shutil.copy(self.sched.state_path, self.tmp / "stopped.json")
+                saved.append(True)
+
+        self.during_sleep = stop
+        self.deliver(1, "queued")
+        await self.run_logged()
+        self.assertNotIn(77, self.gh.deleted)
+        self.fcd.vms.clear()  # fcd lost the VM while the scheduler was away
+        later = self.make()
+        later.state_path = self.tmp / "stopped.json"
+        await later.adopt()
+        for _ in range(3):
+            await later.idle()
+        self.assertIn(77, self.gh.deleted)
+
+    async def test_a_failed_held_clean_up_flags_the_registration_even_if_the_vm_went_away_meanwhile(self):
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+        runners = self.gh.runners
+        tries = []
+
+        async def hold():
+            self.sched.blocked_until["small"] = self.clock() + 600
+
+        def runners_fail_while_the_host_goes(timeout=None):
+            tries.append(timeout)
+            if len(tries) == 1:
+                [vm] = self.sched.vms
+                self.sched.vm_done(vm, "host_lost")
+                raise GithubError(None, "timed out")
+            return runners(timeout)
+
+        self.during_sleep = hold
+        self.gh.runners = runners_fail_while_the_host_goes
+        retired = []
+        retire = self.sched.retire
+
+        async def watch(vm, reason):
+            retired.append((reason, vm.registration_unknown))
+            await retire(vm, reason)
+
+        self.sched.retire = watch
+        self.deliver(1, "queued")
+        await self.run_logged()
+        self.assertEqual(retired[0], ("host_lost", True))
+        self.assertIn(77, self.gh.deleted)  # retire's own lookup found it
+
+    async def test_a_hold_that_begins_during_the_backoff_sends_the_vm_back_to_ready_without_minting(self):
+        self.gh.mint_errors = [GithubError(None, "timed out")]
+        self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
+
+        async def hold():
+            self.sched.blocked_until["small"] = self.clock() + 600  # a sibling VM's failure holds the class
+
+        self.during_sleep = hold
+        self.deliver(1, "queued")
+        await self.run_logged()
+        vm = self.only_vm()
+        self.assertEqual((vm.state, vm.repository, vm.claimed_t), ("ready", None, None))
+        self.assertEqual(self.mint_calls, 1)  # never minted after the hold began
+        self.assertEqual(self.gh.deleted, [77])  # the unanswered attempt's runner went first
+        self.assertEqual(self.fcd.ops("destroy"), [])
+
+
 class FailureTests(SchedulerCase):
     async def test_a_jit_mint_failure_destroys_the_vm_and_retries_on_a_new_one(self):
-        self.gh.mint_errors = [GithubError(None, "timed out")]  # may have registered
+        # may have registered; every attempt times out
+        self.gh.mint_errors = [GithubError(None, "timed out")] * scheduler.MINT_ATTEMPTS
         self.deliver(1, "queued")
         await self.settle()
         [failed] = [f["vm"] for f in self.fcd.ops("destroy")]
@@ -1238,7 +1667,7 @@ class FailureTests(SchedulerCase):
         self.assertEqual(self.sched.status()["admission"]["failure_streak"]["small"], {"count": 0, "since": None})
 
     async def test_a_failure_streak_outlives_a_ready_vm_and_keeps_when_it_began(self):
-        self.gh.mint_errors = [GithubError(502, "bad gateway"), GithubError(502, "bad gateway")]
+        self.gh.mint_errors = [GithubError(502, "bad gateway")] * (2 * scheduler.MINT_ATTEMPTS)  # two VMs fail
         self.deliver(1, "queued")
         await self.settle()
         first = self.clock()
@@ -1247,7 +1676,7 @@ class FailureTests(SchedulerCase):
         self.assertEqual(self.sched.status()["admission"]["failure_streak"]["small"], {"count": 2, "since": first})
 
     async def test_a_failure_long_after_the_last_one_starts_a_new_run(self):
-        self.gh.mint_errors = [GithubError(502, "bad gateway")]
+        self.gh.mint_errors = [GithubError(502, "bad gateway")] * scheduler.MINT_ATTEMPTS
         self.deliver(1, "queued")
         await self.settle()
         first = self.clock()
@@ -1268,7 +1697,7 @@ class FailureTests(SchedulerCase):
         self.assertEqual(self.sched.status()["admission"]["failure_streak"]["small"], {"count": 2, "since": second})
 
     async def test_an_ambiguous_mint_failure_removes_a_registration_that_did_happen(self):
-        self.gh.mint_errors = [GithubError(502, "bad gateway")]
+        self.gh.mint_errors = [GithubError(502, "bad gateway")] * scheduler.MINT_ATTEMPTS
         self.gh.registered = [{"id": 77, "name": "fc-ci-" + f"{1:032x}"}]
         self.deliver(1, "queued")
         await self.settle()
@@ -4547,6 +4976,66 @@ class Gzipped(FakeResponse):
 
 
 class GitHubClientTests(unittest.TestCase):
+    def test_the_mint_post_gets_its_own_short_timeout_and_every_other_request_the_default(self):
+        timeouts = []
+
+        def opener(request, timeout):
+            timeouts.append((request.get_method(), request.full_url.rsplit("/", 1)[1], timeout))
+            if request.get_method() == "POST":
+                return FakeResponse({"encoded_jit_config": "JIT", "runner": {"id": 5}})
+            return FakeResponse({"runners": []} if "runners?" in request.full_url else None)
+
+        github = scheduler.GitHub(config("/nowhere"), opener=opener, now=lambda: 1000.0, sleep=lambda _s: None)
+        github.token = types.SimpleNamespace(get=lambda: "token", expires_at=float("inf"))
+        github.mint("fc-ci-x", "small", timeout=scheduler.MINT_TIMEOUT_S)
+        github.mint("fc-ci-y", "small")
+        github.runners()
+        github.delete_runner(5)
+        github.runners(timeout=3.5)
+        self.assertEqual([t for _m, _p, t in timeouts],
+                         [scheduler.MINT_TIMEOUT_S, scheduler.REQUEST_TIMEOUT_S, scheduler.REQUEST_TIMEOUT_S,
+                          scheduler.REQUEST_TIMEOUT_S, 3.5])
+
+    def test_a_slow_token_refresh_counts_against_the_mints_deadline(self):
+        sent, clock = [], [1000.0]
+
+        def opener(request, timeout):
+            sent.append(timeout)
+            return FakeResponse({"encoded_jit_config": "JIT", "runner": {"id": 5}})
+
+        def slow_token():
+            clock[0] += 6.0  # the installation token is refreshed first, slowly
+            return "token"
+
+        github = scheduler.GitHub(config("/nowhere"), opener=opener, now=lambda: clock[0], sleep=lambda _s: None)
+        github.token = types.SimpleNamespace(get=slow_token, expires_at=float("inf"))
+        github.mint("fc-ci-x", "small", timeout=scheduler.MINT_TIMEOUT_S)
+        self.assertEqual(sent, [scheduler.MINT_TIMEOUT_S - 6.0])  # what is left after the refresh
+        with self.assertRaises(GithubError) as caught:
+            github.mint("fc-ci-y", "small", timeout=5.0)  # the refresh alone spends it: nothing is sent
+        self.assertIsNone(caught.exception.status)
+        self.assertEqual(len(sent), 1)
+
+    def test_a_request_whose_budget_is_spent_is_not_sent_and_a_budgeted_get_is_not_retried(self):
+        sent = []
+        clock = [1000.0]
+
+        def opener(request, timeout):
+            sent.append(timeout)
+            clock[0] += timeout
+            raise TimeoutError("timed out")
+
+        github = scheduler.GitHub(config("/nowhere", github_attempts=4), opener=opener, now=lambda: clock[0],
+                                  sleep=lambda _s: None)
+        github.token = types.SimpleNamespace(get=lambda: "token", expires_at=float("inf"))
+        with self.assertRaises(GithubError) as caught:
+            github.runners(timeout=2.0)
+        self.assertIsNone(caught.exception.status)
+        self.assertEqual(sent, [2.0])  # one try, inside the budget
+        with self.assertRaises(GithubError):
+            github.request("GET", "/x", deadline=clock[0] - 1)
+        self.assertEqual(sent, [2.0])  # nothing sent past its deadline
+
     def client(self, answers, **cfg):
         sent, self.sleeps = [], []
 
