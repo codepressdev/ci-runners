@@ -4,6 +4,7 @@
 import asyncio
 import collections
 import contextlib
+import ctypes
 import dataclasses
 import errno
 import grp
@@ -18,6 +19,7 @@ import shlex
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -559,6 +561,103 @@ class UnassignedTest(DaemonCase):
         self.assertTrue(vm.idle_timer.cancelled())
 
 
+def cached_marker_problem(path, expected):
+    # Probe the kernel independently of fcd. lstat alone can succeed even
+    # when openat2 refuses a cached walk (including a same-device bind mount).
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    resolve = 0x01 | 0x04 | 0x20  # NO_XDEV | NO_SYMLINKS | CACHED
+    how = (ctypes.c_uint64 * 3)(os.O_PATH | os.O_CLOEXEC, 0, resolve)
+    fd = syscall(437, -100, os.fsencode(path), how, ctypes.sizeof(how))
+    if fd < 0:
+        return "openat2 " + errno.errorcode.get(ctypes.get_errno(), "unknown errno")
+    try:
+        statx = {"x86_64": 332, "aarch64": 291}[os.uname().machine]
+        data = ctypes.create_string_buffer(256)
+        mask = 0x18f  # TYPE | MODE | NLINK | UID | CTIME | INO
+        if syscall(statx, fd, b"", 0x1000 | 0x4000, mask, data):  # EMPTY_PATH | DONT_SYNC
+            return "statx " + errno.errorcode.get(ctypes.get_errno(), "unknown errno")
+        missing = mask & ~struct.unpack_from("=I", data)[0]
+        if missing:
+            return f"statx missing={missing:#x}"
+        device = os.makedev(*struct.unpack_from("=II", data, 136))
+        ino, = struct.unpack_from("=Q", data, 32)
+        sec, ns = struct.unpack_from("=qI", data, 96)
+        if (device, ino, sec * 10**9 + ns) != (expected.st_dev, expected.st_ino, expected.st_ctime_ns):
+            return "statx identity changed"
+        mode, = struct.unpack_from("=H", data, 28)
+        nlink, uid = struct.unpack_from("=II", data, 16)
+        if (mode, nlink, uid) != (expected.st_mode, expected.st_nlink, expected.st_uid):
+            return "statx permissions or link count changed"
+    finally:
+        os.close(fd)
+    return None
+
+
+def linux_marker_fixture(modules=(unittest, dataclasses, json), probe=cached_marker_problem):
+    # Only borrow metadata of already loaded modules. Choose once, before
+    # assignment, so a daemon failure can never trigger a retry or a skip.
+    failures = []
+    trusted = False
+    for module in modules:
+        marker = Path(getattr(module, "__file__", None) or "")
+        if not marker.is_absolute() or marker.suffix != ".py":
+            failures.append(f"{module.__name__} no source path")
+            continue
+        parents = list(reversed(marker.parents))
+        metadata = {}
+        try:
+            for path in [*parents, marker]:
+                metadata[path] = path.lstat()
+        except OSError as exc:
+            stage = "leaf" if path == marker else f"parent[{parents.index(path)}]"
+            failures.append(f"{module.__name__} {stage} lstat {errno.errorcode.get(exc.errno, 'unknown errno')}")
+            continue
+        info = metadata[marker]
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and all(stat.S_ISDIR(metadata[p].st_mode) for p in parents)
+                and all(m.st_dev == info.st_dev and m.st_uid == 0 and not m.st_mode & 0o022
+                        for m in metadata.values())):
+            failures.append(f"{module.__name__} untrusted metadata")
+            continue
+
+        trusted = True
+        # Check both directory walks against the same independent snapshot.
+        before = [(f"before[{i}]", p) for i, p in enumerate(parents)]
+        after = [(f"after[{i}]", p) for i, p in enumerate(parents)]
+        for stage, path in [*before, ("leaf", marker), *after]:
+            problem = probe(path, metadata[path])
+            if problem:
+                failures.append(f"{module.__name__} {stage} {problem}")
+                break
+        else:
+            return marker, (info.st_dev, info.st_ino, info.st_ctime_ns), failures
+    if trusted:
+        raise AssertionError("no cached Linux marker fixture: " + ", ".join(failures))
+    return None  # e.g. a user-owned Python installation
+
+
+class MarkerFixtureTest(unittest.TestCase):
+    def test_marker_fixture_requires_a_cached_leaf_and_stable_parents(self):
+        modules = [SimpleNamespace(__name__=name, __file__=f"/{name}.py") for name in ("first", "second")]
+        directory = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_dev=1)
+        file = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_dev=1,
+                               st_nlink=1, st_ino=2, st_ctime_ns=3)
+
+        def probe(path, info):
+            if path == Path("/first.py"):
+                return "openat2 EAGAIN"
+            return None
+
+        with patch.object(Path, "lstat", lambda path: directory if path == Path("/") else file):
+            self.assertEqual(linux_marker_fixture(modules, probe),
+                             (Path("/second.py"), (1, 2, 3), ["first leaf openat2 EAGAIN"]))
+            with self.assertRaisesRegex(AssertionError, r"first leaf openat2 EAGAIN, second after\[0\]"):
+                results = iter([None, "openat2 EAGAIN", None, None, "statx identity changed"])
+                linux_marker_fixture(modules, lambda path, info: next(results))
+            file.st_uid = 1
+            self.assertIsNone(linux_marker_fixture(modules, lambda *_: self.fail("untrusted fixture probed")))
+
+
 class RunnerExitTest(DaemonCase):
     cfg_overrides = {"status_interval": 0.0}
 
@@ -645,26 +744,13 @@ class RunnerExitTest(DaemonCase):
     @unittest.skipUnless(fcd.sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64"),
                          "requires native Linux marker metadata")
     async def test_linux_marker_enrollment_and_revocation_through_the_control_socket(self):
-        # Borrow only the metadata of an already loaded stdlib module. Never
-        # create, read or change a system file. Check fixture suitability
-        # independently so a broken production lookup cannot hide as a skip.
-        marker = Path(getattr(unittest, "__file__", None) or "")
-        try:
-            parents = [directory.lstat() for directory in marker.parents]
-            info = marker.lstat()
-            suitable = (
-                marker.is_absolute() and marker.suffix == ".py"
-                and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and all(stat.S_ISDIR(p.st_mode) for p in parents)
-                and all(p.st_dev == info.st_dev and p.st_uid == 0 and not p.st_mode & 0o022
-                        for p in [*parents, info])
-            )
-        except OSError:
-            suitable = False
-        if not suitable:
+        fixture = linux_marker_fixture()
+        if fixture is None:
             print("fcd Linux marker socket check unavailable without a trusted stdlib fixture", flush=True)
             self.skipTest("no trusted stdlib fixture")
-        identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
+        marker, identity, failures = fixture
+        print(f"fcd Linux marker cached leaf and {len(marker.parents)} parents stable, rejected={len(failures)}"
+              f" first={failures[0] if failures else 'none'}", flush=True)
         missing = marker.with_name(".missing-fcd-runner-phases-test")
         with self.assertRaises(FileNotFoundError):
             missing.lstat()
@@ -786,6 +872,7 @@ class RunnerExitTest(DaemonCase):
         self.host.statuses.put_nowait({"state": "running", "phases": sample})
         await self.host.reached("status", 3)
         self.assertEqual(vm.runner_phases, [])
+        self.assertIsNone(vm.runner_phase_marker)
         marker.chmod(0o600)
         with patch.object(fcd, "runner_phase_marker") as check:
             self.host.statuses.put_nowait({"state": "terminal", "phases": sample})
