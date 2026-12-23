@@ -602,6 +602,24 @@ class SchedulerRouterTests(SchedulerCase):
             server.server_close()
             await asyncio.to_thread(self.sched.oidc_executor.shutdown, wait=True, cancel_futures=True)
 
+    async def test_overlapping_requests_for_one_run_share_one_decision(self):
+        # A client that gave up on its first request asks again while that one is still being
+        # authenticated: both are inside place() at once, and the ledger holds one reservation.
+        await asyncio.to_thread(self.sched.oidc.verify, self.bearer())  # a cold cache refuses the second with 401
+        verify, both = self.sched.oidc.verify, threading.Barrier(2)
+
+        def overlapping(authorization):
+            both.wait(30)
+            return verify(authorization)
+
+        with patch.object(self.sched.oidc, "verify", overlapping):
+            answers = await asyncio.wait_for(asyncio.gather(*(
+                self.sched.place(request(medium=3), self.bearer()) for _ in range(2))), 30)
+        self.assertEqual([code for code, _ in answers], [200, 200])
+        self.assertEqual(answers[0][1]["routes"], answers[1][1]["routes"])
+        self.assertEqual(set(self.sched.router.dump()["decisions"]), {"100:1"})
+        self.assertEqual(self.sched.router.promised("medium"), 3)
+
     async def test_forged_kid_burst_keeps_cached_identity_and_shared_executor_available(self):
         await asyncio.to_thread(self.sched.oidc.verify, self.bearer())  # warm cache
         entered, release = threading.Event(), threading.Event()

@@ -54,7 +54,7 @@ Outputs:
 - `route_<class>` for each class in `jobs`: `server`, `hosted`, or empty.
 - `reasons`: a JSON object of the scheduler's reason for each answered class, `{}` when placement is unavailable.
 
-Every output is empty, with a warning in the log, when an input is invalid, the event is not trusted, the job lacks `id-token: write`, the call fails or takes more than 5 seconds, or the answer is malformed. An empty route means "decide without the router".
+Every output is empty, with a warning in the log, when an input is invalid, the event is not trusted, the job lacks `id-token: write`, the call fails or takes more than 15 seconds in all, or the answer is malformed. A call that got no answer, a 429 or a 5xx is tried once more within those 15 seconds. An empty route means "decide without the router".
 
 ## In a workflow
 
