@@ -638,6 +638,19 @@ class Mirror:
 # mirror_slow_first_byte. CI jobs give up on a silent mirror at 90 s; the longest silence seen was about 55 s.
 SLOW_FIRST_BYTE_SECONDS = 70.0
 
+# HOSTCACHE_GIT_FAST_PACK (on; 0: off, git's defaults): git settings for the packs built to answer a request. A job
+# reads its pack once, on this host, so build time matters more than size: no search for new deltas and the fastest
+# compression. Only `git http-backend` gets them. A repack with them would store new objects without deltas.
+FAST_PACK_SETTINGS = (("pack.window", "0"), ("pack.compression", "1"))
+
+
+def add_git_config(env, settings):
+    """Add (key, value) git settings to a child's environment as GIT_CONFIG_* variables, after any already there."""
+    count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    for index, (key, value) in enumerate(settings, count):
+        env["GIT_CONFIG_KEY_%d" % index], env["GIT_CONFIG_VALUE_%d" % index] = key, value
+    env["GIT_CONFIG_COUNT"] = str(count + len(settings))
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -647,6 +660,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     pack_cache = None  # PackCache, or None: every pack is built for its request
     clock = staticmethod(time.monotonic)
     slow_first_byte_seconds = SLOW_FIRST_BYTE_SECONDS  # 0: no mirror_slow_first_byte line
+    fast_pack = True  # False: packs are built with git's defaults
 
     def log_message(self, format, *args):  # structured log lines replace the default
         return
@@ -865,6 +879,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Git-Protocol"):
             env["GIT_PROTOCOL"] = self.headers["Git-Protocol"]
             env["HTTP_GIT_PROTOCOL"] = self.headers["Git-Protocol"]
+        if self.fast_pack:
+            add_git_config(env, FAST_PACK_SETTINGS)
         process = subprocess.Popen([self.mirror.git, "http-backend"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         feeder = threading.Thread(target=self._feed, args=(process, body), daemon=True)
         feeder.start()
@@ -1130,10 +1146,15 @@ def slow_first_byte_seconds(env=None):
     return float((env if env is not None else os.environ).get("HOSTCACHE_GIT_SLOW_FIRST_BYTE_SECONDS", SLOW_FIRST_BYTE_SECONDS))
 
 
-def make_server(address, mirror, concurrent_packs=32, pack_cache=None, slow_first_byte=None):
+def fast_pack_enabled(env=None):
+    return int((env if env is not None else os.environ).get("HOSTCACHE_GIT_FAST_PACK", "1")) != 0
+
+
+def make_server(address, mirror, concurrent_packs=32, pack_cache=None, slow_first_byte=None, fast_pack=None):
     handler = type("BoundHandler", (Handler,), {"mirror": mirror, "slots": threading.BoundedSemaphore(concurrent_packs),
                                                 "pack_cache": pack_cache,
-                                                "slow_first_byte_seconds": slow_first_byte_seconds() if slow_first_byte is None else slow_first_byte})
+                                                "slow_first_byte_seconds": slow_first_byte_seconds() if slow_first_byte is None else slow_first_byte,
+                                                "fast_pack": fast_pack_enabled() if fast_pack is None else fast_pack})
     return Server(address, handler)
 
 

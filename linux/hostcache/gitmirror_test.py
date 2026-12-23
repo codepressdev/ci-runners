@@ -15,6 +15,7 @@ import io
 import json
 import os
 import queue
+import shutil
 import signal
 import socket
 import subprocess
@@ -1185,6 +1186,174 @@ class PackCacheCase(unittest.TestCase):
         self.assertEqual(self.slow_lines(), [])
         with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % self.server.server_address[1], timeout=30) as reply:
             self.assertEqual(reply.status, 200)  # the server still answers
+
+
+class FastPackCase(unittest.TestCase):
+    """HOSTCACHE_GIT_FAST_PACK: only a pack built to answer a request skips the delta search and compresses fast."""
+
+    NAME = "owner/repo"
+    FAST = {"pack.window": "0", "pack.compression": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.shared = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.shared.cleanup)
+        root = Path(cls.shared.name)
+        cls.upstream, cls.work = root / "upstream.git", root / "work"
+        git(root, "init", "--bare", "--quiet", "-b", "main", str(cls.upstream))
+        git(cls.upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+        git(cls.upstream, "config", "pack.window", "0")  # upstream sends whole objects: any delta is the mirror's own
+        git(root, "clone", "--quiet", str(cls.upstream), str(cls.work))
+        cls.shas = []
+        for index in range(4):
+            lines = ["line %d of the file, changed in commit %d\n" % (n, index if n == index else 0) for n in range(400)]
+            (cls.work / "big.txt").write_text("".join(lines))
+            (cls.work / ("f%d.txt" % index)).write_text("content %d\n" % index)
+            git(cls.work, "add", ".")
+            git(cls.work, "commit", "--quiet", "-m", "c%d" % index)
+            cls.shas.append(git(cls.work, "rev-parse", "HEAD").stdout.strip())
+        cls.old, cls.merge = cls.shas[1], cls.shas[3]
+        git(cls.work, "push", "--quiet", "origin", cls.shas[2] + ":refs/heads/main", cls.merge + ":refs/pull/7/merge")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clients = 0
+
+    def serve(self, switch=None, root="mirror"):
+        """A mirror started with HOSTCACHE_GIT_FAST_PACK=switch (None: not set); (mirror, url)."""
+        home = Path(self.tmp.name) / root
+        mirror = gitmirror.Mirror(home, {self.NAME: str(self.upstream)}, refresh_seconds=0)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("HOSTCACHE_GIT_FAST_PACK", None)
+            if switch is not None:
+                os.environ["HOSTCACHE_GIT_FAST_PACK"] = switch
+            server = gitmirror.make_server(("127.0.0.1", 0), mirror, pack_cache=gitmirror.PackCache(str(home), 1 << 30, 3600))
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return mirror, "http://127.0.0.1:%d/%s" % (server.server_address[1], self.NAME)
+
+    def client(self, url):
+        self.clients += 1
+        path = Path(self.tmp.name) / ("client%d" % self.clients)
+        git(self.tmp.name, "init", "--quiet", str(path))
+        git(path, "remote", "add", "origin", url)
+        return path
+
+    def fetch(self, client, *what):
+        git(client, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", *what)
+
+    def objects(self, repository):
+        return git(repository, "cat-file", "--batch-all-objects", "--batch-check").stdout.splitlines()
+
+    @contextlib.contextmanager
+    def children(self):
+        """[(argv, env)] of every process the mirror starts."""
+        started, popen = [], subprocess.Popen
+
+        def record(argv, *args, **kwargs):
+            started.append((list(argv), kwargs.get("env") or {}))
+            return popen(argv, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", record):
+            yield started
+
+    def test_the_switch_decides_what_the_git_that_builds_a_pack_reads(self):
+        # git's own trace of the settings each process read, from the HOME http-backend gets. pack-objects is its grandchild.
+        for switch, expected in ((None, self.FAST), ("1", self.FAST), ("0", {})):
+            with self.subTest(switch=switch):
+                root = "mirror-%s" % switch
+                traces = Path(self.tmp.name) / ("trace-%s" % switch)
+                traces.mkdir()
+                (Path(self.tmp.name) / root).mkdir()
+                (Path(self.tmp.name) / root / ".gitconfig").write_text(
+                    '[trace2]\n\teventTarget = "%s"\n\tconfigParams = pack.window,pack.compression\n' % traces)
+                _, url = self.serve(switch, root)
+                with self.children() as started:
+                    self.fetch(self.client(url), "--depth=1", "origin", self.merge)
+                backends = [env for argv, env in started if argv[1:] == ["http-backend"]]
+                self.assertTrue(backends)
+                self.assertEqual({env.get("GIT_CONFIG_COUNT") for env in backends}, {"2" if expected else None})
+                builds = []
+                for path in traces.iterdir():
+                    events = [json.loads(line) for line in path.read_text().splitlines()]
+                    if any(e["event"] == "start" and "pack-objects" in e["argv"] for e in events):
+                        builds.append({e["param"]: e["value"] for e in events if e["event"] == "def_param"})
+                self.assertEqual(builds, [expected])
+
+    def test_settings_are_added_after_those_already_in_the_environment(self):
+        env = dict(GIT_ENV, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraheader", GIT_CONFIG_VALUE_0="kept")
+        gitmirror.add_git_config(env, gitmirror.FAST_PACK_SETTINGS)
+        read = subprocess.run(["git", "config", "--list"], cwd=self.tmp.name, env=env, capture_output=True, text=True).stdout
+        self.assertEqual(read.splitlines(), ["http.extraheader=kept", "pack.window=0", "pack.compression=1"])
+
+    def test_refresh_fetch_by_id_and_repack_do_not_get_the_settings_and_a_repack_still_stores_deltas(self):
+        mirror, url = self.serve()
+        # Without nice and ionice, which only slow this down on a busy machine.
+        with self.children() as started, mock.patch.object(gitmirror.shutil, "which", return_value=None):
+            self.fetch(self.client(url), "origin", "main")  # refreshes the mirror
+            self.fetch(self.client(url), "--depth=1", "origin", self.merge)  # the mirror fetches this one by id
+            control = Path(self.tmp.name) / "control.git"
+            shutil.copytree(mirror.path(self.NAME), control)
+            mirror.repack(self.NAME)
+        own = [(argv, env) for argv, env in started if argv[1] == "--git-dir"]
+        for kind in ("+refs/heads/*:refs/heads/*", "+%s:%s%s" % (self.merge, gitmirror.ANCHOR_PREFIX, self.merge), "repack"):
+            self.assertTrue([argv for argv, _ in own if kind in argv], kind)
+        self.assertEqual([argv for argv, env in own if "GIT_CONFIG_COUNT" in env], [])
+        repository = mirror.path(self.NAME)
+        self.assertEqual(git(repository, "config", "--local", "--get-regexp", "^pack\\.(window|compression)$", check=False).stdout, "")
+
+        def deltas(path):
+            bases = git(path, "cat-file", "--batch-all-objects", "--batch-check=%(deltabase)").stdout.split()
+            return sum(1 for base in bases if base != "0" * 40)
+
+        # The control is the same repository before its repack: repacked with the serving settings, it gains no deltas.
+        fetched = deltas(control)
+        git(control, "-c", "pack.window=0", "repack", "-a", "-d", "--quiet")
+        self.assertEqual(deltas(control), fetched)
+        self.assertGreater(deltas(repository), fetched)
+
+    def test_every_kind_of_fetch_gets_the_same_objects_as_with_gits_defaults(self):
+        got = {}
+        for switch in ("1", "0"):
+            mirror, url = self.serve(switch, "mirror-" + switch)
+            mirror.refresh(self.NAME)
+            git(mirror.path(self.NAME), "repack", "-a", "-d", "-b", "--quiet")  # one bitmapped pack, as on the server
+            shallow, partial, full, behind = (self.client(url) for _ in range(4))
+            self.fetch(shallow, "--depth=1", "origin", self.merge)
+            self.fetch(partial, "--depth=2", "--filter=blob:none", "origin", self.merge)
+            self.fetch(full, "origin", "+refs/heads/*:refs/remotes/origin/*")
+            self.fetch(behind, "origin", self.old + ":refs/heads/old")
+            before = self.objects(behind)
+            with mock.patch.object(gitmirror, "log") as logged:
+                self.fetch(behind, "origin", self.merge)
+            sent = [fields for args, fields in logged.call_args_list if args[0] == "mirror_served" and fields["path"] == "/git-upload-pack"]
+            self.assertEqual({fields["cache"] for fields in sent}, {"none"})  # it said what it has
+            self.assertGreater(len(self.objects(behind)), len(before))
+            for name, client in (("shallow", shallow), ("partial", partial), ("full", full), ("behind", behind)):
+                git(client, "fsck", "--full", "--no-progress")
+                got.setdefault(name, []).append(self.objects(client))
+        for name, (fast, default) in got.items():
+            with self.subTest(fetch=name):
+                self.assertTrue(fast)
+                self.assertEqual(fast, default)
+        everything = git(self.work, "rev-list", "--objects", self.merge).stdout.splitlines()
+        self.assertEqual(len(got["behind"][0]), len(everything))
+
+    def test_an_answer_cached_before_the_switch_changed_is_still_served(self):
+        for before, after in (("0", None), (None, "0")):
+            with self.subTest(before=before, after=after), mock.patch.object(gitmirror, "log") as logged:
+                root = "mirror-%s" % before
+                clients = []
+                for switch in (before, after):  # a restart on the same folder
+                    clients.append(self.client(self.serve(switch, root)[1]))
+                    self.fetch(clients[-1], "--depth=1", "origin", self.merge)
+                served = [(fields["cache"], fields["bytes"]) for args, fields in logged.call_args_list
+                          if args[0] == "mirror_served" and fields["cache"] != "none"]
+                self.assertEqual([cache for cache, _ in served], ["built", "hit"])
+                self.assertEqual(served[0][1], served[1][1])
+                self.assertEqual(self.objects(clients[0]), self.objects(clients[1]))
 
 
 # A stop drains in flight requests. The service runs in its own process so SIGTERM and the exit code are real;
