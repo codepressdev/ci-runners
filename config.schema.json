@@ -340,6 +340,56 @@
           "type": "number",
           "minimum": 0,
           "default": 5.0
+        },
+        "stall_mode": {
+          "description": "What the guard does when the server is up but has stopped starting jobs: nothing, record what it would do, or unset the routes. Default off.",
+          "enum": ["off", "report", "act"],
+          "default": "off"
+        },
+        "stall_classes": {
+          "description": "The regular classes judged together as one pool. Default: small, medium, large, medium-lite and medium-4c, those in known_classes.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "stall_wait_s": {
+          "description": "A stall needs a regular job that has waited longer than this many seconds for a runner.",
+          "type": "number",
+          "minimum": 0,
+          "default": 300.0
+        },
+        "stall_no_start_s": {
+          "description": "A stall needs this many seconds without any regular job starting. At least the scheduler's 300 s window.",
+          "type": "number",
+          "minimum": 300,
+          "default": 420.0
+        },
+        "stall_restore_wait_s": {
+          "description": "After a stall the routes return once the oldest regular wait is under this many seconds.",
+          "type": "number",
+          "minimum": 0,
+          "default": 480.0
+        },
+        "stall_restore_cap_s": {
+          "description": "Or, with an older wait, once regular jobs have kept starting for this many seconds.",
+          "type": "number",
+          "minimum": 0,
+          "default": 3600.0
+        },
+        "stall_repeat_s": {
+          "description": "A stall within this many seconds of the last return doubles the healthy window, up to four times restore_after_s.",
+          "type": "number",
+          "minimum": 0,
+          "default": 7200.0
+        },
+        "pressure_path": {
+          "description": "Directory of the kernel's pressure files, read to tell a recovered server from an idle one.",
+          "type": "string",
+          "default": "/proc/pressure"
         }
       }
     },

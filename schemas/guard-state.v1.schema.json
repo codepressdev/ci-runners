@@ -94,6 +94,9 @@
           "$ref": "#/$defs/hold"
         }
       ]
+    },
+    "stall": {
+      "$ref": "#/$defs/stall"
     }
   },
   "required": [
@@ -143,6 +146,78 @@
         }
       },
       "required": ["status"]
+    },
+    "stall": {
+      "type": "object",
+      "description": "the watch for a server that has stopped starting jobs (StallWatch.state); absent while route_guard.stall_mode is off",
+      "properties": {
+        "mode": {
+          "enum": ["report", "act"],
+          "description": "report: `active` is what the guard would have done, and no route changed"
+        },
+        "verdict": {
+          "enum": ["ok", "stalled", "unknown"]
+        },
+        "why": {
+          "type": ["string", "null"],
+          "description": "why the verdict is unknown"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "a stall keeps the routes off (report: would)"
+        },
+        "since": {
+          "type": ["number", "null"],
+          "description": "when that stall was found"
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "window_s": {
+          "type": ["number", "null"],
+          "description": "the healthy seconds it needs before the routes return"
+        },
+        "healthy_since": {
+          "type": ["number", "null"]
+        },
+        "return_at": {
+          "type": ["number", "null"],
+          "description": "the earliest return, while the healthy window runs"
+        },
+        "waits": {
+          "type": ["object", "null"],
+          "description": "regular class -> its oldest unserved wait in seconds",
+          "additionalProperties": {
+            "type": ["number", "null"]
+          }
+        },
+        "bound": {
+          "type": ["object", "null"],
+          "description": "regular class -> jobs bound in 300 s",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "no_start_s": {
+          "type": ["number", "null"],
+          "description": "seconds without a regular start, at least; null after a start in the last 300 s"
+        },
+        "stuck": {
+          "type": "object",
+          "description": "regular class -> since when it alone starts nothing",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "last_switch": {
+          "type": ["object", "null"],
+          "description": "the last switch's stall-report.jsonl record"
+        },
+        "last_return": {
+          "type": ["object", "null"]
+        }
+      },
+      "required": ["mode", "verdict", "active", "since", "reason", "stuck"]
     }
   }
 }

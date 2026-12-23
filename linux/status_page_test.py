@@ -422,6 +422,47 @@ class GuardBannerTests(unittest.TestCase):
         self.assertIn('class="banner warn"', section)
 
 
+class StallLineTests(unittest.TestCase):
+    REASON = "starts_stalled:medium:437s:no_start=432s"
+
+    def text(self, stall, **state):
+        section = status_page.guard_section(guard(stall=stall, **state), NOW)
+        return re.sub(r"<[^>]+>", "", section)
+
+    def stall(self, **over):
+        return {"mode": "act", "verdict": "ok", "why": None, "active": False, "since": None, "reason": None,
+                "window_s": None, "stuck": {}, "last_switch": None, "last_return": None, **over}
+
+    def test_a_stall_that_turned_the_routes_off_shows_its_reason_and_start(self):
+        since = NOW - 3600
+        text = self.text(self.stall(verdict="stalled", active=True, since=since, reason=self.REASON, window_s=600.0),
+                         desired="off", reasons=[self.REASON])
+        self.assertIn("routes OFF (Blacksmith)", text)
+        self.assertIn(f"Stuck-server check: routes OFF since {status_page.stamp(since)} because the server stopped "
+                      f"starting jobs ({self.REASON}); it needs 10m00s of good health to return", text)
+
+    def test_a_report_says_no_route_changed(self):
+        text = self.text(self.stall(mode="report", active=True, since=NOW - 60, reason=self.REASON, window_s=600.0))
+        self.assertIn("routes ON: small", text)
+        self.assertIn("Stuck-server check (report only): new runs would go to Blacksmith since", text)
+        self.assertIn("no route changed", text)
+
+    def test_the_line_says_what_it_knows_between_stalls(self):
+        ended = {"last_switch": {"t": NOW - 9000}, "last_return": {"t": NOW - 5000}}
+        text = self.text(self.stall(mode="report", stuck={"medium": NOW - 600}, **ended))
+        self.assertIn(f"(report only): no stall · last stall {status_page.stamp(NOW - 9000)} to "
+                      f"{status_page.stamp(NOW - 5000)} · only medium starts no jobs, seen {status_page.stamp(NOW - 600)}", text)
+        self.assertIn("no verdict (observing)", self.text(self.stall(verdict="unknown", why="observing")))
+
+    def test_there_is_no_line_with_the_mode_off_or_the_guard_disabled(self):
+        self.assertNotIn("Stuck-server", self.text(None))
+        self.assertNotIn("Stuck-server", self.text(self.stall(), enabled=False))
+
+    def test_the_line_is_escaped(self):
+        self.assertIn("&lt;b&gt;", status_page.guard_section(guard(stall=self.stall(
+            active=True, since=NOW, reason="<b>")), NOW))
+
+
 class ReadGuardTests(unittest.TestCase):
     def test_nothing_there_is_nothing_to_show(self):
         with tempfile.TemporaryDirectory(prefix="page-test-") as tmp:

@@ -89,7 +89,7 @@ body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.45 s
 main{max-width:1180px;margin:0 auto}
 h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:24px 0 8px}
 .muted{color:var(--muted)}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-.banner{border:1px solid var(--line);border-left-width:4px;border-radius:4px;padding:8px 12px;margin:12px 0}
+.banner{border:1px solid var(--line);border-left-width:4px;border-radius:4px;padding:8px 12px;margin:12px 0;overflow-wrap:anywhere}
 .banner.ok{border-left-color:var(--ok)}.banner.bad{border-left-color:var(--bad)}.banner.warn{border-left-color:var(--warn)}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid var(--line);padding:4px 8px;text-align:right;white-space:nowrap}
@@ -563,6 +563,30 @@ def error_class(state):
     return permission if permission not in ("ok", None) else "write_incomplete"
 
 
+def stall_line(state):
+    """What the guard makes of whether the server still starts jobs, or None when it does not watch for that."""
+    stall = state.get("stall")
+    if not isinstance(stall, dict) or not state.get("enabled"):
+        return None
+    act, reason = stall.get("mode") == "act", f"<code>{esc(stall.get('reason'))}</code>"
+    label = "Stuck-server check" + ("" if act else " (report only)")
+    if stall.get("active"):
+        since = stamp(stall.get("since"))
+        text = (f"routes OFF since {since} because the server stopped starting jobs ({reason})" if act else
+                f"new runs would go to Blacksmith since {since} ({reason}); no route changed")
+        text += f"; it needs {seconds(stall.get('window_s'))} of good health to return"
+    elif stall.get("verdict") == "unknown":
+        text = f"no verdict (<code>{esc(stall.get('why'))}</code>)"
+    else:
+        text = "no stall"
+    ended, begun = stall.get("last_return"), stall.get("last_switch")
+    if not stall.get("active") and isinstance(ended, dict) and isinstance(begun, dict):
+        text += f" · last stall {stamp(begun.get('t'))} to {stamp(ended.get('t'))}"
+    for kind, since in sorted((stall.get("stuck") or {}).items()):
+        text += f" · only {esc(kind)} starts no jobs, seen {stamp(since)}"
+    return f"{label}: {text}"
+
+
 def guard_section(guard, now, public=False):
     state = (guard or {}).get("state")
     flips = (guard or {}).get("flips") or []
@@ -627,6 +651,7 @@ def guard_section(guard, now, public=False):
         banner = (
             f'<div class="banner {level}"><strong>Route guard</strong>: {text}'
             + ("<br>" + " · ".join(detail) if detail else "")
+            + (f"<br>{stalled}" if (stalled := stall_line(state)) else "")
             + "</div>"
         )
         routes = state.get("routes") or {}

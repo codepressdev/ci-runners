@@ -82,7 +82,8 @@ Install scheduler and guard together (scheduler first).
 
 A maintenance hold (`ci-maint hold`, maintenance_hold.py: `<root>/maintenance/hold.json`) is a planned window in
 which the server is expected to look sick: while it is valid the guard makes no "off" decision for any reason it
-observes, and decides "on" if the routes are off, so runs queue on the server and wait for it. It logs
+observes, and decides "on" if the routes are off, so runs queue on the server and wait for it (one exception: a
+stall it is acting on, below, keeps the routes off through a hold). It logs
 `maintenance_hold` (journald, `state.json`, `flips.jsonl`). A hold lasts at most an hour; once it expires the guard
 logs `maintenance_hold_expired` and decides as before, on the same tick. A missing or invalid file is no hold.
 A released hold (the file removed) leaves the jobs it queued: the scheduler started no VM for them, so they are
@@ -103,6 +104,43 @@ and the /status page shows. A warning changes no route: CI on a healthy server k
 which unsets the routes. A full root once kept a server's scheduler down until someone started it again. An
 unreadable disk is the warning `root_free_unreadable`. Each change between ok, low, critical and unreadable is logged
 once (`root_free`).
+
+A stuck server is up but has stopped starting jobs, which every rule above can read as a full one: once a server
+refused every VM for want of room for five hours while this guard said "healthy, full". `route_guard.stall_mode`
+decides what the guard does about it: "off" (the default: nothing below runs), "report" (it records what it would do
+and changes nothing) or "act". The rule (`starts_stalled`) judges the regular pool, `stall_classes` (small, medium,
+large, medium-lite and medium-4c, those of them in `known_classes`; not `fast`), as one: some regular class has a job
+unserved for over `stall_wait_s` (300) and no regular class has bound a job for `stall_no_start_s` (420). The waits
+are the primary repository's, whose routes these are. The starts are every served repository's (status.json
+`repositories`): a server busy with another repository's jobs is not stuck. The
+scheduler publishes the jobs bound in the last 300 s (`runner_health_windows`), so a sum of 0 says the last start is at
+least 300 s ago, and the guard adds how long it has seen that sum stay 0. The scheduler starts no VM during a
+maintenance hold, so the watch begins when the hold ends, released or expired: a hold never starts a stall. There is
+no verdict during a hold or the grace after its release, before the scheduler has been up and the guard has watched for
+`stall_no_start_s`, or on a status whose fields are missing, malformed or contradictory (the 600 s window counting
+fewer jobs than the 300 s one); such a status starts the watch again. A scheduler that does not answer gives no verdict
+either, but keeps the watch for up to 300 s, because the next window covers the gap.
+
+With "act" a stall is a health decision, every route off, with the reason `starts_stalled:<class>:<wait>s:no_start=<n>s`.
+The routes stay off, a maintenance hold and a guard restart included, until the server has shown for the healthy window
+(`restore_after_s`) without a break that no rule above finds it unhealthy and that jobs start or none waits over
+`stall_wait_s`; and the oldest regular wait is under `stall_restore_wait_s` (480), or regular jobs have kept starting
+for `stall_restore_cap_s` (3600). Time alone never brings them back: with no job waiting, or none started in 300 s, the
+host's own pressure (`pressure_path`, /proc/pressure) must also have been under the scheduler's recovery levels
+(`scheduler.dynamic_admission`: memory_psi_recover, cpu_psi_recover, io_full_recover) for the whole window, because a
+stuck server whose queue was cancelled looks idle. Unreadable pressure proves nothing, and is the warning
+`stall_pressure_unreadable` ("report" only shows it as `stall.pressure` null). Time under a maintenance hold proves
+nothing either: the healthy window starts again when the hold ends. A stall within `stall_repeat_s` (7200) of the last
+return doubles the healthy window, up to four times `restore_after_s`. Changing `stall_mode` drops a stall in progress:
+with "off" the rules above bring the routes back after their usual `restore_after_s`, counted from the change, even if
+the server is still stuck.
+
+"report" runs the same cycle on paper. Both modes write each switch and return (`would_switch`, `would_return`;
+`switch`, `return` when acting) to journald, `state.json` (`stall`) and `<root>/guard/stall-report.jsonl`, with the
+numbers behind it; the file also gets those numbers (`inputs`) at each change of verdict and at least every 300 s, for
+stall_replay.py to compare with the job history, and is cut to its newest half at 2 MiB. One regular class that
+starts nothing for `stall_no_start_s` with a job waiting over `stall_wait_s` while another one starts jobs is recorded
+as `class_stuck` and `class_stuck_end`, and never moves a route.
 
 Controller-only mode (ci_runtime_config.host_mode: `host.mode` "controller", or no class of provider `local`): this
 host runs no fcd, so fcd is never asked. In its place the plugin fleet's own health is read from the scheduler's
@@ -133,6 +171,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -172,6 +211,20 @@ LONGEST_PUBLISHED = 5
 REFRESH_ROOT_FLOOR_GB = 426.5
 ROOT_FREE_WARN_MARGIN_GB = 50.0
 GB = 1_000_000_000
+STALL_MODES = ("off", "report", "act")
+# The default of `route_guard.stall_classes`, less the ones the config does not know. `fast` is not regular: its jobs
+# run seconds on runners of their own, and kept starting through an outage that stopped every other class.
+STALL_CLASSES = ("small", "medium", "large", "medium-lite", "medium-4c")
+STALL_WINDOW_S = 300  # the shortest of the scheduler's RUNNER_HEALTH_WINDOWS_S
+STALL_WINDOW_MAX_FACTOR = 4  # repeated stalls double the healthy window up to this many times restore_after_s
+STALL_INPUTS_EVERY_S = 300.0
+STALL_REPORT_MAX_BYTES = 2 << 20
+# /proc/pressure (resource, kind) -> the scheduler's dynamic_admission recovery setting and its default.
+PRESSURE_RECOVER = {
+    ("memory", "some"): ("memory_psi_recover", 15.0),
+    ("cpu", "some"): ("cpu_psi_recover", 40.0),
+    ("io", "full"): ("io_full_recover", 5.0),
+}
 
 
 def log(event, **fields):
@@ -249,6 +302,19 @@ class Config:
     root_path: str = "/"  # the filesystem whose free space is watched (the scheduler's state and the refresh's builder)
     root_free_warn_gb: float = REFRESH_ROOT_FLOOR_GB + ROOT_FREE_WARN_MARGIN_GB  # below: a warning, no route change
     root_free_critical_gb: float = 5.0  # below: a health reason, the routes go off
+    # A server that has stopped starting jobs (the module docstring). The mode has no GUARD_ override: setting it to
+    # "off" in config.json must always be enough.
+    stall_mode: str = "off"
+    stall_classes: tuple = STALL_CLASSES
+    stall_wait_s: float = 300.0
+    stall_no_start_s: float = 420.0
+    stall_restore_wait_s: float = 480.0
+    stall_restore_cap_s: float = 3600.0
+    stall_repeat_s: float = 7200.0
+    pressure_path: str = "/proc/pressure"
+    pressure_recover: dict = dataclasses.field(
+        default_factory=lambda: {f"{resource}_{kind}": default
+                                 for (resource, kind), (_name, default) in PRESSURE_RECOVER.items()})
 
 
 # The horizons the scheduler publishes in /status.json (`LATENCY_WINDOWS_S` and
@@ -264,6 +330,7 @@ KNOBS = (
     "queued_unserved_s", "reconcile_stale_s", "probe_timeout_s",
     "capacity_restore_s", "queue_wait_log_s", "failure_hold_streak", "failure_hold_s",
     "root_path", "root_free_warn_gb", "root_free_critical_gb",
+    "stall_wait_s", "stall_no_start_s", "stall_restore_wait_s", "stall_restore_cap_s", "stall_repeat_s", "pressure_path",
 )  # fmt: skip
 
 
@@ -301,6 +368,9 @@ def load_config(path, env=None, root=None):
         names=names,
         controller=controller,
         labels=labels,
+        stall_mode=section.get("stall_mode", Config.stall_mode),
+        stall_classes=stall_classes(section.get("stall_classes"), env.get("GUARD_STALL_CLASSES"), known),
+        pressure_recover=pressure_recover(raw),
     )
     for name in KNOBS:
         value = section.get(name, getattr(cfg, name))
@@ -319,7 +389,44 @@ def load_config(path, env=None, root=None):
     for name, published in PUBLISHED_WINDOWS_S.items():
         if getattr(cfg, name) not in published:
             raise ValueError(f"{name} must be one of the scheduler's published windows {published}")
+    if cfg.stall_mode not in STALL_MODES:
+        raise ValueError(f"stall_mode must be one of {', '.join(STALL_MODES)}, not {cfg.stall_mode!r}")
+    if cfg.stall_mode != "off" and not cfg.stall_classes:
+        raise ValueError("stall_mode needs stall_classes: none of the default ones is in route_guard.known_classes")
+    if not cfg.stall_no_start_s >= STALL_WINDOW_S:
+        raise ValueError(f"stall_no_start_s must be at least {STALL_WINDOW_S}, the scheduler's shortest window of starts")
+    for name in ("stall_wait_s", "stall_restore_wait_s", "stall_restore_cap_s", "stall_repeat_s"):
+        if not getattr(cfg, name) >= 0:
+            raise ValueError(f"{name} must not be negative")
     return cfg
+
+
+def stall_classes(configured, override, known):
+    """The regular classes: GUARD_STALL_CLASSES (comma-separated), else `route_guard.stall_classes`, else the
+    STALL_CLASSES this config knows."""
+    if override not in (None, ""):
+        configured = [name.strip() for name in override.split(",")]
+    if configured is None:
+        return tuple(kind for kind in STALL_CLASSES if kind in known)
+    if (not isinstance(configured, list) or not configured or not all(isinstance(kind, str) for kind in configured)
+            or len(set(configured)) != len(configured) or not set(configured) <= set(known)):
+        raise ValueError(f"stall_classes must list distinct classes of {', '.join(known)}")
+    return tuple(configured)
+
+
+def pressure_recover(raw):
+    """The pressure the scheduler of config.json `raw` calls recovered. A value it would refuse is its to report:
+    the default stands in here."""
+    settings = raw.get("scheduler")
+    settings = settings.get("dynamic_admission") if isinstance(settings, dict) else None
+    settings = settings if isinstance(settings, dict) else {}
+    return {f"{resource}_{kind}": float(settings[name]) if is_number(settings.get(name)) else default
+            for (resource, kind), (name, default) in PRESSURE_RECOVER.items()}
+
+
+def is_number(value):
+    """A finite JSON number that is not negative (true and false are not numbers)."""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
 def host_view(raw):
@@ -763,19 +870,297 @@ def read_capacity(status, explained, known=CLASSES):
     return Capacity(explained["blocked"], busy, explained["slow"], explained.get("paced", {}))
 
 
+# ------------------------------------------------------------------------ stall
+
+
+def starts_stalled(waits, no_start_s, wait_s=Config.stall_wait_s, limit_s=Config.stall_no_start_s):
+    """(class, its oldest wait) when the regular pool has stopped starting jobs, else None. Pure.
+
+    `waits`: regular class -> seconds its oldest job has had no runner (None: no such job). `no_start_s`: seconds since
+    any regular class last started one (None: recent, or not known). The pool is judged, not each class: one class can
+    wait long for room while the others start."""
+    if no_start_s is None or no_start_s < limit_s:
+        return None
+    kind, wait = max(((k, w) for k, w in waits.items() if w is not None), key=lambda item: item[1], default=(None, 0.0))
+    return (kind, wait) if wait > wait_s else None
+
+
+@dataclasses.dataclass(frozen=True)
+class Starts:
+    """What one status.json says about the regular classes."""
+
+    uptime_s: float
+    waits: dict  # class -> oldest_unserved_s
+    bound: dict  # class -> jobs of every served repository bound in the last STALL_WINDOW_S
+    bound_600: int | None = None  # the pool's in the last 600 s, when published
+
+    @property
+    def total(self):
+        return sum(self.bound.values())
+
+    @property
+    def oldest(self):
+        return max((wait for wait in self.waits.values() if wait is not None), default=None)
+
+
+def read_starts(status, classes):
+    """The Starts of a status, or None when a field is missing, malformed or contradicts another."""
+    try:
+        waits = {kind: status["queue"][kind]["oldest_unserved_s"] for kind in classes}
+        # The primary repository's windows, then each other served one's (`repositories` is absent with one repository).
+        views = [status, *status.get("repositories", {}).values()]
+        windows = [view["runner_health_windows"] for view in views]
+        short = [(row, kind, row[str(STALL_WINDOW_S)][kind]["job_bound"]) for row in windows for kind in classes]
+        longer = [row["600"][kind]["job_bound"] for row, kind, _ in short] if "600" in windows[0] else None
+        uptime = status["uptime_s"]
+    except (KeyError, TypeError, AttributeError):
+        return None
+    counts = [count for *_, count in short]
+    if (not is_number(uptime) or not all(wait is None or is_number(wait) for wait in waits.values())
+            or not all(type(count) is int and count >= 0 for count in (*counts, *(longer or ())))
+            or (longer is not None and any(more < count for more, count in zip(longer, counts)))):
+        return None
+    bound = {kind: sum(count for _, of, count in short if of == kind) for kind in classes}
+    return Starts(float(uptime), waits, bound, None if longer is None else sum(longer))
+
+
+def probe_pressure(cfg):
+    """{"memory_some": avg10, "cpu_some": .., "io_full": ..} in percent, or None when any cannot be read."""
+    found = {}
+    for resource, kind in PRESSURE_RECOVER:
+        try:
+            text = (Path(cfg.pressure_path) / resource).read_text()
+        except (OSError, ValueError):
+            return None
+        match = re.search(rf"^{kind} avg10=([0-9]+(?:\.[0-9]+)?)", text, re.M)
+        if match is None:
+            return None
+        found[f"{resource}_{kind}"] = float(match[1])
+    return found
+
+
+def calm(pressure, recover):
+    """Whether the host's pressure is under every recovery level; unreadable pressure is not."""
+    return pressure is not None and all(pressure[name] < level for name, level in recover.items())
+
+
+class StallWatch:
+    """The stall rule over time: how long the pool has started nothing, whether the routes are (or would be) off for
+    it, and what brings them back. It reads no clock, file or network: `step` gets each tick's view and returns the
+    records to keep. "report" and "act" run the same steps; only the Guard acts on `active`."""
+
+    def __init__(self, mode="off"):
+        self.mode = mode
+        self.seen_at = self.observed_since = None  # the last good view, and the first of an unbroken row of them
+        self.idle_since = {}  # class, or None for the pool -> when its window of starts was first seen empty
+        self.view = self.pressure = self.held = None  # the last step's
+        self.verdict, self.why = "unknown", "observing"
+        self.active, self.since, self.reason = False, None, None
+        self.window_s = None  # the healthy window this stall needs
+        self.good_since = self.calm_since = self.starting_since = None
+        self.stuck = {}  # class -> since when it starts nothing while another class does
+        self.last_switch = self.last_return = None  # their records
+        self.noted, self.noted_at = None, None  # the last `inputs` record's verdict, and when
+
+    @property
+    def acting(self):
+        return self.mode == "act" and self.active
+
+    def idle_s(self, now, kind=None):
+        """Seconds since the class (None: the pool) last started a job, at least; None after a start in the window."""
+        since = self.idle_since.get(kind)
+        return None if since is None else STALL_WINDOW_S + now - since
+
+    def observe(self, cfg, now, view, missing, held=None):
+        """Take one view in. Why it allows no verdict, or None."""
+        if self.seen_at is not None and not 0 <= now - self.seen_at <= STALL_WINDOW_S:
+            self.forget()  # no window of starts covers a gap this long
+        if held == "maintenance_hold":
+            # The scheduler starts no VM under a hold, so empty windows say nothing: watch afresh once it ends.
+            self.observed_since, self.idle_since = None, {}
+        if view is None:
+            if missing != "scheduler_unreachable":
+                self.forget()
+            return missing
+        self.seen_at = now
+        if held == "maintenance_hold":
+            return held
+        if self.observed_since is None:
+            self.observed_since = now
+        for kind, count in (*view.bound.items(), (None, view.total)):
+            if count:
+                self.idle_since.pop(kind, None)
+            else:
+                self.idle_since.setdefault(kind, now)
+        if view.uptime_s < cfg.stall_no_start_s:
+            return "scheduler_started"
+        return "observing" if now - self.observed_since < cfg.stall_no_start_s else None
+
+    def forget(self):
+        self.seen_at = self.observed_since = None
+        self.idle_since = {}
+        self.good_since = self.calm_since = self.starting_since = None
+
+    def step(self, cfg, now, view, missing=None, held=None, healthy=True, pressure=None):
+        """One tick. `view`: its Starts, or None for the reason `missing`; `held`: "maintenance_hold" or "hold_grace";
+        `healthy`: no other rule finds the server unhealthy; `pressure`: probe_pressure's."""
+        records = []
+        unknown = self.observe(cfg, now, view, missing, held)
+        self.view, self.pressure, self.held = view, pressure, held
+        self.why = held or unknown
+        stalled = None
+        if self.why is None:
+            stalled = starts_stalled(view.waits, self.idle_s(now), cfg.stall_wait_s, cfg.stall_no_start_s)
+        self.verdict = "unknown" if self.why else "stalled" if stalled else "ok"
+        # Under a hold no VM starts, so a calm, idle host proves no recovery: that too is counted from the hold's end.
+        proves = held != "maintenance_hold" and calm(pressure, cfg.pressure_recover)
+        self.calm_since = (self.calm_since if self.calm_since is not None else now) if proves else None
+        if self.active:
+            if self.recovered(cfg, now, view, healthy):
+                self.last_return = self.record(now, "return", since=self.since, reason=self.reason,
+                                               window_s=self.window_s)
+                records.append(self.last_return)
+                self.active, self.since, self.reason = False, None, None
+        elif stalled:
+            repeat = self.last_return is not None and now - self.last_return["t"] < cfg.stall_repeat_s
+            self.window_s = (min(STALL_WINDOW_MAX_FACTOR * cfg.restore_after_s, 2 * self.last_return["window_s"])
+                             if repeat else cfg.restore_after_s)
+            self.active, self.since = True, now
+            self.reason = f"starts_stalled:{stalled[0]}:{stalled[1]:.0f}s:no_start={self.idle_s(now):.0f}s"
+            self.good_since = self.starting_since = None
+            self.last_switch = self.record(now, "switch", reason=self.reason, window_s=self.window_s)
+            records.append(self.last_switch)
+        records += self.stuck_classes(cfg, now, view)
+        noted = (self.verdict, self.why, self.active)
+        if noted != self.noted or now - self.noted_at >= STALL_INPUTS_EVERY_S:
+            self.noted, self.noted_at = noted, now
+            records.append(self.record(now, "inputs"))
+        return records
+
+    def recovered(self, cfg, now, view, healthy):
+        """Whether the server has proven itself for the whole healthy window (the module docstring)."""
+        if view is None or self.held == "maintenance_hold":
+            self.good_since = self.starting_since = None
+            return False
+        oldest, starting = view.oldest, view.total > 0
+        self.starting_since = (self.starting_since if self.starting_since is not None else now) if starting else None
+        if not healthy or (not starting and oldest is not None and oldest > cfg.stall_wait_s):
+            self.good_since = None
+            return False
+        if self.good_since is None:
+            self.good_since = now
+        if now - self.good_since < self.window_s:
+            return False
+        if oldest is not None and oldest >= cfg.stall_restore_wait_s and (
+                self.starting_since is None or now - self.starting_since < cfg.stall_restore_cap_s):
+            return False
+        # Jobs that wait and are started prove a working server. An empty queue, or a wait with no start yet, does not.
+        return (starting and oldest is not None) or (
+            self.calm_since is not None and now - self.calm_since >= self.window_s)
+
+    def stuck_classes(self, cfg, now, view):
+        """Records of one regular class that starts nothing while another one does: the pool rule leaves it alone."""
+        records = []
+        for kind in cfg.stall_classes if view is not None else ():
+            wait, idle = view.waits[kind], self.idle_s(now, kind)
+            if kind in self.stuck:
+                if view.bound[kind] or wait is None or self.verdict == "stalled":
+                    why = "started" if view.bound[kind] else "no_wait" if wait is None else "pool_stalled"
+                    records.append(self.record(now, "class_stuck_end", **{"class": kind}, start=self.stuck.pop(kind),
+                                               end=now, why_ended=why))
+            elif (self.verdict == "ok" and view.total and idle is not None and idle >= cfg.stall_no_start_s
+                    and wait is not None and wait > cfg.stall_wait_s):
+                self.stuck[kind] = now
+                records.append(self.record(now, "class_stuck", **{"class": kind}, start=now, end=None,
+                                           class_no_start_s=round(idle, 1)))
+        return records
+
+    def record(self, now, event, **fields):
+        """One line of stall-report.jsonl: what happened and the numbers behind it."""
+        if self.mode != "act" and event in ("switch", "return"):
+            event = f"would_{event}"
+        return {"v": 1, "t": now, "event": event, "mode": self.mode, **fields, **self.numbers(now)}
+
+    def numbers(self, now):
+        view, idle = self.view, self.idle_s(now)
+        return {
+            "verdict": self.verdict,
+            "why": self.why,
+            "active": self.active,
+            "hold": self.held,
+            "waits": view and view.waits,
+            "bound": view and view.bound,
+            "bound_300": view and view.total,
+            "bound_600": view and view.bound_600,
+            "no_start_s": None if idle is None else round(idle, 1),
+            "uptime_s": view and view.uptime_s,
+            "pressure": self.pressure,
+        }
+
+    def return_at(self, now):
+        """The earliest time the routes can return, or None while the healthy window is not running or is over."""
+        if not self.active or self.good_since is None or self.good_since + self.window_s <= now:
+            return None
+        return self.good_since + self.window_s
+
+    def state(self, now):
+        """The `stall` block of state.json, which `restore` reads back after a restart."""
+        return {
+            "mode": self.mode,
+            **self.numbers(now),
+            "since": self.since,
+            "reason": self.reason,
+            "window_s": self.window_s,
+            "healthy_since": self.good_since if self.active else None,
+            "return_at": self.return_at(now),
+            "stuck": dict(self.stuck),
+            "last_switch": self.last_switch,
+            "last_return": self.last_return,
+        }
+
+    @classmethod
+    def restore(cls, cfg, saved, now):
+        """The watch a guard that stopped left behind: an open stall and the last return, however old, so a restart
+        neither sends runs back to a stuck server nor records the same switch twice. What it saw of the starts is
+        not taken over: a new stall needs a fresh `stall_no_start_s`. Another mode's state, or none, restores nothing."""
+        watch = cls(cfg.stall_mode)
+        if not isinstance(saved, dict) or saved.get("mode") != cfg.stall_mode:
+            return watch
+
+        def past(value):
+            return is_number(value) and value <= now
+
+        last = saved.get("last_return")
+        if isinstance(last, dict) and past(last.get("t")) and is_number(last.get("window_s")):
+            watch.last_return = last
+        watch.last_switch = saved["last_switch"] if isinstance(saved.get("last_switch"), dict) else None
+        if saved.get("active") is True:
+            watch.active = True
+            watch.since = saved["since"] if past(saved.get("since")) else now
+            watch.reason = saved["reason"] if isinstance(saved.get("reason"), str) else "starts_stalled"
+            watch.window_s = max(cfg.restore_after_s, saved["window_s"] if is_number(saved.get("window_s")) else 0.0)
+        stuck = saved.get("stuck")
+        watch.stuck = {kind: at for kind, at in (stuck if isinstance(stuck, dict) else {}).items()
+                       if kind in cfg.stall_classes and past(at)}
+        return watch
+
+
 # ------------------------------------------------------------------------- guard
 
 
 class Guard:
     def __init__(
         self, cfg, variables, clock=time.time, scheduler_probe=None, fcd_probe=None, public_probe=None,
-        root_free_probe=None,
+        root_free_probe=None, pressure_probe=None,
     ):
         self.cfg, self.variables, self.clock = cfg, variables, clock
         self.scheduler_probe = scheduler_probe or (lambda: probe_scheduler(self.cfg))
         self.fcd_probe = fcd_probe or (lambda: probe_fcd(self.cfg))
         self.public_probe = public_probe or self.probe_public
         self.root_free_probe = root_free_probe or (lambda: probe_root_free(self.cfg))
+        self.pressure_probe = pressure_probe or (lambda: probe_pressure(self.cfg))
+        self.starts = (None, "scheduler_unreachable")  # this tick's Starts, or why there is none
+        self.stall = StallWatch(cfg.stall_mode)
         self.warnings = []  # named conditions shown with the state that change no route (root_free_low)
         self.root_level = None  # the last root free level logged
         self.desired = None  # "on", "off", or None until the first decision
@@ -813,7 +1198,12 @@ class Guard:
         return self.cfg.root / "guard"
 
     def write_state(self, now, reasons):
-        cfg = self.cfg
+        cfg, stall = self.cfg, self.stall
+        healthy_since = stall.good_since if stall.acting else self.healthy_since
+        if stall.acting:
+            restore_at = stall.return_at(now)
+        else:
+            restore_at = healthy_since + cfg.restore_after_s if healthy_since is not None and self.desired != "on" else None
         self.save_state({
             "v": 1,
             "at": now,
@@ -828,16 +1218,28 @@ class Guard:
             "capacity": self.capacity.reasons,
             "capacity_restore_s": cfg.capacity_restore_s,
             "queue_wait": self.queue_wait,
-            "healthy_since": self.healthy_since,
-            "restore_at": self.healthy_since + cfg.restore_after_s
-            if self.healthy_since is not None and self.desired != "on"
-            else None,
+            "healthy_since": healthy_since,
+            "restore_at": restore_at,
             "permission": self.permission,
             "routes": self.routes,
             "pending": self.pending is not None,
             "error": self.error,
             "maintenance_hold": self.hold_view,
+            **({"stall": stall.state(now)} if cfg.enabled and stall.mode != "off" else {}),
         })  # fmt: skip
+
+    def restore_stall(self):
+        """Take over what a guard that stopped knew of a stall (`run` calls this once; `check` must not, as it writes
+        nothing). A stall it had turned the routes off for is this guard's decision too, so they stay off."""
+        if not self.cfg.enabled or self.cfg.stall_mode == "off":
+            return
+        try:
+            state = json.loads((self.directory / "state.json").read_text())
+        except (OSError, ValueError):
+            return
+        self.stall = StallWatch.restore(self.cfg, state.get("stall") if isinstance(state, dict) else None, self.clock())
+        if self.stall.acting:
+            self.desired = "off"
 
     def load_full(self):
         """The backlogs a guard that stopped moments ago knew of, so a restart (an install) does not read a
@@ -887,6 +1289,25 @@ class Guard:
         except OSError as error:
             log("flip_record_failed", error=repr(error)[:200])
 
+    def record_stall(self, record):
+        """Append to stall-report.jsonl, cut to its newest half once it is over STALL_REPORT_MAX_BYTES. The `inputs`
+        lines, one every few minutes, stay out of the journal."""
+        if record["event"] != "inputs":
+            log("stall", **{("stall_event" if key == "event" else key): value for key, value in record.items()})
+        path = self.directory / "stall-report.jsonl"
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(path, "a") as handle:
+                handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+                size = handle.tell()
+            if size > STALL_REPORT_MAX_BYTES:
+                kept = path.read_bytes()[-STALL_REPORT_MAX_BYTES // 2:]
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_bytes(kept[kept.index(b"\n") + 1:])
+                os.replace(tmp, path)
+        except (OSError, ValueError) as error:
+            log("stall_record_failed", error=repr(error)[:200])
+
     # --- one pass
 
     def observe(self):
@@ -895,11 +1316,14 @@ class Guard:
         service, immediate = [], []
         self.capacity = unknown_capacity(self.cfg.known_classes)
         self.queue_wait = None
+        self.starts = (None, "scheduler_unreachable")
         try:
             status, reason = self.scheduler_probe()
             if reason:
                 service.append(reason)
             else:
+                if self.cfg.stall_mode != "off":
+                    self.starts = (read_starts(status, self.cfg.stall_classes), "status_invalid")
                 explained = {}
                 service, immediate = judge(self.cfg, status, explained, self.full, self.last_full_at,
                                          self.released_at)
@@ -969,8 +1393,11 @@ class Guard:
         if not cfg.enabled:
             self.full = {}  # nothing it knew while off can explain a queue later
             self.hold_view = None
+            self.drop_stall(now)
             self.write_state(now, [])
             return
+        if self.stall.mode != cfg.stall_mode:
+            self.drop_stall(now)
         if self.full:
             self.last_full_at = now
         hold = self.read_hold(now)
@@ -1002,11 +1429,46 @@ class Guard:
             reasons_for_flip = [f"maintenance_hold:{hold.reason}"]
         else:
             reasons_for_flip = reasons
+        was_acting = self.stall.acting
+        if self.watch_starts(now, hold, not reasons):
+            # Runs already go to Blacksmith; neither a hold nor another rule's health sends them back to a stuck server.
+            reasons = reasons_for_flip = [self.stall.reason, *reasons]
+            decision = "off"
         if decision and decision != self.desired:
             self.decide(now, decision, reasons_for_flip)
         self.track_full(now)
+        if self.stall.acting and not was_acting:
+            self.write_state(now, reasons)  # before the first route goes: a guard killed in between still knows why
         self.converge(now)
         self.write_state(now, reasons)
+
+    def watch_starts(self, now, hold, healthy):
+        """One step of the stall rule. Whether a stall keeps the routes off (never in "report")."""
+        cfg = self.cfg
+        if cfg.stall_mode == "off":
+            return False
+        try:
+            pressure = self.pressure_probe()
+            if pressure is None and cfg.stall_mode == "act":  # "report" changes no field but its own
+                self.warnings.append("stall_pressure_unreadable")
+            grace = cfg.queued_unserved_s + cfg.capacity_restore_s
+            held = ("maintenance_hold" if hold is not None else "hold_grace" if self.released_at is not None
+                    and 0 <= now - self.released_at <= grace else None)
+            for record in self.stall.step(cfg, now, *self.starts, held=held, healthy=healthy, pressure=pressure):
+                self.record_stall(record)
+        except Exception as error:  # noqa: BLE001 - a fault here must not stop the rules above
+            log("stall_check_failed", error=repr(error)[:300])
+        return self.stall.acting
+
+    def drop_stall(self, now):
+        """Start the stall watch over in the configured mode. A stall it was acting on is dropped, and the other
+        rules' healthy window starts now: they called the server healthy all along."""
+        before, self.stall = self.stall, StallWatch(self.cfg.stall_mode)
+        if before.acting:
+            self.healthy_since = None
+        if before.active:
+            self.record_stall({**before.record(now, "dropped"), "since": before.since, "reason": before.reason,
+                               "to_mode": self.cfg.stall_mode if self.cfg.enabled else "disabled"})
 
     def converge(self, now):
         """Hold the variables at what was decided; with no decision yet, only look."""
@@ -1317,7 +1779,8 @@ def offhost_unset_command(args, opener=urllib.request.urlopen, jwt=github_app.ap
 def run(root, config_path, stop):
     cfg = load_config(config_path, root=root)
     guard = Guard(cfg, Variables(cfg.repo, Credential(cfg), routes=cfg.routes))
-    log("started", enabled=cfg.enabled, classes=cfg.classes)
+    guard.restore_stall()
+    log("started", enabled=cfg.enabled, classes=cfg.classes, stall_mode=cfg.stall_mode)
     while not stop.is_set():
         try:
             fresh = load_config(config_path, root=root)  # edits apply without a restart

@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import contextlib
+import dataclasses
+import datetime
 import io
 import json
 import os
@@ -17,10 +19,12 @@ import urllib.parse
 
 import ci_classes
 import ci_names
+import dynamic_admission
 import github_app
 import maintenance_hold
 import route_guard
 import scheduler
+import stall_replay
 
 # The test deployment: nine routes, an off-host extra route and a public URL, as an off-host copy of config.json
 # would hold them. The guard has no built-in routes; every test takes them from here.
@@ -2110,6 +2114,8 @@ class JudgeTests(unittest.TestCase):
         service, immediate = route_guard.judge(self.cfg(), status)
         self.assertEqual(service, [])
         self.assertEqual(immediate, ["queued_unserved:small:200s"])
+        starts = route_guard.read_starts(status, REGULAR)
+        self.assertEqual((starts.waits["small"], starts.total, starts.bound_600), (200.0, 0, 0))
 
 
 class ConfigTests(unittest.TestCase):
@@ -2179,6 +2185,44 @@ class ConfigTests(unittest.TestCase):
             )
         self.assertEqual(cfg.restore_after_s, 120.0)
         self.assertFalse(cfg.enabled)  # arming is the config file's decision alone
+
+    def test_the_stall_check_is_off_by_default_and_an_unknown_mode_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            cfg = route_guard.load_config(self.write(tmp), env={"GUARD_STALL_MODE": "act"}, root=tmp)
+            self.assertEqual(cfg.stall_mode, "off")  # the config file alone decides, so "off" there is always enough
+            self.assertEqual((cfg.stall_wait_s, cfg.stall_no_start_s, cfg.stall_restore_wait_s, cfg.stall_restore_cap_s,
+                              cfg.stall_repeat_s), (300, 420, 480, 3600, 7200))
+            self.assertEqual(cfg.stall_classes, REGULAR)  # of the default ones, those the config knows; never fast
+            for section, refused in (
+                ({"stall_mode": "on"}, "stall_mode"), ({"stall_mode": None}, "stall_mode"), ({"stall_mode": False}, "stall_mode"),
+                ({"stall_classes": ["huge"]}, "stall_classes"), ({"stall_classes": []}, "stall_classes"),
+                ({"stall_classes": "small"}, "stall_classes"), ({"stall_no_start_s": 299}, "stall_no_start_s"),
+                ({"stall_wait_s": -1}, "stall_wait_s"),
+                ({"stall_mode": "act", "known_classes": ["fast"], "route_variables": {"RUNNER_LINUX_X64_FAST": "fast"}},
+                 "stall_classes"),
+            ):
+                with self.subTest(section), self.assertRaisesRegex(ValueError, refused):
+                    route_guard.load_config(self.write(tmp, **section), env={}, root=tmp)
+            env = {"GUARD_STALL_NO_START_S": "600", "GUARD_STALL_CLASSES": "small, large"}
+            cfg = route_guard.load_config(self.write(tmp, stall_mode="report"), env=env, root=tmp)
+            self.assertEqual((cfg.stall_mode, cfg.stall_no_start_s, cfg.stall_classes), ("report", 600.0, ("small", "large")))
+
+    def test_recovered_pressure_is_what_the_scheduler_calls_recovered(self):
+        self.assertEqual({name: default for name, default in route_guard.PRESSURE_RECOVER.values()},
+                         {name: dynamic_admission.DEFAULTS[name] for name, _ in route_guard.PRESSURE_RECOVER.values()})
+        self.assertEqual(route_guard.STALL_WINDOW_S, min(scheduler.RUNNER_HEALTH_WINDOWS_S))
+        with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
+            path = self.write(tmp)
+            path.write_text(json.dumps({**json.loads(path.read_text()), "scheduler": {"dynamic_admission": {"io_full_recover": 3}}}))
+            cfg = route_guard.load_config(path, env={"GUARD_PRESSURE_PATH": tmp}, root=tmp)
+            self.assertEqual(cfg.pressure_recover["io_full"], 3.0)
+            for resource in ("memory", "cpu", "io"):
+                self.assertIsNone(route_guard.probe_pressure(cfg))  # until all three are there
+                (Path(tmp) / resource).write_text("some avg10=2.50 avg60=0 avg300=0 total=1\nfull avg10=3.00 avg60=0 avg300=0 total=1\n")
+            found = route_guard.probe_pressure(cfg)
+            self.assertEqual(found, {"memory_some": 2.5, "cpu_some": 2.5, "io_full": 3.0})
+            self.assertFalse(route_guard.calm(found, cfg.pressure_recover))  # at the level is not under it
+            self.assertTrue(route_guard.calm({**found, "io_full": 2.9}, cfg.pressure_recover))
 
     def test_unknown_classes_and_repositories_are_refused(self):
         with tempfile.TemporaryDirectory(prefix="guard-test-") as tmp:
@@ -2740,6 +2784,699 @@ class ScopedTokenTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.mint(FakeGithub(), jwt=failing)
         self.assertFalse(os.path.exists(seen["path"]))  # not left behind on failure either
+
+
+REGULAR = ("small", "medium", "large")  # the default stall classes this test's config knows
+CALM = {"memory_some": 1.0, "cpu_some": 5.0, "io_full": 0.5}
+STRAINED = {**CALM, "io_full": 22.0}
+
+
+class StallCase(GuardCase):
+    """A server that is up and healthy by every other rule: a job that waits, waits for room."""
+
+    mode = "act"
+
+    def setUp(self):
+        self.bound = dict.fromkeys((*REGULAR, "fast"), 3)  # jobs bound in 300 s
+        self.stopped_at = {}  # class -> when it started its last job: its window empties 300 s later
+        self.waiting_since = {}  # class -> when its oldest job queued
+        self.uptime = 90_000.0
+        self.pressure = CALM
+        self.others = {}  # another served repository -> its jobs bound per class in 300 s
+        self.drop_field = None  # applied to each status
+        super().setUp()
+        self.admission = True
+
+    def make(self, **overrides):
+        guard = super().make(**{"stall_mode": self.mode, "stall_classes": REGULAR, **overrides})
+        guard.pressure_probe = lambda: self.pressure
+        return guard
+
+    def probe_scheduler(self):
+        now = self.clock()
+        self.unserved = {kind: now - at for kind, at in self.waiting_since.items()}
+        self.refusing = "io_pressure" if self.unserved else None
+        bound = {kind: 0 if kind in self.stopped_at and now - self.stopped_at[kind] > 300 else count
+                 for kind, count in self.bound.items()}
+        self.runner_health_windows = {**runner_health_windows(300, **{k: (0, n) for k, n in bound.items()}),
+                                      **runner_health_windows(600, **{k: (0, n) for k, n in self.bound.items()})}
+        status, reason = super().probe_scheduler()
+        if status is not None:
+            status["uptime_s"] = self.uptime
+            if self.others:
+                status["repositories"] = {name: {"runner_health_windows": {
+                    **runner_health_windows(300, **{k: (0, n) for k, n in counts.items()}),
+                    **runner_health_windows(600, **{k: (0, n) for k, n in counts.items()}),
+                }} for name, counts in self.others.items()}
+            if self.drop_field:
+                self.drop_field(status)
+        return status, reason
+
+    def stop_starting(self, *kinds, wait=True):
+        for kind in kinds or REGULAR:
+            self.stopped_at[kind] = self.clock()
+            if wait:
+                self.waiting_since[kind] = self.clock()
+
+    def recover(self):
+        self.stopped_at, self.waiting_since = {}, {}
+
+    def until(self, routes, most=4 * 3600):
+        """Seconds until the guard's decision is `routes`."""
+        start = self.clock()
+        while self.guard.desired != routes:
+            self.assertLess(self.clock() - start, most)
+            self.tick()
+        return self.clock() - start
+
+    def report(self, *events):
+        path = self.tmp / "guard" / "stall-report.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [line for line in lines if not events or line["event"] in events]
+
+
+class StallActTests(StallCase):
+    def test_a_stall_unsets_every_route_with_its_numbers_and_they_return_after_ten_healthy_minutes(self):
+        self.arm()
+        self.stop_starting()
+        self.assertLessEqual(self.until("off"), 450)  # 420 s without a start, plus a tick to see it
+        self.assertEqual(self.routes_on(), [])
+        flip = self.flips()[-1]
+        self.assertRegex(flip["reasons"][0], r"^starts_stalled:small:4\d\ds:no_start=4\d\ds$")
+        state = self.state()
+        self.assertEqual((state["desired"], state["healthy"], state["reasons"]), ("off", False, flip["reasons"]))
+        self.assertEqual((state["stall"]["active"], state["stall"]["since"]), (True, flip["t"]))
+        self.run_for(5 * 3600)  # it stays stuck for hours, "full" and healthy by every other rule
+        self.assertEqual((self.routes_on(), len(self.flips())), ([], 2))
+        self.recover()
+        self.assertEqual(self.until("on"), 615)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        [switched, returned] = self.report("switch", "return")
+        self.assertEqual((switched["reason"], switched["bound_300"]), (flip["reasons"][0], 0))
+        self.assertGreaterEqual(switched["no_start_s"], 420)
+        self.assertEqual((returned["since"], returned["pressure"]), (switched["t"], CALM))
+
+    def test_a_second_stall_within_two_hours_waits_twenty_minutes_then_forty_and_never_longer(self):
+        self.arm()
+        for window in (600, 1200, 2400, 2400):
+            self.stop_starting()
+            self.until("off")
+            self.recover()
+            self.assertEqual(self.until("on"), window + 15)
+        self.run_for(7200)
+        self.stop_starting()
+        self.until("off")
+        self.recover()
+        self.assertEqual(self.until("on"), 615)
+
+    def test_an_emptied_queue_returns_only_once_the_pressure_has_been_low_for_the_whole_window(self):
+        self.arm()
+        self.stop_starting()
+        self.pressure = STRAINED
+        self.until("off")
+        self.waiting_since = {}  # every waiting run is cancelled; the server is as stuck as before
+        self.run_for(6 * 3600)
+        self.assertEqual(self.routes_on(), [])
+        self.pressure = CALM
+        self.run_for(300)
+        self.pressure = STRAINED
+        self.tick()
+        self.pressure = CALM
+        self.assertEqual(self.until("on"), 615)
+
+    def test_unreadable_pressure_is_a_warning_and_never_a_way_back(self):
+        self.arm()
+        self.stop_starting()
+        self.until("off")
+        self.waiting_since, self.pressure = {}, None
+        self.run_for(3 * 3600)
+        self.assertEqual(self.routes_on(), [])
+        self.assertIn("stall_pressure_unreadable", self.state()["warnings"])
+        self.waiting_since = {"small": self.clock()}  # a job waits, and jobs start: that proves the server works
+        self.stopped_at = {}
+        self.assertLess(self.until("on"), 700)
+
+    def test_an_old_backlog_returns_once_under_eight_minutes_or_after_an_hour_of_starts(self):
+        self.arm()
+        self.stop_starting()
+        self.until("off")
+        self.run_for(1800)
+        self.stopped_at = {}  # jobs start again; medium's oldest still waits
+        self.waiting_since = {"medium": self.waiting_since["medium"]}
+        self.assertAlmostEqual(self.until("on"), 3600, delta=15)
+        self.stop_starting()
+        self.until("off")
+        self.run_for(1800)
+        self.stopped_at = {}
+        self.run_for(1800)
+        self.assertEqual(self.guard.desired, "off")
+        self.stop_starting(wait=False)  # the starts stop again, so the hour starts over
+        self.run_for(1200)
+        self.stopped_at = {}
+        self.run_for(1800)
+        maintenance_hold.write(self.tmp, maintenance_hold.Hold("short", self.clock(), 120.0))
+        self.run_for(120)  # too short to empty the window of starts, and the hour starts over all the same
+        self.assertAlmostEqual(self.until("on"), 3600, delta=15)
+
+    def test_another_rules_ill_health_restarts_the_healthy_window(self):
+        self.arm()
+        self.stop_starting()
+        self.until("off")
+        self.recover()
+        self.run_for(500)
+        self.fcd = "fcd_degraded"
+        self.tick()
+        self.assertEqual(self.state()["reasons"][1:], ["fcd_degraded"])
+        self.fcd = None
+        self.assertEqual(self.until("on"), 615)
+
+    def test_a_hold_never_ends_a_stall_and_never_starts_one(self):
+        """Every other switch is undone by a hold at once; this one is not: the hold would send CI to a stuck server."""
+        self.arm()
+        maintenance_hold.write(self.tmp, maintenance_hold.Hold("patch", self.clock(), 1800.0))
+        self.stop_starting()
+        self.run_for(1200)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        maintenance_hold.path(self.tmp).unlink()
+        self.run_for(405)  # the released hold's grace, and the watch that began with the release
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertLessEqual(self.until("off"), 45)
+        maintenance_hold.write(self.tmp, maintenance_hold.Hold("repair", self.clock(), 1800.0))
+        self.run_for(900)
+        self.assertEqual((self.routes_on(), self.state()["maintenance_hold"]["status"]), ([], "active"))
+        self.recover()
+        maintenance_hold.path(self.tmp).unlink()
+        self.assertEqual(self.until("on"), 615)
+
+    def test_time_under_a_hold_proves_no_recovery(self):
+        """The scheduler starts no VM under a hold, so a stuck server with an empty queue looks idle and calm."""
+        for before in (0, 450):  # the hold begins with the stall, or with most of the healthy window behind it
+            for ends in ("released", "expired"):
+                with self.subTest(before=before, ends=ends):
+                    self.clock.advance(7200)  # so that this stall is not a repeat, with a healthy window twice as long
+                    self.guard = self.make()
+                    self.arm()
+                    self.stop_starting()
+                    self.until("off")
+                    self.waiting_since = {}
+                    self.run_for(before)
+                    maintenance_hold.write(self.tmp, maintenance_hold.Hold("repair", self.clock(), 1800.0))
+                    self.run_for(1785)
+                    stall = self.state()["stall"]
+                    self.assertEqual((self.routes_on(), stall["healthy_since"], stall["return_at"]), ([], None, None))
+                    watch = self.guard.stall
+                    self.assertEqual((watch.good_since, watch.calm_since, watch.starting_since), (None, None, None))
+                    if ends == "released":
+                        maintenance_hold.path(self.tmp).unlink()
+                    self.run_for(600)
+                    self.assertEqual(self.routes_on(), [])
+                    self.assertLessEqual(self.until("on"), 30)
+                    maintenance_hold.path(self.tmp).unlink(missing_ok=True)
+                    self.recover()
+
+    def test_a_healthy_server_that_started_nothing_under_a_hold_is_not_stalled_when_the_hold_ends(self):
+        """The scheduler starts no VM under a hold, so jobs pile up and the window of starts is empty when it ends."""
+        for ends in ("expired", "released"):
+            with self.subTest(ends):
+                self.recover()
+                self.arm()
+                flips = len(self.report("switch"))
+                maintenance_hold.write(self.tmp, maintenance_hold.Hold("swap", self.clock(), 1800.0))
+                self.stop_starting()
+                self.run_for(1785)
+                if ends == "released":
+                    maintenance_hold.path(self.tmp).unlink()
+                self.run_for(390)  # the first VMs are slow to come up
+                self.assertEqual(self.routes_on(), SMALL_ROUTES)
+                self.stopped_at = {}  # jobs start; the oldest of the backlog still waits
+                self.run_for(600)
+                self.assertEqual((self.routes_on(), len(self.report("switch"))), (SMALL_ROUTES, flips))
+                maintenance_hold.path(self.tmp).unlink(missing_ok=True)
+
+    def test_a_short_hold_the_scheduler_was_silent_through_starts_the_watch_again_too(self):
+        self.arm()
+        self.stop_starting()
+        self.run_for(30)
+        maintenance_hold.write(self.tmp, maintenance_hold.Hold("restart", self.clock(), 1800.0))
+        self.scheduler_down = True
+        self.run_for(240)
+        self.scheduler_down = False
+        maintenance_hold.path(self.tmp).unlink()
+        self.run_for(405)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        self.assertLessEqual(self.until("off"), 45)
+
+    def test_a_guard_killed_while_it_unsets_the_routes_still_knows_the_stall(self):
+        self.arm()
+        self.stop_starting()
+        self.guard.converge = mock.Mock(wraps=self.guard.converge)
+
+        def killed(now):
+            if self.guard.desired == "off":
+                raise KeyboardInterrupt  # no handler in the guard sees this, as with a kill
+
+        self.guard.converge.side_effect = killed
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_for(900)
+        (self.tmp / "guard" / "state.json").write_text(json.dumps(self.state()))
+        self.guard = self.make()
+        self.guard.restore_stall()
+        self.waiting_since, self.pressure = {}, STRAINED  # the waiting runs are cancelled
+        self.run_for(3600)
+        self.assertEqual((self.guard.desired, self.routes_on()), ("off", []))
+
+    def test_a_restarted_guard_keeps_the_routes_off_and_a_check_writes_nothing(self):
+        self.arm()
+        self.stop_starting()
+        self.until("off")
+        (self.tmp / "guard" / "state.json").write_text(json.dumps(self.state()))
+        self.gh.vars["RUNNER_LINUX_X64_SMALL"] = SMALL  # set by hand while the guard was down
+        self.guard = self.make()
+        before = len(self.gh.writes())
+        self.guard.observe()
+        self.guard.converge(self.clock())  # what `check` does
+        self.assertEqual(len(self.gh.writes()), before)
+        self.guard = self.make()
+        self.guard.restore_stall()
+        self.run_for(3600)
+        self.assertEqual((self.routes_on(), self.state()["desired"]), ([], "off"))
+        self.assertEqual(len(self.report("switch")), 1)
+        self.recover()
+        self.assertEqual(self.until("on"), 615)
+
+    def test_the_mode_set_to_off_mid_stall_leaves_the_return_to_the_ordinary_rule(self):
+        self.arm()
+        self.stop_starting()
+        self.until("off")
+        self.run_for(3600)
+        self.guard.cfg = dataclasses.replace(self.guard.cfg, stall_mode="off")
+        self.assertEqual(self.until("on"), 615)  # 600 healthy seconds from the change, though the server is still stuck
+        self.assertNotIn("stall", self.state())
+        self.run_for(3600)
+        self.assertEqual(self.routes_on(), SMALL_ROUTES)
+        [dropped] = self.report("dropped")
+        self.assertEqual(dropped["to_mode"], "off")
+
+    def test_a_guard_with_no_decision_yet_still_turns_the_routes_off(self):
+        self.gh.vars.update({name: SMALL for name in SMALL_ROUTES})
+        self.stop_starting()
+        self.assertLessEqual(self.until("off"), 450)
+        self.assertEqual(self.routes_on(), [])
+
+
+class StallVerdictTests(StallCase):
+    """When there is a stall, and when nothing can be said. In "report", where the would-switch shows it."""
+
+    mode = "report"
+
+    def stalls_after(self, most=3600):
+        start = self.clock()
+        while not self.report("would_switch"):
+            if self.clock() - start >= most:
+                return None
+            self.tick()
+        return self.clock() - start
+
+    def test_one_start_every_five_minutes_is_a_busy_server_however_long_jobs_wait(self):
+        self.arm()
+        self.stop_starting()
+        for _ in range(12):
+            self.run_for(300)
+            self.stopped_at["small"] = self.clock()  # one small job starts
+        self.assertGreaterEqual(self.state()["stall"]["waits"]["small"], 1800)
+        self.assertEqual(self.report("would_switch"), [])
+
+    def test_fast_jobs_that_keep_starting_do_not_hide_a_stall(self):
+        self.arm()
+        self.stop_starting()  # the regular classes; `fast` goes on
+        self.assertLessEqual(self.stalls_after(), 450)
+        self.assertEqual(self.guard.starts[0].bound, dict.fromkeys(REGULAR, 0))
+
+    def test_a_server_busy_with_another_repositorys_jobs_is_not_stuck(self):
+        self.arm()
+        self.others = {"o/idle": {}, "o/busy": {"medium": 2}}
+        self.stop_starting()  # none of the primary's
+        self.run_for(1800)
+        stall = self.state()["stall"]
+        self.assertGreater(stall["waits"]["small"], 1700)
+        self.assertEqual((stall["verdict"], stall["bound"]), ("ok", {"small": 0, "medium": 2, "large": 0}))
+        self.assertEqual(self.report("would_switch"), [])
+        self.assertEqual({record["class"] for record in self.report("class_stuck")}, {"small", "large"})
+        self.others = {"o/idle": {}, "o/busy": {"fast": 5}}  # now every repository's regular jobs have stopped
+        self.assertLessEqual(self.stalls_after(), 135)  # its window was empty 300 s after its last start
+        self.others["o/busy"] = {"small": 1}
+        self.tick()
+        self.assertIsNone(self.guard.stall.idle_s(self.clock()))
+
+    def test_a_restarted_scheduler_gives_no_verdict_before_420_seconds(self):
+        self.arm()
+        self.stop_starting()
+        self.run_for(405)
+        began, self.uptime = self.clock(), 0.0
+        while not self.report("would_switch"):
+            self.tick()
+            self.uptime = self.clock() - began
+        self.assertAlmostEqual(self.clock() - began, 420, delta=30)
+        self.assertIn("scheduler_started", {line["why"] for line in self.report("inputs")})
+
+    def test_a_restarted_guard_gives_no_verdict_before_it_has_watched_for_420_seconds(self):
+        self.stop_starting()
+        self.clock.advance(3600)
+        self.assertAlmostEqual(self.stalls_after(), 420, delta=30)
+
+    def test_a_missing_or_malformed_field_starts_the_watch_again(self):
+        def drop(*path, value=None):
+            def apply(status):
+                node = status
+                for key in path[:-1]:
+                    node = node[key]
+                if value is None:
+                    del node[path[-1]]
+                else:
+                    node[path[-1]] = value
+            return apply
+
+        window = ("runner_health_windows", "300", "medium", "job_bound")
+        for name, damage in {
+            "no uptime": drop("uptime_s"), "no windows": drop("runner_health_windows"), "no count": drop(*window),
+            "a count of true": drop(*window, value=True), "a negative count": drop(*window, value=-1),
+            "a text wait": drop("queue", "small", "oldest_unserved_s", value="500"),
+            "no wait": drop("queue", "small", "oldest_unserved_s"),
+            "more in 300 s than in 600 s": drop(*window, value=9),
+            "repositories not an object": drop("repositories", value=[]),
+            "a repository with no windows": drop("repositories", "o/other", value={}),
+            "a repository's negative count": drop("repositories", "o/other", *window, value=-1),
+            "a repository's missing class": drop("repositories", "o/other", *window[:-1]),
+        }.items():
+            with self.subTest(name):
+                shutil.rmtree(self.tmp / "guard", ignore_errors=True)
+                self.recover()
+                self.others = {"o/other": {}}
+                self.guard = self.make()
+                self.run_for(450)
+                self.stop_starting()
+                self.run_for(405)
+                self.drop_field = damage
+                self.tick()
+                self.assertEqual(self.state()["stall"]["why"], "status_invalid")
+                self.drop_field = None
+                self.assertAlmostEqual(self.stalls_after(), 420, delta=30)
+
+    def test_a_scheduler_that_does_not_answer_for_a_moment_keeps_the_watch_and_a_long_silence_does_not(self):
+        self.arm()
+        self.stop_starting()
+        self.run_for(330)
+        self.scheduler_down = True
+        self.tick()
+        self.assertEqual(self.state()["stall"]["verdict"], "unknown")
+        self.scheduler_down = False
+        self.assertLessEqual(self.stalls_after(), 105)  # as if it had answered
+        self.guard = self.make()
+        shutil.rmtree(self.tmp / "guard")
+        self.run_for(300)
+        self.scheduler_down = True
+        self.run_for(330)
+        self.scheduler_down = False
+        self.assertAlmostEqual(self.stalls_after(), 420, delta=30)
+
+    def test_one_stuck_class_is_one_record_that_names_it_and_moves_nothing(self):
+        self.arm()
+        self.stop_starting("medium")
+        self.run_for(3600)
+        [stuck] = self.report("class_stuck", "class_stuck_end")
+        self.assertEqual((stuck["class"], stuck["end"], stuck["verdict"]), ("medium", None, "ok"))
+        self.assertGreater(stuck["waits"]["medium"], 300)
+        self.assertEqual(self.state()["stall"]["stuck"], {"medium": stuck["start"]})
+        self.recover()
+        self.tick()
+        ended = self.report("class_stuck_end")[0]
+        self.assertEqual((ended["class"], ended["start"], ended["end"]), ("medium", stuck["start"], self.clock()))
+        self.assertEqual((self.report("would_switch"), len(self.flips())), ([], 1))
+
+
+class StallReportTests(StallCase):
+    mode = "report"
+
+    def scenario(self, mode):
+        """An hour's stall and the recovery: (states, GitHub requests, flips), and the report's records apart."""
+        self.mode, self.clock.t, self.gh, self.states = mode, T0, FakeGithub(), []
+        shutil.rmtree(self.tmp / "guard", ignore_errors=True)
+        self.recover()
+        self.guard = self.make()
+        self.arm()
+        self.stop_starting()
+        self.run_for(3600)
+        self.recover()
+        self.run_for(1200)
+        return self.states, self.gh.requests, self.flips()
+
+    def test_off_and_report_leave_every_decision_state_field_and_write_as_they_were(self):
+        def unread():
+            raise AssertionError("the pressure is read with the mode off")
+
+        make = self.make
+        self.make = lambda: setattr(guard := make(), "pressure_probe", unread) or guard
+        states, requests, flips = self.scenario("off")
+        self.assertEqual(self.report(), [])
+        self.assertEqual(set(states[-1]), {
+            "v", "at", "enabled", "classes", "desired", "healthy", "reasons", "warnings", "full", "last_full_at",
+            "capacity", "capacity_restore_s", "queue_wait", "healthy_since", "restore_at", "permission", "routes",
+            "pending", "error", "maintenance_hold"})
+        self.assertEqual([flip["direction"] for flip in flips], ["on"])
+        self.assertTrue(all(state["healthy"] for state in states))  # stuck for an hour, and healthy: the outage
+        self.make = make
+        reported, also_requests, also_flips = self.scenario("report")
+        self.assertTrue(all(state.pop("stall") for state in reported))
+        self.assertEqual((reported, also_requests, also_flips), (states, requests, flips))
+        self.pressure = None  # not readable: also nothing but the stall block says so
+        unreadable, *_ = self.scenario("report")
+        self.assertTrue(all(state.pop("stall")["pressure"] is None for state in unreadable))
+        self.assertEqual(unreadable, states)
+
+    def test_the_report_has_one_would_switch_one_would_return_and_its_inputs_every_five_minutes(self):
+        self.scenario("report")
+        [switched, returned] = self.report("would_switch", "would_return")
+        self.assertEqual((switched["event"], returned["event"]), ("would_switch", "would_return"))
+        self.assertAlmostEqual(returned["t"] - switched["t"], 3600 - 420 + 600, delta=30)
+        stall = self.state()["stall"]
+        self.assertEqual((stall["last_switch"], stall["last_return"], stall["active"]), (switched, returned, False))
+        times = [line["t"] for line in self.report("inputs")]
+        self.assertLessEqual(max(b - a for a, b in zip(times, times[1:])), 300)
+        logged = [call.kwargs["stall_event"] for call in self.log.call_args_list if call.args[0] == "stall"]
+        self.assertEqual(logged, ["would_switch", "would_return"])
+
+    def test_the_report_file_is_bounded_and_keeps_its_newest_lines(self):
+        with mock.patch.object(route_guard, "STALL_REPORT_MAX_BYTES", 4000):
+            for n in range(100):
+                self.guard.record_stall({"event": "inputs", "n": n, "pad": "x" * 80})
+        path = self.tmp / "guard" / "stall-report.jsonl"
+        self.assertLess(path.stat().st_size, 4000)
+        kept = [line["n"] for line in self.report()]
+        self.assertEqual(kept, list(range(kept[0], 100)))
+
+    def test_a_fault_in_the_stall_check_stops_no_other_rule(self):
+        self.arm()
+        self.guard.stall.step = mock.Mock(side_effect=RuntimeError("bug"))
+        self.fcd = "fcd_unreachable"
+        self.run_for(75)
+        self.assertEqual(self.routes_on(), [])
+
+
+STALL_HISTORY = Path(__file__).with_name("route_guard.stall-history.json")
+PST = datetime.timezone(datetime.timedelta(hours=-8))
+
+
+def pst(at):
+    return datetime.datetime.fromtimestamp(at, PST).strftime("%b %d %H:%M")
+
+
+class StallReplayTests(unittest.TestCase):
+    """Saved windows of a real pool: one outage, three evening peaks and every maintenance hold, as the guard sees them."""
+
+    def windows(self, prefix):
+        found = [window for window in stall_replay.pool_histories(STALL_HISTORY) if window.name.startswith(prefix)]
+        self.assertTrue(found)
+        return found
+
+    def cycles(self, window, **kwargs):
+        cfg = stall_replay.config([stall_replay.POOL])
+        return stall_replay.cycles(stall_replay.replay(cfg, window.views(), window.holds, **kwargs))
+
+    def test_the_outage_switches_at_0313_and_returns_at_0845_once(self):
+        [outage] = self.windows("outage")
+        [(switched, returned, _reason)] = self.cycles(outage)
+        self.assertEqual((pst(switched), pst(returned)), ("Dec 23 03:13", "Dec 23 08:45"))
+        exact = next(at for at, wait, idle in outage.ticks if route_guard.starts_stalled({"pool": wait}, idle))
+        self.assertLessEqual(switched - exact, 30)  # what seeing starts only in 300 s windows costs
+
+    def test_an_outage_that_never_ends_keeps_the_routes_off_with_its_queue_or_without(self):
+        cut = datetime.datetime(2026, 12, 23, 8, 0, tzinfo=PST).timestamp()
+        for drained in (False, True):
+            with self.subTest(drained=drained):
+                [outage] = self.windows("outage")
+                outage.never_recovers(cut, 48 * 3600, 15, drained)
+                strained = self.cycles(outage, pressure=lambda at: STRAINED if at >= cut else CALM)
+                self.assertEqual([(pst(at), back) for at, back, _ in strained], [("Dec 23 03:13", None)])
+                if drained:  # the pressure is what holds them: with it low, an empty queue passes for health
+                    self.assertIsNotNone(self.cycles(outage)[0][1])
+
+    def test_evening_peaks_and_maintenance_holds_switch_nothing(self):
+        self.assertEqual(len(self.windows("peak")), 3)
+        for window in self.windows("peak") + self.windows("hold"):
+            with self.subTest(window.name):
+                self.assertEqual(self.cycles(window), [])
+        self.assertEqual(sum(len(window.holds) for window in self.windows("hold")), 18)
+
+    def test_the_rule_needs_both_a_long_wait_and_no_start(self):
+        for waits, idle, expected in (
+            ({"small": 301.0, "medium": None}, 420.0, ("small", 301.0)), ({"small": 300.0}, 9000.0, None),
+            ({"small": 9000.0}, 419.0, None), ({"small": 9000.0}, None, None), ({"small": None}, 9000.0, None),
+            ({"small": 301.0, "medium": 900.0}, 420.0, ("medium", 900.0)), ({}, 9000.0, None),
+        ):
+            self.assertEqual(route_guard.starts_stalled(waits, idle), expected, (waits, idle))
+
+
+class StallJobHistoryTests(StallCase):
+    """The per-class replay, and the guard's own report compared with it, on a made-up job history."""
+
+    mode = "report"
+
+    def history(self):
+        """Six hours: small and medium each start a job a minute, medium stops for the second hour, both for the fourth.
+        In the fifth and sixth another repository's jobs start alone for 20 minutes."""
+        rows = []
+        for minute in range(360):
+            for kind in ("small", "medium"):
+                stopped = 180 <= minute < 240 or (kind == "medium" and 60 <= minute < 120)
+                queued = T0 + minute * 60
+                start = (T0 + (240 if minute >= 180 else 120) * 60 if stopped else queued) + 5
+                rows.append({"job_id": len(rows), "class": kind, "t": {"queued": queued, "first_step": start, "done": start + 60}})
+        for minute in range(290, 310):
+            for row in rows:
+                if row["t"]["queued"] == T0 + minute * 60:
+                    row["t"].update(first_step=T0 + 310 * 60 + 5, done=T0 + 311 * 60)
+            rows.append({"job_id": -10 - minute, "class": "small", "repository": "o/other", "t": {
+                "queued": T0 + (minute - 60) * 60, "first_step": T0 + minute * 60, "done": T0 + (minute + 1) * 60}})
+        rows.append({"job_id": -2, "class": "medium", "t": {"queued": None, "first_step": None, "done": None}})
+        return rows
+
+    def live(self, rows, classes=REGULAR):
+        """The report the guard writes while it watches those jobs."""
+        jobs = stall_replay.JobHistory(rows, classes)
+
+        def damage(status):
+            view = jobs.view(self.clock())
+            for kind in classes:
+                status["queue"][kind]["oldest_unserved_s"] = view.waits[kind]
+                for window in status["runner_health_windows"].values():
+                    window[kind]["job_bound"] = view.bound[kind]
+
+        self.drop_field = damage
+        self.run_for(360 * 60)
+        return self.report(), jobs
+
+    def test_the_replay_and_the_live_report_agree_and_one_altered_input_is_printed(self):
+        records, jobs = self.live(self.history())
+        self.assertLess(jobs.view(T0 + 280 * 60).waits["small"] or 0, 60)  # the other repository's has waited 50 minutes
+        cfg = stall_replay.config(REGULAR)
+        replayed = stall_replay.replay(cfg, jobs.views())
+        # Medium alone in the second hour, and again while only the other repository's small jobs start.
+        self.assertEqual([r["class"] for r in replayed if r["event"] == "class_stuck"], ["medium", "medium"])
+        self.assertEqual(len(stall_replay.cycles(replayed)), 1)
+        problems, checked = stall_replay.disagreements(cfg, records, jobs)
+        self.assertEqual(problems, [])
+        self.assertGreater(checked, 70)
+
+        ours = stall_replay.JobHistory([row for row in self.history() if "repository" not in row], REGULAR)
+        self.assertEqual(len(stall_replay.cycles(stall_replay.replay(cfg, ours.views()))), 2)  # without its starts
+
+        [index] = [n for n, record in enumerate(records) if record["event"] == "inputs"
+                   and record["verdict"] == "stalled" and record["no_start_s"] > 1800][:1]
+        records[index] = {**records[index], "waits": dict.fromkeys(REGULAR, 10.0)}
+        self.settings()
+        code, out = self.compare(records)
+        self.assertEqual(code, 1)
+        self.assertIn("verdict on its own numbers: live stalled, replay ok", out)
+        self.assertIn("oldest wait, medium: live 10.0, replay", out)
+
+    def settings(self, env="", **section):
+        """The server's config.json and guard.env, where the guard reads them."""
+        (self.tmp / "guard").mkdir(exist_ok=True)
+        (self.tmp / "guard" / "guard.env").write_text(env)
+        (self.tmp / "config.json").write_text(json.dumps({
+            "repositories": ["o/r"], "github_app": {"app_id": 1, "private_key_path": "/k"},
+            "webhook": {"secret_path": "/s", "port": 9999}, "route_guard": {"route_variables": ROUTES, **section}}))
+
+    def compare(self, records, *options):
+        report, timelines = self.tmp / "guard" / "stall-report.jsonl", self.tmp / "timelines.jsonl"
+        for path, lines in ((report, records), (timelines, self.history())):
+            path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = stall_replay.main(["compare", str(report), str(timelines), *options])
+        return code, out.getvalue()
+
+    def test_compare_replays_with_the_servers_own_settings_and_the_reports_classes(self):
+        tuned = {"stall_wait_s": 900, "stall_no_start_s": 1200}
+        self.guard = self.make(**tuned, stall_classes=("medium", "fast"), restore_after_s=900)
+        self.guard.cfg = dataclasses.replace(self.guard.cfg, stall_repeat_s=60.0)
+        records, _jobs = self.live(self.history(), ("medium", "fast"))
+        self.assertTrue([record for record in records if record["event"] == "would_switch"])
+        self.settings("# tuned\nGUARD_STALL_NO_START_S=1200\nGUARD_STALL_REPEAT_S='60'\n", stall_wait_s=900,
+                      restore_after_s=900)
+        code, out = self.compare(records)  # config.json and guard.env are found beside the report
+        self.assertEqual((code, "classes medium, fast" in out), (0, True), out)
+        self.settings()  # the defaults would not agree
+        self.assertEqual(self.compare(records)[0], 1)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (self.tmp / "config.json").rename(elsewhere / "config.json")
+        code, out = self.compare(records)
+        self.assertEqual((code, "--config" in out), (2, True))  # never the defaults unasked
+        self.assertEqual(self.compare(records, "--config", str(elsewhere / "config.json"))[0], 1)
+
+    def test_compare_begins_where_the_reports_classes_last_changed(self):
+        records, _jobs = self.live(self.history())
+        self.settings()
+        older = [{**record, "t": record["t"] - 86400, "waits": {"huge": 9.0}, "bound": {"huge": 0}} for record in records[:3]]
+        code, out = self.compare(older + records)
+        self.assertEqual((code, "3 earlier report lines are left out" in out), (0, True), out)
+
+    def test_the_replay_takes_the_pressure_levels_and_overrides_of_a_config(self):
+        self.settings("GUARD_STALL_CLASSES=small,large\n", stall_mode="act")
+        path = self.tmp / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "scheduler": {"dynamic_admission": {"io_full_recover": 3}}}))
+        cfg = stall_replay.server_config(path)
+        self.assertEqual((cfg.stall_mode, cfg.stall_classes, cfg.pressure_recover["io_full"]), ("report", ("small", "large"), 3.0))
+        timelines = self.tmp / "timelines.jsonl"
+        timelines.write_text("".join(json.dumps(row) + "\n" for row in self.history()))
+        for options, classes in ((["--config", str(path)], "small, large"), ([], ", ".join(route_guard.STALL_CLASSES))):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(stall_replay.main(["jobs", str(timelines), *options]), 0)
+            self.assertIn(f"classes {classes}\n", out.getvalue())
+
+    def test_a_switch_only_one_side_has_is_a_disagreement(self):
+        records, jobs = self.live(self.history())
+        cfg = stall_replay.config(REGULAR)
+        missing = [record for record in records if record["event"] != "would_switch"]
+        self.assertEqual([(p["what"], p["live"]) for p in stall_replay.disagreements(cfg, missing, jobs)[0]],
+                         [("switch", "no")])
+
+    def test_holds_are_read_from_the_flips(self):
+        path = self.tmp / "flips.jsonl"
+        path.write_text("".join(json.dumps({"t": at, "direction": event}) + "\n" for at, event in (
+            (10, "maintenance_hold"), (20, "maintenance_hold_released"), (300, "off"),
+            (400, "maintenance_hold"), (500, "maintenance_hold_expired"))))
+        holds = stall_replay.read_holds(path)
+        self.assertEqual([stall_replay.held(holds, at, 210) for at in (15, 230, 231, 450, 501)],
+                         ["maintenance_hold", "hold_grace", None, "maintenance_hold", None])
+
+    def test_a_hold_logged_again_by_a_restarted_guard_keeps_its_first_start(self):
+        logged = [(datetime.datetime(2026, 12, 17, 3, *at, tzinfo=PST).timestamp(), event) for at, event in (
+            ((25, 27), "maintenance_hold"), ((38, 0), "maintenance_hold"), ((38, 33), "maintenance_hold_released"))]
+        path = self.tmp / "flips.jsonl"
+        path.write_text("".join(json.dumps({"t": at, "direction": event}) + "\n" for at, event in logged))
+        [hold] = stall_replay.read_holds(path)
+        self.assertEqual((hold.start, hold.end), (logged[0][0], logged[2][0]))
 
 
 STUCK_JOB_STATUS = Path(__file__).with_name("route_guard.stuck-job-status.json")

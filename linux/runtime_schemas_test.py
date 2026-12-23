@@ -171,6 +171,25 @@ class GuardDocumentTests(route_guard_test.GuardCase, SchemaCase):
         self.assertEqual([flip["ok"] for flip in self.check()], [False])
 
 
+class StallDocumentTests(route_guard_test.StallCase, SchemaCase):
+    def test_states_through_a_stall_a_stuck_class_and_unreadable_pressure_validate(self):
+        self.arm()
+        self.stop_starting("medium")
+        self.run_for(900)
+        self.stop_starting("small", "large")
+        self.until("off")
+        self.recover()
+        self.pressure = None
+        self.scheduler_down = True
+        self.tick()
+        self.scheduler_down, self.pressure = False, route_guard_test.CALM
+        self.until("on")
+        stalls = [state["stall"] for state in self.states]
+        self.assertTrue(any(stall["stuck"] for stall in stalls) and any(stall["active"] for stall in stalls))
+        for index, state in enumerate(self.states):
+            self.assertValid("guard-state", wire(state), f"state {index}")
+
+
 # ------------------------------------------------------------------ refusals
 
 
