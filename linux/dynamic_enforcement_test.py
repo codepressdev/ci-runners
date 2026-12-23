@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import dynamic_admission
 from dynamic_admission_test import SHAPE, snapshot, timeline
@@ -108,7 +108,8 @@ class DynamicEnforcementTests(SchedulerCase):
         self.readings = {"cpu_idle_cores": 100, "disk_device": "259:0", "disk_write_bps": 100,
                          "resource_error": None}
         self.sched.resource_reader.read = lambda now: dict(self.readings)
-        for policy in (self.sched.shadow_policy, self.sched.dynamic_policy):
+        rules = self.sched.pressure_rules
+        for policy in (self.sched.shadow_policy, self.sched.dynamic_policy, rules.host, rules.ci, rules.calm):
             for at in (self.clock() - 30, self.clock() - 15, self.clock()):
                 policy.observe(snapshot(at, disk_write_bps=1000), at)
         self.sched.sample_host(self.clock())
@@ -157,6 +158,70 @@ class DynamicEnforcementTests(SchedulerCase):
         capacity = {}
         self.assertEqual(route_guard.judge(cfg, self.sched.status(), capacity), ([], []))
         self.assertTrue(capacity["blocked"]["medium"].endswith(":" + signal), capacity)
+
+    async def test_pressure_samples_never_change_a_decision_or_a_refusal_reason(self):
+        """The same inputs with no sampling, calm, high, missing and failing group pressure: the same decisions."""
+        calm = dict.fromkeys(scheduler.NO_GROUP_PRESSURE, 0.0)
+
+        def unreadable():
+            raise OSError("pressure file gone")
+
+        variants = {"calm": lambda: dict(calm), "high": lambda: dict.fromkeys(calm, 90.0),
+                    "missing": lambda: dict(scheduler.NO_GROUP_PRESSURE), "failing": unreadable}
+        hosts = ({}, {"mem_psi": 45}, {"mem_psi": 17}, {"cpu_psi": 60}, {"io_full_psi": 30}, {"io_full_psi": 7},
+                 {"mem_psi": 45, "io_full_psi": 30, "mem_available_gib": 40}, {"mem_available_gib": 55},
+                 {"mem_available_gib": None}, {"slice_current": 239 * GIB, "slice_raw_current": 239 * GIB})
+        start, outcomes = self.clock(), set()
+
+        def run(classes, groups, uncounted=False):
+            """Every host in turn with a calm one after each (the recovery latches), on one scheduler."""
+            self.clock.t = start
+            self.host.group_pressure = variants["calm"]
+            self.prepare(classes=classes, warm={"medium": 2, "small": 1})
+            self.readings["disk_write_latency_ms"] = 1.0
+            self.capture_creates()
+            for kind in ("medium", "medium", "small"):
+                self.queued(kind, start)
+            if uncounted:
+                self.sched.uncovered_jobs = Mock(side_effect=RuntimeError("count failed"))
+            calm_snap, seen = dict(self.host.snap), []
+            if groups is None:
+                self.sched.sample_pressure = lambda now: None
+                self.sched.pressure_record = {}
+            else:
+                self.host.group_pressure = groups
+            for changes in hosts:
+                for snap in ({**calm_snap, **changes}, calm_snap):
+                    self.clock.t += 16
+                    self.host.snap = snap
+                    with patch.object(scheduler, "log"):
+                        self.sched.sample_host(self.clock())
+                        self.sched.plan(self.clock())
+                        self.sched.record_host(self.clock())
+                    seen.append(deepcopy((self.sched.last_decision, self.sched.shadow_view, self.sched.refusals,
+                                          self.sched.last_capacity_refusal, self.sched.router_headroom())))
+            return seen
+
+        for classes in ((), tuple(LINUX)):
+            expected = run(classes, None)
+            self.assertEqual(self.sched.pressure_record, {})
+            outcomes.update(reason for decision, *_ in expected for reason in decision["refused"])
+            for name, groups in variants.items():
+                with self.subTest(classes=classes, groups=name):
+                    self.assertEqual(run(classes, groups), expected)
+                    self.assertEqual(self.sched.pressure_record["pressure_rules"] is None, name == "failing")
+                    self.assertEqual(self.sched.pressure_record["uncovered_jobs"],
+                                     None if name == "failing" else {"medium": 2, "small": 1})
+                    self.assertEqual(self.sched.counters["pressure_rules_failed"], len(expected) if name == "failing" else 0)
+                    if name in ("missing", "failing"):
+                        self.assertLessEqual(scheduler.NO_GROUP_PRESSURE.items(), self.sched.pressure_record.items())
+            with self.subTest(classes=classes, groups="calm, queued jobs not counted"):
+                self.assertEqual(run(classes, variants["calm"], uncounted=True), expected)
+                self.assertIsNone(self.sched.pressure_record["uncovered_jobs"])
+                self.assertIsNotNone(self.sched.pressure_record["pressure_rules"])
+        # The fixtures do reach the refusals that matter here.
+        self.assertLessEqual({"memory_pressure", "cpu_pressure", "io_pressure", "available_memory", "unknown_metrics"},
+                             outcomes)
 
     async def test_router_headroom_matches_current_admission_without_changing_policy(self):
         self.prepare(warm={"medium": 12})

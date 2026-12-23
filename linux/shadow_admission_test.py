@@ -4,6 +4,7 @@ import itertools
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
@@ -78,6 +79,41 @@ class LegacyParityTests(unittest.TestCase):
             self.assertEqual(snap["mem_available_gib"], 100)
             self.assertEqual(snap["slice_raw_current"], 70 * GIB)
             self.assertEqual(snap["slice_current"], 62 * GIB)
+
+    def test_group_pressure_reads_ci_and_agent_slices_and_is_null_where_it_cannot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cgroup = root / "cgroup"
+
+            def psi(scope, memory, io):
+                scope.mkdir(parents=True, exist_ok=True)
+                for name, (some, full) in (("memory", memory), ("io", io)):
+                    (scope / f"{name}.pressure").write_text(
+                        f"some avg10={some:.2f} avg60=99.00 total=0\nfull avg10={full:.2f} avg60=99.00 total=0\n")
+
+            cfg = config(root)
+            ci = cgroup / cfg.slice
+            host = scheduler.Host(cfg, root / "proc", cgroup)
+            self.assertEqual(host.group_pressure(), scheduler.NO_GROUP_PRESSURE)  # nothing there at all
+            agents = [cgroup / f"user.slice/user-{uid}.slice/user@{uid}.service/app.slice" for uid in (1000, 1001)]
+            psi(ci, (1.5, 0.5), (4, 2))
+            psi(agents[0], (60, 40), (70, 0))
+            psi(agents[1], (3, 2), (5, 1))
+            expected = {"ci_mem_psi": 1.5, "ci_mem_full_psi": 0.5, "ci_io_full_psi": 2,
+                        "app_mem_psi": 60, "app_mem_full_psi": 40, "app_io_full_psi": 1}
+            self.assertEqual(host.group_pressure(), expected)
+            self.assertFalse(set(expected) & host.snapshot().keys())  # what live admission reads is unchanged
+            # A configured agent cgroup is the one that is read.
+            named = config(root, agent_ceiling_cgroup=str(agents[1].relative_to(cgroup)))
+            self.assertEqual(scheduler.Host(named, root / "proc", cgroup).group_pressure()["app_mem_psi"], 3)
+            # Not text, not a pressure file, and not readable as a file: null for that file only.
+            for broken in (b"\xff\xfe", b"some avg10=1.2.3 avg60=0\n", b"", None):
+                with self.subTest(broken=broken):
+                    path = ci / "memory.pressure"
+                    path.unlink()
+                    path.mkdir() if broken is None else path.write_bytes(broken)
+                    self.assertEqual(host.group_pressure(),
+                                     {**expected, "ci_mem_psi": None, "ci_mem_full_psi": None})
 
     def test_nested_operational_settings_merge_and_validate(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -162,7 +198,9 @@ class ShadowControllerTests(SchedulerCase):
             "resource_error": None,
         }
         for now in (self.clock() - 30, self.clock() - 15, self.clock()):
-            self.sched.shadow_policy.observe(snapshot(now, disk_write_bps=1000), now)
+            rules = self.sched.pressure_rules
+            for policy in (self.sched.shadow_policy, rules.host, rules.ci, rules.calm):
+                policy.observe(snapshot(now, disk_write_bps=1000), now)
 
     async def test_shadow_refusal_and_shadow_failure_leave_actual_creates_unchanged(
         self,
@@ -506,6 +544,64 @@ class ShadowControllerTests(SchedulerCase):
         self.assertLess(
             paths[0].stat().st_size // 2 * (86400 // 15), host_samples.MAX_FILE_BYTES
         )
+
+    async def test_group_pressure_and_the_four_rules_are_recorded_on_the_host_sample(self):
+        # Another group stalls the host: memory and I/O pressure are high host-wide while CI's slice is calm, there is
+        # memory to spare and the VM disk is fast.
+        self.prepare(mem_psi=45.0)
+        self.host.snap["io_full_psi"] = 30
+        self.host.groups.update(app_mem_psi=60.0)
+        rows = []
+        self.sched.host_sink = SimpleNamespace(write=lambda row: rows.append(json.loads(json.dumps(row))) or True)
+        self.sched.step()
+        await self.sched.idle()
+        self.assertEqual(self.sched.last_decision["refused"], ["memory_pressure"])
+        self.assertEqual((rows[0]["ci_mem_psi"], rows[0]["app_mem_psi"]), (0, 60))
+        rules = rows[0]["pressure_rules"]
+        self.assertIn("medium", rules["today"]["memory_pressure"])
+        for rule in ("ci", "ci_host_check", "ci_floor"):
+            self.assertNotIn("medium", [kind for kinds in rules[rule].values() for kind in kinds], rule)
+        self.assertEqual(rows[0]["uncovered_jobs"], {})
+        # The added keys are under 1 KiB a row even when every rule refuses every class for its own reason.
+        worst = {**scheduler.NO_GROUP_PRESSURE, "pressure_rules": {
+            rule: {"disk_capacity_unknown": list(LINUX)} for rule in dynamic_admission.PRESSURE_RULES},
+            "uncovered_jobs": dict.fromkeys(LINUX, 999)}
+        worst.update(dict.fromkeys(scheduler.NO_GROUP_PRESSURE, 100.25))
+        self.assertLess(len(json.dumps(worst, separators=(",", ":"))), 1024)
+
+    async def test_only_a_queued_job_with_no_vm_coming_is_recorded_as_uncovered(self):
+        # The class is wanted in every case, for its two warm VMs at least; pressure refuses it each time.
+        def queue(count, repository=None):
+            for number in range(count):
+                at = self.clock() - 5
+                self.sched.jobs[number] = scheduler.Job(number, "medium", at, queued_at=at, trusted=True, repository=repository)
+
+        def coming(count, state="creating"):
+            self.sched.vms = [scheduler.Vm("medium", id=f"vm-{number}", state=state, created_t=self.clock())
+                              for number in range(count)]
+
+        def held():
+            other = "test/other"
+            self.sched.repositories = [self.sched.cfg.repo, other]
+            self.sched.repository_backoff[other] = (self.clock() + 600, 1)
+            queue(3, other)
+
+        cases = {"only the warm target is short": (lambda: None, {}),
+                 "jobs queued, no VM": (lambda: queue(3), {"medium": 3}),
+                 "every job has a VM coming, the warm target does not": (lambda: (queue(1), coming(1)), {}),
+                 "one job more than the VMs coming": (lambda: (queue(3), coming(2)), {"medium": 1}),
+                 "the queue is another repository's, held by its backoff": (held, {})}
+        for name, (arrange, expected) in cases.items():
+            with self.subTest(name):
+                self.prepare(mem_psi=45.0)
+                rows = []
+                self.sched.host_sink = SimpleNamespace(write=lambda row: rows.append(json.loads(json.dumps(row))) or True)
+                arrange()
+                self.sched.step()
+                await self.sched.idle()
+                self.assertEqual(rows[0]["decision"]["refused"], ["memory_pressure"])
+                self.assertGreater(rows[0]["decision"]["wanted"]["medium"], 0)
+                self.assertEqual(rows[0]["uncovered_jobs"], expected)
 
     async def test_sample_fleet_identity_and_counts_are_captured_before_legacy_creates(
         self,

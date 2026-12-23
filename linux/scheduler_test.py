@@ -220,10 +220,14 @@ class FakeHost:
             "slice_max": 280 * scheduler.GIB,
             "slice_peak": 0,
         }
+        self.groups = dict.fromkeys(scheduler.NO_GROUP_PRESSURE, 0.0)
         self.procs = {}
 
     def snapshot(self):
         return dict(self.snap)
+
+    def group_pressure(self):
+        return dict(self.groups)
 
     def usage(self, pid):
         return self.procs.get(pid, {"rss_peak": None, "disk_written": None})

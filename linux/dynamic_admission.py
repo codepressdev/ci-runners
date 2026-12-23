@@ -903,3 +903,73 @@ class Policy:
                                            "used_gib": used, "headroom_gib": self.cfg["memory_start_limit_gib"] - used,
                                            "starts": len(self._memory_starts)}
         return view
+
+
+# The pressure rules PressureRules compares, in order (see its docstring). Recorded, never enforced.
+PRESSURE_RULES = ("today", "ci", "ci_host_check", "ci_floor")
+# What the last two rules call a healthy host, and how many regular machines the floor allows. Only the recorded
+# comparison reads these, so they are constants here and not settings:
+# - available memory at least this far above reserve_gib (64 GiB with a 32 GiB reserve);
+# - mean write latency of the VM disk below this. It is about 2 ms under normal load, and was 12-54 ms in a real stall;
+# - fewer regular machines than this running.
+RULE_MEMORY_MARGIN_GIB = 32.0
+RULE_DISK_LATENCY_MS = 10.0
+RULE_FLOOR_MACHINES = 3
+
+
+class PressureRules:
+    """What four memory and I/O pressure rules would decide on the same inputs. Measurement only.
+
+    Host-wide pressure rises when any group on the host stalls, so another group at its own memory limit can stop CI
+    machines. The rules differ only in the pressure they read; every other check (memory, CPU, slice limits, disk
+    write rate, forecasts) is the live one:
+
+    - ``today``: host-wide pressure;
+    - ``ci``: the pressure of CI's own slice in its place;
+    - ``ci_host_check``: ``ci``, and also refuse while the host is short of memory (``low_memory``) or the disk that
+      holds the VMs is slow (``slow_vm_disk``);
+    - ``ci_floor``: ``ci_host_check``, but below RULE_FLOOR_MACHINES regular machines pressure refuses nothing while
+      memory and that disk are known to be healthy.
+
+    Each pressure has its own Policy, because pressure also moves the learned disk capacity and the recovery latches.
+    None of them is the live or the shadow policy, and nothing here returns to a live decision. Starts are never
+    committed, so pacing (``settle``, ``memory_start_budget``) is in no rule's answer.
+    """
+
+    def __init__(self, settings):
+        self.host, self.ci, self.calm = Policy(settings), Policy(settings), Policy(settings)
+
+    def host_check(self, snap):
+        """Why the host itself is short, ``unknown_metrics`` when that cannot be told, or None when it is healthy."""
+        memory, latency = snap.get("mem_available_gib"), snap.get("disk_write_latency_ms")
+        if _number(memory) and memory < self.host.cfg["reserve_gib"] + RULE_MEMORY_MARGIN_GIB:
+            return "low_memory"
+        if _number(latency) and latency >= RULE_DISK_LATENCY_MS:
+            return "slow_vm_disk"
+        return None if _number(memory) and _number(latency) else "unknown_metrics"
+
+    def compare(self, candidates, snap, ci_mem_psi, ci_io_full_psi, regular_machines, pending, now, hard,
+                active_vcpus=None):
+        """rule -> {signal: [classes it would refuse]}; a class in none of a rule's lists would be admitted.
+
+        ``candidates``: class -> (forecast, vCPUs) of its next VM. ``hard(kind, snap)`` is the scheduler's own
+        admission check on a snapshot. Call it once per host sample.
+        """
+        snaps = {self.host: snap, self.ci: {**snap, "mem_psi": ci_mem_psi, "io_full_psi": ci_io_full_psi},
+                 self.calm: {**snap, "mem_psi": 0.0, "io_full_psi": 0.0}}
+        for policy, view in snaps.items():
+            policy.observe(view, now)
+        host = self.host_check(snap)
+        out = {rule: {} for rule in PRESSURE_RULES}
+        for kind, (forecast, vcpus) in candidates.items():
+            today, ci, calm = (
+                policy.decide(kind, forecast, view, pending, now, hard_reason=hard(kind, view),
+                              active_vcpus=active_vcpus, candidate_vcpus=vcpus)["signal"]
+                for policy, view in snaps.items())
+            # A measured shortage outranks CI's own reading; an unknown one only an admission.
+            checked = host if host in ("low_memory", "slow_vm_disk") or (host and ci == "headroom") else ci
+            floor = calm if host is None and regular_machines < RULE_FLOOR_MACHINES else checked
+            for rule, signal in zip(PRESSURE_RULES, (today, ci, checked, floor)):
+                if signal != "headroom":
+                    out[rule].setdefault(signal, []).append(kind)
+        return out

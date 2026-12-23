@@ -3,7 +3,8 @@
 import json
 import unittest
 
-from dynamic_admission import (DEFAULTS, FORECAST_SOURCES, Forecasts, GIB, PENDING_BASIS, Policy, device_identity, device_rating,
+from dynamic_admission import (DEFAULTS, FORECAST_SOURCES, Forecasts, GIB, PENDING_BASIS, PRESSURE_RULES, Policy, PressureRules,
+                               RULE_FLOOR_MACHINES, device_identity, device_rating,
                                expected_remaining_gib, fleet_growth_gib, pending_demand, shape_ceiling_demand, stable_device,
                                validate_settings)
 
@@ -41,6 +42,66 @@ def trained(**settings):
     for now in (0, 15, 30):
         policy.observe(snapshot(now, disk_write_bps=1000), now)
     return policy
+
+
+class PressureRulesTests(unittest.TestCase):
+    """What each recorded pressure rule would decide; nothing here is enforced."""
+
+    def compare(self, ci_mem=0.0, ci_io=0.0, machines=0, hard=lambda kind, snap: None, rules=None, now=45, **changes):
+        rules = rules or PressureRules({"reserve_gib": 32})
+        for at in (now - 45, now - 30, now - 15):  # a fast disk that has shown what it can write
+            rules.compare({}, snapshot(at, disk_write_bps=1000, disk_write_latency_ms=1.0), 0.0, 0.0, machines, [], at, hard)
+        snap = snapshot(now, **{"disk_write_latency_ms": 1.0, **changes})
+        result = rules.compare({"medium": (forecast(), 4)}, snap, ci_mem, ci_io, machines, [], now, hard)
+        self.assertEqual(tuple(result), PRESSURE_RULES)
+        self.assertTrue(all(kinds == ["medium"] for signals in result.values() for kinds in signals.values()))
+        return [next(iter(signals), "admit") for signals in result.values()]
+
+    def test_a_calm_host_is_admitted_by_every_rule(self):
+        self.assertEqual(self.compare(), ["admit"] * 4)
+
+    def test_pressure_from_another_group_is_refused_today_and_admitted_by_the_ci_rules(self):
+        self.assertEqual(self.compare(mem_psi=45.0), ["memory_pressure", "admit", "admit", "admit"])
+        self.assertEqual(self.compare(io_full_psi=30.0), ["io_pressure", "admit", "admit", "admit"])
+        self.assertEqual(self.compare(io_full_psi=30.0, machines=40), ["io_pressure", "admit", "admit", "admit"])
+
+    def test_a_real_host_shortage_is_refused_by_the_host_check_rules_with_or_without_pressure(self):
+        for machines in (0, 40):
+            for pressure in (0.0, 45.0):
+                today = "memory_pressure" if pressure else "admit"
+                self.assertEqual(self.compare(machines=machines, mem_psi=pressure, mem_available_gib=63.0),
+                                 [today, "admit", "low_memory", "low_memory"])
+                self.assertEqual(self.compare(machines=machines, mem_psi=pressure, disk_write_latency_ms=29.0),
+                                 [today, "admit", "slow_vm_disk", "slow_vm_disk"])
+
+    def test_the_floor_admits_a_few_machines_through_ci_pressure_only_on_a_known_healthy_host(self):
+        for reading, signal in (({"ci_mem": 45.0}, "memory_pressure"), ({"ci_io": 30.0}, "io_pressure")):
+            self.assertEqual(self.compare(machines=RULE_FLOOR_MACHINES - 1, **reading), ["admit", signal, signal, "admit"])
+            self.assertEqual(self.compare(machines=RULE_FLOOR_MACHINES, **reading), ["admit", signal, signal, signal])
+            self.assertEqual(self.compare(mem_available_gib=63.0, **reading), ["admit", signal, "low_memory", "low_memory"])
+            self.assertEqual(self.compare(disk_write_latency_ms=None, **reading), ["admit", signal, signal, signal])
+
+    def test_an_unknown_reading_is_never_an_admission(self):
+        self.assertEqual(self.compare(ci_mem=None, machines=40), ["admit"] + ["unknown_metrics"] * 3)
+        self.assertEqual(self.compare(disk_write_latency_ms=None), ["admit", "admit", "unknown_metrics", "unknown_metrics"])
+        self.assertEqual(self.compare(ci_mem=None, mem_available_gib=63.0),
+                         ["admit", "unknown_metrics", "low_memory", "low_memory"])
+
+    def test_every_other_check_stays_the_same_under_every_rule(self):
+        self.assertEqual(self.compare(cpu_psi=60.0), ["cpu_pressure"] * 4)
+        self.assertEqual(self.compare(slice_current=239 * GIB, slice_raw_current=239 * GIB), ["slice_high"] * 4)
+        self.assertEqual(self.compare(hard=lambda kind, snap: "starting_limit"), ["starting_limit"] * 4)
+        # The scheduler's own check gets each rule's pressure, not the host's.
+        hard = lambda kind, snap: "memory_pressure" if snap["mem_psi"] >= 20 else None  # noqa: E731
+        self.assertEqual(self.compare(mem_psi=45.0, hard=hard), ["memory_pressure", "admit", "admit", "admit"])
+
+    def test_each_rule_recovers_from_its_own_pressure(self):
+        rules = PressureRules({"reserve_gib": 32})
+        self.assertEqual(self.compare(rules=rules, mem_psi=45.0, machines=40), ["memory_pressure", "admit", "admit", "admit"])
+        # 17 is between the recovery (15) and refusal (20) levels: only the rule that was refusing still refuses.
+        self.assertEqual(self.compare(rules=rules, now=105, mem_psi=17.0, ci_mem=17.0, machines=40),
+                         ["memory_pressure", "admit", "admit", "admit"])
+        self.assertEqual(self.compare(rules=rules, now=165, mem_psi=14.0, ci_mem=17.0, machines=40), ["admit"] * 4)
 
 
 class MemoryStartBudgetTests(unittest.TestCase):

@@ -646,11 +646,19 @@ def log_dynamic_admission(cfg):
 
 # ------------------------------------------------------------------- host probes
 
+# The agents' app.slice of every signed-in user, when agent_ceiling_cgroup does not name one.
+APP_SLICES = "user.slice/user-*.slice/user@*.service/app.slice"
+# Each host sample's pressure of single groups: field -> (pressure file, stall kind), as mem_psi, mem_full_psi and
+# io_full_psi are for the whole host. Prefixed ci_ (the VMs' slice) and app_ (the agents').
+GROUP_PRESSURE = {"mem_psi": ("memory", "some"), "mem_full_psi": ("memory", "full"), "io_full_psi": ("io", "full")}
+NO_GROUP_PRESSURE = {f"{group}_{field}": None for group in ("ci", "app") for field in GROUP_PRESSURE}
+
 
 class Host:
     """Host usage read straight from procfs and cgroup v2; no helper, no root."""
 
     def __init__(self, cfg, proc="/proc", cgroup="/sys/fs/cgroup"):
+        self.cgroup = Path(cgroup)
         self.slice = Path(cgroup) / cfg.slice
         self.proc = Path(proc)
         # Unset (None or empty): no agent ceiling is read and the snapshot carries none of its keys.
@@ -721,6 +729,29 @@ class Host:
             "slice_peak": self.number("memory.peak"),
             **agent,
         }
+
+    def group_pressure(self):
+        """NO_GROUP_PRESSURE's fields: avg10 stall percentages of CI's own slice and of the agents' app.slice (the
+        highest, if several users have one). None for a file that is missing or unreadable. For the host samples only:
+        no admission decision reads it, so it is not part of snapshot()."""
+        try:
+            apps = [self.agent_ceiling] if self.agent_ceiling is not None else sorted(self.cgroup.glob(APP_SLICES))
+        except OSError:
+            apps = []
+        out = {}
+        for group, scopes in (("ci", [self.slice]), ("app", apps)):
+            for field, (resource, stall) in GROUP_PRESSURE.items():
+                values = []
+                for scope in scopes:
+                    try:
+                        text = (scope / f"{resource}.pressure").read_text()
+                    except (OSError, ValueError):  # ValueError: not text
+                        continue
+                    match = re.search(rf"^{stall} avg10=(\d+(?:\.\d+)?)\s", text, re.M)
+                    if match:
+                        values.append(float(match[1]))
+                out[f"{group}_{field}"] = max(values, default=None)
+        return out
 
     def usage(self, pid):
         """Peak RSS and bytes written to storage of a VMM process, from /proc/<pid>."""
@@ -1852,6 +1883,9 @@ class Scheduler:
         self.forecasts = dynamic_admission.Forecasts(cfg.dynamic_admission, cfg.growth_estimate)
         self.shadow_policy = dynamic_admission.Policy(cfg.dynamic_admission)
         self.dynamic_policy = dynamic_admission.Policy(cfg.dynamic_admission)
+        self.pressure_rules = dynamic_admission.PressureRules(cfg.dynamic_admission)
+        # What the last host sample adds to its row for comparing pressure rules (sample_pressure); never read back.
+        self.pressure_record = {**NO_GROUP_PRESSURE, "pressure_rules": None, "uncovered_jobs": None}
         self.resource_reader = live_resources.LiveResources()
         self.host_sample = {}
         self.host_pipeline = []
@@ -2376,6 +2410,14 @@ class Scheduler:
         mine = [entry for entry in jobs if entry[-1] == repository]
         behind = sum(1 for entry in mine if any(other[1] < entry[1] for other in jobs))
         return behind, capped.get(repository, 0)
+
+    def uncovered_jobs(self, kind):
+        """Queued jobs of a local class with no VM coming, of the VMs missing_local counts: the rest of those are
+        warm top-ups. A job its repository's backoff, probe or max_vms holds back is not one. Only sample_pressure
+        reads it."""
+        wants, _capped = self.local_wants(kind)
+        jobs = sum(1 for warm, *_ in wants if not warm)
+        return max(0, jobs - self.count(kind, ("creating", "ready"), job_id=None))
 
     def missing_local(self, kind):
         """VMs a local class still needs created: what its repositories want beyond their claimed VMs, less the
@@ -2913,6 +2955,31 @@ class Scheduler:
             self.pool_speed_tracker.observe_host(self.host_sample, active_vcpus=None)
             self.counters["host_probe_failed"] += 1
             log("host_probe_failed", error=str(error)[:300])
+        self.sample_pressure(now)
+
+    def sample_pressure(self, now):
+        """CI's own and the agents' pressure, what each pressure rule would decide on this sample
+        (dynamic_admission.PressureRules), and the queued jobs no VM is coming for, by class (classes with none are
+        left out), taken before planning so it sees the inputs the decision sees. Only
+        record_host reads it: no live or shadow decision does, and a failure here leaves nulls in the row."""
+        self.pressure_record = {**NO_GROUP_PRESSURE, "pressure_rules": None, "uncovered_jobs": None}
+        try:
+            groups = self.local.host.group_pressure()
+            self.pressure_record.update(groups)
+            booting = self.booting()
+            charge = sum(self.cfg.charge_gib[kind] for kind in booting)
+            self.pressure_record["pressure_rules"] = self.pressure_rules.compare(
+                {kind: (self.candidate_forecast(kind), self.candidate_vcpus(kind)) for kind in self.local_classes},
+                self.host_sample, groups["ci_mem_psi"], groups["ci_io_full_psi"],
+                sum(vm["class"] != "fast" for vm in self.host_pipeline),
+                self.shadow_pending(now, update=False), now,
+                hard=lambda kind, snap: admission(self.cfg, snap, charge, len(booting), kind),
+                active_vcpus=self.host_active_vcpus)
+            uncovered = {kind: self.uncovered_jobs(kind) for kind in self.local_classes}
+            self.pressure_record["uncovered_jobs"] = {kind: count for kind, count in uncovered.items() if count}
+        except Exception as error:
+            self.counters["pressure_rules_failed"] += 1
+            log("pressure_rules_failed", error=str(error)[:300])
 
     def shadow_pending(self, now, update=True):
         """Pending demand of every local pipeline VM, for enforced and shadow admission and the router.
@@ -3145,7 +3212,7 @@ class Scheduler:
         if self.shadow_view.get("at") != now:
             self.compare_shadow(now, {})
         log("admission_shadow", at=now, enforced=self.last_decision, dynamic=self.shadow_view)
-        row = {"v": 1, "at": now, **self.host_sample,
+        row = {"v": 1, "at": now, **self.host_sample, **self.pressure_record,
                "vms": {kind: sum(vm["class"] == kind for vm in self.host_pipeline) for kind in self.local_classes},
                "active_vcpus": self.host_active_vcpus,
                "max_active_vcpus": self.dynamic_policy.cfg["max_active_vcpus"],
