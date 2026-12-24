@@ -57,6 +57,7 @@ import maintenance_hold
 import placement
 import providers
 import reclaim_retry
+import route_guard
 import router_oidc
 import status_page
 
@@ -98,6 +99,13 @@ SPANS = {
 # Horizons (seconds) of the queued -> first-step percentiles in /status.json: the
 # route guard reads 600, the status page 900 and 86400.
 LATENCY_WINDOWS_S = (600, 900, 86400)
+# /health's and /status.json's `starts` (Scheduler.starts_view): how often the main loop reads the route guard's state for
+# it, and how old the last queue view may get before the loop takes one. A view also notes which jobs GitHub holds back
+# (class_queues), so the loop adds none while the guard's poll of /status.json takes one every 15 s.
+GUARD_READ_S = 5.0
+QUEUE_VIEW_MAX_AGE_S = 60.0
+NO_GUARD = {"age_s": None, "stall_mode": None, "stall_since": None}
+CLOCK_SKEW_S = 60.0  # a guard state written further ahead of this clock is a bad file
 # How many of each window's longest waits /status.json lists (`longest`, ascending): the route guard
 # counts the jobs over its threshold among them, so one slow job cannot flip every route (its
 # `LONGEST_PUBLISHED`). Below 20 starts a nearest-rank p95 is the single slowest job.
@@ -497,6 +505,8 @@ class Config:
     # config.json `public_url` (ci_runtime_config.public_url), read in polling mode only, where /place is served only
     # while it is set. Webhook mode serves /place as it always did.
     public_url: str | None = None
+    # The route guard's settings (route_guard.load_config), whose stall rule `starts` answers with. None: the defaults.
+    stall_rule: route_guard.Config | None = None
     # config.json `retry` (ci_runtime_config.retry): the automatic re-run of jobs lost to a spot reclaim. None: off.
     retry: dict | None = None
 
@@ -504,6 +514,31 @@ class Config:
     def polling(self):
         """No webhook configured: demand is read from GitHub on the queued poll's timer, never delivered."""
         return self.secret_path is None
+
+
+def stall_rule(path, root):
+    """The route guard's settings as the guard itself reads them, guard.env included. None (its defaults) when it would
+    refuse them: what /health says of a stall never keeps the scheduler down."""
+    try:
+        return route_guard.load_config(path, env=route_guard.guard_env(root) or {}, root=root)
+    except Exception as error:  # noqa: BLE001 - whatever is wrong with them is the guard's to report
+        if getattr(error, "code", None) != "missing_route_variables":  # no route: no guard here
+            log("stall_settings_default", error=repr(error)[:200])
+        return None
+
+
+def read_guard_stall(root):
+    """(when the route guard last wrote <root>/guard/state.json, its stall_mode, since when its stall switch is on), or
+    None when the file is missing or garbled. The guard writes no `stall` block while the mode is off."""
+    try:
+        state = json.loads((Path(root) / "guard" / "state.json").read_text())
+        at, stall = state["at"], state.get("stall", {"mode": "off"})
+        mode, since = stall["mode"], stall.get("since") if stall.get("active") is True else None
+        if not route_guard.is_number(at) or mode not in route_guard.STALL_MODES:
+            return None
+        return at, mode, since if route_guard.is_number(since) else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
 
 
 def load_config(path, env=None, root=None, importer=None):
@@ -539,6 +574,7 @@ def load_config(path, env=None, root=None, importer=None):
         slice=names.slice,
         hostcache_libexec=names.hostcache_libexec,
     )
+    cfg.stall_rule = stall_rule(path, cfg.root)
     plugin_entries = ci_runtime_config.plugins(raw)
     cfg.plugins = (providers.load(plugin_entries) if importer is None
                    else providers.load(plugin_entries, importer=importer))
@@ -575,7 +611,7 @@ def load_config(path, env=None, root=None, importer=None):
     section = raw.get("scheduler") or {}
     for field in dataclasses.fields(Config):
         value = getattr(cfg, field.name)
-        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url", "hostcache_libexec", "retry"):
+        if field.name in ("repo", "repositories", "repository_priority", "repository_max_vms", "repository_min_vms", "repository_hosted_off", "app", "secret_path", "root", "dynamic_classes", "priority_room", "router", "classes", "classes_refused", "config_path", "plugins", "scorecard_path", "router_audience", "repository_identities", "public_url", "hostcache_libexec", "retry", "stall_rule"):
             continue
         value = section.get(field.name, value)
         override = env.get("SCHED_" + field.name.upper())
@@ -1626,6 +1662,7 @@ class RepositorySignals:
         self.runner_events = {
             kind: {event: collections.deque() for event in ("runner_never_online", "job_bound")} for kind in names
         }
+        self.last_start = dict.fromkeys(names)  # as the Scheduler's
         self.never_online_streak = dict.fromkeys(names, 0)
         self.never_online_until = dict.fromkeys(names, 0.0)
         self.never_online_delay = dict.fromkeys(names, 0.0)
@@ -1868,6 +1905,8 @@ class Scheduler:
         self.last_decision = {}
         self.priority_room_holding = []  # (repository, class) the priority room held at the last plan
         self.hold = None  # the maintenance hold that stopped the last plan's local creates, if any
+        self.hold_ended = None  # when the last hold this process saw ended,
+        self.hold_released = None  # and the same only if it was released: an expired one gets no grace (route_guard.py)
         self.shapes = {}
         # Until fcd's first reading says it serves a class's configured size, the class is created at its built-in one.
         self.size_fallbacks = {
@@ -1906,6 +1945,15 @@ class Scheduler:
         self.mint_gate = asyncio.Semaphore(cfg.mint_concurrency)
         self.wake = asyncio.Event()
         self.started = clock()
+        # What starts_view answers from, kept by the main loop (watch_starts) so that /health reads and scans nothing.
+        self.stall_rule = cfg.stall_rule or route_guard.Config(repo=cfg.repo, app={}, root=cfg.root, status_url="")
+        self.regular = tuple(kind for kind in self.stall_rule.stall_classes if kind in self.classes.names)
+        self.queue_viewed_at, self.guard_read_at = self.started, -float("inf")
+        self.waiting = None  # regular class -> the primary's jobs there that have no runner: (since when, id), oldest first
+        # Since when this process has run its main loop. Nothing is planned, nor a hold noticed, before adopt() is done.
+        self.watching_since = self.started
+        self.guard_stall = None  # read_guard_stall's
+        self.starts_error = None  # the last failure logged
         self.jobs = {}
         self.runs = RunKeys(cfg.repo)  # (repository, run id) -> the run's head repository is that repository
         self.verifying = RunSet(cfg.repo)
@@ -1938,6 +1986,9 @@ class Scheduler:
             kind: {event: collections.deque() for event in ("runner_never_online", "job_bound")}
             for kind in names
         }
+        # Class -> when a job of it last started, for starts_view: saved, and unlike `job_bound` (which the route guard
+        # reads) without the jobs that a restarted scheduler finds on the VMs it adopts.
+        self.last_start = dict.fromkeys(names)
         # The other served repositories' own signals; the attributes above are the primary's (signals()).
         self.other_signals = {repository: RepositorySignals(names) for repository in self.repositories[1:]}
         self.stray_signals = RepositorySignals(names)  # a repository config.json no longer lists: kept, never read
@@ -2250,8 +2301,13 @@ class Scheduler:
             self.spawn(self.verify_run(job.run_id, repository))
         vm = self.by_runner.get(job.runner_name or "") or self.gone.get(job.runner_name)
         if vm and vm.job_id in (None, job.id) and job.vm is None:
+            known = vm.job_id is not None  # an adopted VM's job, seen again after a restart: it started before that
             vm.job_id, job.vm = job.id, vm
-            self.signals(self.job_repository(job)).runner_events[job.kind]["job_bound"].append(self.clock())
+            signals = self.signals(self.job_repository(job))
+            signals.runner_events[job.kind]["job_bound"].append(self.clock())
+            if not known:  # it may be seen long after it started: a restart, a lost delivery
+                started = min(self.clock(), job.first_step_at or self.clock())
+                signals.last_start[job.kind] = max(started, signals.last_start[job.kind] or started)
             self.dirty = True
             log("job_bound", job=job.id, vm=vm.id)
         self.guard_remote(job)
@@ -2489,6 +2545,7 @@ class Scheduler:
         if self.dirty:
             self.save()
         self.publish_callers()
+        self.watch_starts(now)
 
     def plan(self, now):
         self.last_decision = {"at": now, "wanted": {}, "creates": [], "refused": []}
@@ -2637,8 +2694,11 @@ class Scheduler:
 
     def held_for_maintenance(self, now):
         """Whether a maintenance hold is active now (maintenance_hold.py); logs when one starts and ends."""
-        hold = maintenance_hold.active(self.cfg.root, now)
+        status, hold, _detail = maintenance_hold.read(self.cfg.root, now)
+        hold = hold if status == "active" else None
         if hold != self.hold:
+            self.hold_ended = now if hold is None else None
+            self.hold_released = now if status == "none" else None
             if hold is not None:
                 log("maintenance_hold", **hold.view())
             else:
@@ -4294,7 +4354,7 @@ class Scheduler:
         state["runner_health"] = {
             kind: {"streak": self.never_online_streak[kind], "until": self.never_online_until[kind],
                    "delay": self.never_online_delay[kind], "hold_t": self.never_online_hold_t[kind],
-                   **{event: list(times) for event, times in events.items()}}
+                   "last_start": self.last_start[kind], **{event: list(times) for event, times in events.items()}}
             for kind, events in self.runner_events.items()
         }
         with self.router.lock:
@@ -4348,6 +4408,7 @@ class Scheduler:
             self.never_online_hold_t[kind] = health.get("hold_t", 0.0)  # before only failed probes escalated: escalates as before
             for event, times in self.runner_events[kind].items():
                 times.extend(health[event])
+            self.last_start[kind] = health.get("last_start", max(health["job_bound"], default=None))  # older files have none
         self.runner_health_windows(self.clock())
         self.adoption_pending = True  # state.json stays as it is until every provider answers
         rows = [Vm(**{k: item[k] for k in Vm.PERSISTED if k in item}) for item in saved]
@@ -4369,6 +4430,7 @@ class Scheduler:
                         return
                     await self.sleep(self.cfg.destroy_retry_s)
         self.adoption_pending = False
+        self.watching_since = self.clock()
         for vm in rows:
             if vm.state == "minting" and vm.runner_id is None:
                 # Stopped mid-mint (between retries, say): an unanswered attempt may have registered its runner.
@@ -4791,18 +4853,22 @@ class Scheduler:
         """{repository: its queue view}: each served repository's jobs against its own runners, since a runner takes
         only its own repository's jobs. With one repository, the one view over every job and runner, as before."""
         queued_ids = set()
+        waiting = {repository: {} for repository in self.repositories}
         if len(self.repositories) == 1:
-            views = {self.cfg.repo: self.class_queues(now, list(self.jobs.values()), self.vms, queued_ids)}
+            views = {self.cfg.repo: self.class_queues(now, list(self.jobs.values()), self.vms, queued_ids,
+                                                      waiting[self.cfg.repo])}
         else:
             views = {repository: self.class_queues(
                 now, [job for job in self.jobs.values() if self.job_repository(job) == repository],
-                [vm for vm in self.vms if self.vm_repository(vm) == repository], queued_ids)
+                [vm for vm in self.vms if self.vm_repository(vm) == repository], queued_ids, waiting[repository])
                 for repository in self.repositories}
         self.covered_at = {job_id: at for job_id, at in self.covered_at.items() if job_id in queued_ids}
+        self.waiting, self.queue_viewed_at = waiting[self.cfg.repo], now
         return views
 
-    def class_queues(self, now, jobs, vms, queued_ids):
-        """queue_view's per-class view of `jobs` against `vms`; adds the queued job ids to `queued_ids`. A held matrix
+    def class_queues(self, now, jobs, vms, queued_ids, without_runner):
+        """queue_view's per-class view of `jobs` against `vms`; adds the queued job ids to `queued_ids`, and to
+        `without_runner` each class's (since when, id) of the jobs that wait for a runner, oldest first. A held matrix
         job's siblings (unserved_since) are read from the same `jobs`, so one repository's matrix never frees another's."""
         view = {}
         running, finished = self.matrix_progress(jobs)
@@ -4841,17 +4907,18 @@ class Scheduler:
                 if job.covered_t is not None:
                     job.held_s += max(0.0, now - max(job.covered_t, job.queued_at))
                 job.covered_t = now
-            unserved = sorted(at for at in (self.unserved_since(job, running, finished) for job in unserved_jobs)
-                              if at is not None)
+            unserved = without_runner[kind] = sorted(
+                (at, job.id) for job in unserved_jobs
+                if (at := self.unserved_since(job, running, finished)) is not None)
             view[kind] = {
                 "queued": len(waiting),
                 "oldest_s": round(max(0.0, now - waiting[0].queued_at), 1) if waiting else None,
                 "idle_runners": online,
                 "unserved": len(unserved_jobs),
-                "oldest_unserved_s": round(max(0.0, now - unserved[0]), 1)
+                "oldest_unserved_s": round(max(0.0, now - unserved[0][0]), 1)
                 if unserved
                 else None,
-                "oldest_never_online_s": round(max(0.0, now - unserved[0]), 1)
+                "oldest_never_online_s": round(max(0.0, now - unserved[0][0]), 1)
                 if never_online and unserved else None,
             }
         return view
@@ -5059,14 +5126,92 @@ class Scheduler:
         except OSError as error:  # a full disk must not keep the restart from happening: it may loop, logged
             log("scheduler_stall_record_failed", error=repr(error)[:200])
 
+    def watch_starts(self, now):
+        """Keep what starts_view answers from fresh. A failure is logged and leaves an unknown, never a dead loop."""
+        try:
+            if not 0 <= now - self.guard_read_at < GUARD_READ_S:
+                self.guard_read_at = now
+                self.guard_stall = read_guard_stall(self.cfg.root)
+            if not 0 <= now - self.queue_viewed_at < QUEUE_VIEW_MAX_AGE_S:
+                self.queue_viewed_at, self.waiting = now, None
+                self.queue_view(now)
+        except Exception as error:  # noqa: BLE001 - see above
+            self.starts_failed(error)
+
+    def starts_failed(self, error):
+        self.counters["starts_failed"] += 1
+        if repr(error) != self.starts_error:
+            self.starts_error = repr(error)
+            log("starts_failed", error=self.starts_error[:300])
+
+    def starts_view(self, now):
+        """Whether jobs still start, for /health and /status.json: numbers and fixed words only, as /health is public.
+        Arithmetic over what the main loop keeps; a failure is all nulls, so /health answers whatever happens here."""
+        try:
+            return self.starts_known(now)
+        except Exception as error:  # noqa: BLE001 - see above
+            self.starts_failed(error)
+            return {"oldest_wait_s": None, "since_last_start_s": None, "stalled": None, "hold": None,
+                    "guard": dict(NO_GUARD)}
+
+    def starts_known(self, now):
+        """The route guard's stall rule (route_guard.starts_stalled) on exact start times: the regular classes' starts
+        in every served repository, and the primary's waits.
+
+        A start is a job bound to a runner. Another repository's are not saved, and nobody saw what happened while the
+        scheduler was down: so until this process has watched for `stall_no_start_s`, only a start known to be more
+        recent than that gives an answer, and `since_last_start_s` can be the time watched, a lower bound. Under a
+        maintenance hold, whose empty windows say nothing, the time without a start counts from the hold's end."""
+        rule, watched = self.stall_rule, max(0.0, now - self.watching_since)
+        limit = rule.stall_no_start_s
+        starts = [at for signals in (self, *self.other_signals.values()) for kind in self.regular
+                  if (at := signals.last_start[kind]) is not None]
+        idle = max(0.0, now - max(starts)) if starts else float("inf")
+        since = idle
+        if idle >= limit and idle > watched and (len(self.repositories) > 1 or not starts):
+            since = watched if watched >= limit else None  # no start seen here, and none known for sure before
+        waits = {}
+        for kind in self.regular:  # a job that left the queue since the last view waits no more
+            at = next((at for at, job_id in (self.waiting or {}).get(kind, ())
+                       if (job := self.jobs.get(job_id)) is not None and job.status == "queued"), None)
+            waits[kind] = None if at is None else max(0.0, now - at)
+        grace = rule.queued_unserved_s + rule.capacity_restore_s
+        hold = ((self.hold is not None and now < self.hold.expires_at)
+                or (self.hold_released is not None and 0 <= now - self.hold_released <= grace))
+        ended = self.hold_ended if self.hold is None else self.hold.expires_at  # expired, and plan has yet to notice
+        able = idle if ended is None else min(idle, now - ended)
+        if self.adoption_pending:
+            hold = stalled = None  # the main loop does not run yet: nothing is planned, and no hold was looked for
+        elif not self.regular:
+            stalled = None
+        elif hold:
+            stalled = False
+        elif able >= limit and (watched < limit or self.waiting is None):
+            stalled = None
+        else:
+            stalled = route_guard.starts_stalled(waits, able, rule.stall_wait_s, limit) is not None
+            if (not stalled and able >= limit
+                    and (self.reconciled_at is None or now - self.reconciled_at > rule.reconcile_stale_s)):
+                stalled = None  # GitHub's list of jobs is unread, or as old as the guard refuses: others may wait
+        oldest = max((wait for wait in waits.values() if wait is not None), default=None)
+        guard = dict(NO_GUARD)
+        if self.guard_stall is not None and self.guard_stall[0] <= now + CLOCK_SKEW_S:
+            at, mode, switched = self.guard_stall
+            guard = {"age_s": round(max(0.0, now - at), 1), "stall_mode": mode, "stall_since": switched}
+        return {"oldest_wait_s": None if oldest is None else round(oldest, 1),
+                "since_last_start_s": None if since is None else round(since, 1),
+                "stalled": stalled, "hold": hold, "guard": guard}
+
     def health_response(self):
         """(HTTP status, body) for /health: 503 while the plugin fleet is stalled (watch_stall), else 200."""
         return (503 if self.stall is not None else 200), self.health()
 
     def health(self):
         """What /health tells anyone, tunnel included: how long since the main loop
-        last ran. The off-host guard unsets the routes when this stops advancing."""
-        health = {"v": 1, "heartbeat_age_s": round(max(0.0, self.clock() - self.heartbeat_at), 1)}
+        last ran, and whether jobs still start (`starts`, which nothing acts on yet). The off-host guard unsets the
+        routes when the first stops advancing."""
+        now = self.clock()
+        health = {"v": 1, "heartbeat_age_s": round(max(0.0, now - self.heartbeat_at), 1), "starts": self.starts_view(now)}
         if self.stall is not None:
             # Answered 503 (health_response). Class names and times only: /health is public.
             health["stalled"] = True
@@ -5240,6 +5385,7 @@ class Scheduler:
             "latency_windows": self.latency_windows(now),
             "latency_windows_by_class": self.latency_windows_by_class(now),
             "runner_health_windows": self.runner_health_windows(now),
+            "starts": self.starts_view(now),  # the block /health carries
             "maintenance_hold": self.hold.view() if self.hold is not None else None,
             "admission": {
                 "last_refusal": self.last_refusal,

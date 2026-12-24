@@ -401,6 +401,17 @@ def load_config(path, env=None, root=None):
     return cfg
 
 
+def guard_env(root):
+    """The GUARD_* overrides the guard's unit reads from <root>/guard/guard.env; None when there is no such file."""
+    try:
+        lines = (Path(root) / "guard" / "guard.env").read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    pairs = (line.strip().partition("=") for line in lines)
+    return {name.strip(): value.strip().strip("\"'") for name, equals, value in pairs
+            if equals and name.startswith("GUARD_")}
+
+
 def stall_classes(configured, override, known):
     """The regular classes: GUARD_STALL_CLASSES (comma-separated), else `route_guard.stall_classes`, else the
     STALL_CLASSES this config knows."""

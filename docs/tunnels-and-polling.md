@@ -39,7 +39,7 @@ The README section "Without a public webhook URL" has the details.
 | Path       | Method | Who calls it                                                 | Notes                                                                                     |
 | ---------- | ------ | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | `/webhook` | POST   | GitHub's webhook deliveries                                  | Any path but `/place` and `/host/…` is taken as a delivery and checked against the secret |
-| `/health`  | GET    | The route guard on the host, the off-host guard and `doctor` | A small JSON object with the scheduler's heartbeat age; no job names                      |
+| `/health`  | GET    | The route guard on the host, the off-host guard and `doctor` | A small JSON object: the scheduler's heartbeat age, and whether jobs start; no job names  |
 | `/healthz` | GET    | Liveness checks of the tunnel                                | Answers 200                                                                               |
 | `/place`   | POST   | The router action ([router-action.md](router-action.md))     | Needs `router_oidc.audience`; each request carries a GitHub Actions OIDC token            |
 | `/status`  | GET    | People                                                       | Optional. Through the tunnel it leaves job names out                                      |

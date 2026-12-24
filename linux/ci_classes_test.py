@@ -320,7 +320,7 @@ class LoudFallbackTests(Case):
         good = self.load({**BASE_CONFIG, "classes": [{"name": kind} for kind in TODAY["names"]] + [XLARGE]})
         self.assertIsNone(good.classes_refused)
         sched = self.scheduler_for(good)
-        self.assertEqual(set(sched.health()), {"v", "heartbeat_age_s"})  # a healthy reply is unchanged
+        self.assertEqual(set(sched.health()), {"v", "heartbeat_age_s", "starts"})  # a healthy reply is unchanged
         self.assertEqual(sched.status()["class_registry"], {"source": "config", "refused": None})
         ci_classes.write_last_good(self.root / "sched" / ci_classes.LAST_GOOD, good.classes)
         with contextlib.redirect_stderr(io.StringIO()):

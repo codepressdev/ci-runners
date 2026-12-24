@@ -3,7 +3,8 @@
 # Merging the source installs nothing. This copies scheduler.py, github_app.py,
 # status_page.py, host_samples.py, live_resources.py, dynamic_admission.py,
 # placement.py, router_oidc.py, ci_classes.py, ci_runtime_config.py, ci_names.py, capacity.py,
-# providers.py, reclaim_retry.py, maintenance_hold.py, host_settings.py and scheduler_recover.py, and the ec2_spot
+# providers.py, reclaim_retry.py, maintenance_hold.py, host_settings.py, scheduler_recover.py and route_guard.py (its
+# stall rule, for /health; the guard itself runs from <root>/guard/bin, install-route-guard.sh), and the ec2_spot
 # provider plugin's runtime modules (ec2_spot/__init__.py, provider.py and aws.py; not its tests, fake_ec2.py, the
 # image builder or the instance agent), under <root>/sched/bin, and writes the unit and its recovery timer
 # (ci-server-scheduler-recover.timer, which starts a scheduler its start limit left failed again after a cool-down);
@@ -40,7 +41,7 @@ recover_timer=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler
 # A syntax check that writes nothing: py_compile writes __pycache__ beside the sources, which a package checkout the
 # CI user cannot write to (root's /opt/ci-runners) refuses.
 python3 -B -I -c 'import sys; [compile(open(path, "rb").read(), path, "exec") for path in sys.argv[1:]]' \
-  "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/reclaim_retry.py" "$here/maintenance_hold.py" "$here/host_settings.py" "$here/scheduler_recover.py" \
+  "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/reclaim_retry.py" "$here/maintenance_hold.py" "$here/host_settings.py" "$here/scheduler_recover.py" "$here/route_guard.py" \
   "$here/ec2_spot/__init__.py" "$here/ec2_spot/provider.py" "$here/ec2_spot/aws.py"
 install -d -m 0700 "$root/sched" "$root/sched/bin" "$root/sched/bin/ec2_spot"
 # New modules first: a restart mid-install must never load a module whose import is not there yet.
@@ -64,6 +65,7 @@ install -m 0644 "$here/dynamic_admission.py" "$root/sched/bin/dynamic_admission.
 install -m 0644 "$here/placement.py" "$root/sched/bin/placement.py"
 install -m 0644 "$here/router_oidc.py" "$root/sched/bin/router_oidc.py"
 install -m 0644 "$here/maintenance_hold.py" "$root/sched/bin/maintenance_hold.py"
+install -m 0644 "$here/route_guard.py" "$root/sched/bin/route_guard.py"
 install -m 0755 "$here/scheduler_recover.py" "$root/sched/bin/scheduler_recover.py"
 install -m 0755 "$here/scheduler.py" "$root/sched/bin/scheduler.py"
 unit_dir=$HOME/.config/systemd/user

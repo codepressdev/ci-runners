@@ -155,7 +155,8 @@ class InstallFromReadOnlyPackageTest(InstallSchedulerCase):
             "def create(ctx):\n    return AcmeFleet(ctx)\n")
         loaded = self.load_plugins([{"module": "acme_spot", "path": str(override), "provider": "ec2"}])
         self.assertEqual(loaded, {"acme_spot": str(override / "acme_spot.py")})
-        self.assertEqual((bin_dir / "reclaim_retry.py").read_bytes(), (HERE / "reclaim_retry.py").read_bytes())
+        for module in ("reclaim_retry.py", "route_guard.py"):
+            self.assertEqual((bin_dir / module).read_bytes(), (HERE / module).read_bytes())
         # The plugin's runtime modules only: no tests, fake EC2, image builder or instance agent on the controller.
         self.assertEqual(sorted(path.name for path in (bin_dir / "ec2_spot").iterdir()), ["__init__.py", "aws.py", "provider.py"])
 

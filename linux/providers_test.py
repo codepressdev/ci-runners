@@ -225,7 +225,7 @@ class NoPluginTests(PluginCase):
             with self.subTest(path=path):
                 code, value = await asyncio.to_thread(post, server, path, b'{"machine": "m1"}', f"Bearer {TOKEN}")
                 self.assertEqual((code, value), (404, {"error": "not_found"}))
-        self.assertEqual(set(self.sched.health()), {"v", "heartbeat_age_s"})
+        self.assertEqual(set(self.sched.health()), {"v", "heartbeat_age_s", "starts"})
         self.assertNotIn("remote", self.sched.status())
         self.deliver(1, "queued", labels=SMALL)
         await self.settle()

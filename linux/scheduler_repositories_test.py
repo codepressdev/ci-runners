@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 import urllib.error
 
+import route_guard
 import scheduler
 import scheduler_test
 from scheduler_test import MEDIUM, REPO, SMALL, FakeResponse, SchedulerCase, iso, payload
@@ -717,6 +718,24 @@ class TwoRepositoriesTests(RepositoriesCase):
                          (0, 1))
         self.assertEqual(self.network.paths("DELETE", "runners"), [f"/repos/{REPO}/actions/runners/77"])
         self.assertEqual(self.guard_service(), [])
+
+    async def test_the_stall_rule_counts_both_repositories_starts_and_the_primarys_waits(self):
+        # The route guard's reader over this scheduler's real /status.json: a job of app-template that started, one that waits.
+        self.send(2, "queued", repository=TEMPLATE)
+        await self.settle()
+        [vm] = self.sched.vms
+        now = iso(self.clock() - scheduler_test.T0)
+        self.send(2, "in_progress", repository=TEMPLATE, runner=vm.runner_name, steps=[{"started_at": now}])
+        self.host.snap["mem_available_gib"] = 1.0  # no room for another VM
+        self.send(1, "queued")
+        self.send(3, "queued", repository=TEMPLATE, labels=MEDIUM)
+        await self.settle()
+        self.clock.advance(200)
+        status = json.loads(json.dumps(self.sched.status()))
+        view = route_guard.read_starts(status, ("small", "medium"))
+        self.assertEqual((view.bound, view.bound_600), ({"small": 1, "medium": 0}, 1))
+        self.assertEqual(view.waits, {"small": 200.0, "medium": None})
+        self.assertEqual((status["starts"]["oldest_wait_s"], status["starts"]["since_last_start_s"]), (200.0, 200.0))
 
     def guard_service(self):
         """What the route guard reads from this scheduler's status: the reasons it would pull the routes for."""

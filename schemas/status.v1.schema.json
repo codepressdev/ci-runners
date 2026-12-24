@@ -79,6 +79,9 @@
     "runner_health_windows": {
       "$ref": "#/$defs/runner_health_windows"
     },
+    "starts": {
+      "$ref": "#/$defs/starts"
+    },
     "maintenance_hold": {
       "anyOf": [
         {
@@ -641,6 +644,55 @@
           "required": ["count", "p50", "p90", "max"]
         }
       }
+    },
+    "starts": {
+      "type": "object",
+      "description": "Whether the regular classes' jobs still start, as /health says it: the route guard's stall rule on exact start times.",
+      "properties": {
+        "oldest_wait_s": {
+          "description": "The primary repository's longest wait for a runner; null when no regular job waits, or not known.",
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "since_last_start_s": {
+          "description": "Since any served repository's regular job last started; the time watched, a lower bound, when that start is not known; null before the scheduler has watched long enough.",
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "stalled": {
+          "description": "null: not known, after a restart for instance.",
+          "type": ["boolean", "null"]
+        },
+        "hold": {
+          "description": "A maintenance hold, or the grace after its release.",
+          "type": ["boolean", "null"]
+        },
+        "guard": {
+          "type": "object",
+          "description": "From the route guard's state.json; all null when it is missing or garbled.",
+          "properties": {
+            "age_s": {
+              "type": ["number", "null"],
+              "minimum": 0
+            },
+            "stall_mode": {
+              "enum": ["off", "report", "act", null]
+            },
+            "stall_since": {
+              "description": "When its open stall switch was made (epoch seconds); on paper only in report mode.",
+              "type": ["number", "null"]
+            }
+          },
+          "required": ["age_s", "stall_mode", "stall_since"]
+        }
+      },
+      "required": [
+        "oldest_wait_s",
+        "since_last_start_s",
+        "stalled",
+        "hold",
+        "guard"
+      ]
     },
     "runner_health_windows": {
       "type": "object",

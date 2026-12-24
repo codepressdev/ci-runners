@@ -2393,6 +2393,17 @@ class OffHostTests(unittest.TestCase):
         (stale, reason), _, _ = self.probe({"/health": self.health(121)})
         self.assertEqual((stale, reason), (True, "heartbeat_age=121s"))
 
+    def test_whether_jobs_start_changes_no_verdict(self):
+        unknown = {"oldest_wait_s": None, "since_last_start_s": None, "stalled": None, "hold": None,
+                   "guard": {"age_s": None, "stall_mode": None, "stall_since": None}}
+        stuck = {"oldest_wait_s": 9000.0, "since_last_start_s": 8000.0, "stalled": True, "hold": False,
+                 "guard": {"age_s": 5000.0, "stall_mode": "act", "stall_since": 1_800_000_000.0}}
+        for age in (3.2, 120, 121):
+            before, _, _ = self.probe({"/health": self.health(age)})
+            for starts in (unknown, stuck, None, "garbled"):
+                body = json.dumps({"v": 1, "heartbeat_age_s": age, "starts": starts}).encode()
+                self.assertEqual(self.probe({"/health": (200, body)})[0], before, (age, starts))
+
     def test_an_unreachable_server_is_tried_twice_and_then_stale(self):
         (stale, reason), calls, sleeps = self.probe({})
         self.assertEqual((stale, reason), (True, "unreachable:None"))
@@ -3445,7 +3456,8 @@ class StallJobHistoryTests(StallCase):
         self.settings("GUARD_STALL_CLASSES=small,large\n", stall_mode="act")
         path = self.tmp / "config.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), "scheduler": {"dynamic_admission": {"io_full_recover": 3}}}))
-        cfg = stall_replay.server_config(path)
+        cfg, overridden = stall_replay.server_config(path)
+        self.assertTrue(overridden)
         self.assertEqual((cfg.stall_mode, cfg.stall_classes, cfg.pressure_recover["io_full"]), ("report", ("small", "large"), 3.0))
         timelines = self.tmp / "timelines.jsonl"
         timelines.write_text("".join(json.dumps(row) + "\n" for row in self.history()))
@@ -3453,6 +3465,35 @@ class StallJobHistoryTests(StallCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(stall_replay.main(["jobs", str(timelines), *options]), 0)
             self.assertIn(f"classes {classes}\n", out.getvalue())
+
+    def test_the_settings_line_names_the_overrides_file_or_says_there_is_none(self):
+        records, _jobs = self.live(self.history())
+        self.settings()
+        config, env = self.tmp.resolve() / "config.json", self.tmp.resolve() / "guard" / "guard.env"
+        self.assertIn(f"settings: {config} and {env}; classes", self.compare(records)[1])
+        env.unlink()
+        self.assertIn(f"settings: {config} ({env} not found); classes", self.compare(records)[1])
+
+    def test_a_config_it_cannot_use_is_one_line_and_exit_2_never_a_disagreement(self):
+        records, _jobs = self.live(self.history())
+        self.settings()
+        path = self.tmp / "config.json"
+        good = json.loads(path.read_text())
+        for text, said in ((None, "No such file"), ("{torn", "JSON"), ("[]", ""),
+                           (json.dumps({**good, "route_guard": {}}), "route_variables"),
+                           (json.dumps({k: v for k, v in good.items() if k != "github_app"}), "no 'github_app' in it")):
+            with self.subTest(text and text[:20]):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+                for code, out in (self.compare(records, "--config", str(path)), self.jobs("--config", str(path))):
+                    self.assertEqual((code, len(out.splitlines())), (2, 1), out)
+                    self.assertTrue(out.startswith(f"cannot use {path}: ") and said in out, out)
+
+    def jobs(self, *options):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = stall_replay.main(["jobs", str(self.tmp / "timelines.jsonl"), *options])
+        return code, out.getvalue()
 
     def test_a_switch_only_one_side_has_is_a_disagreement(self):
         records, jobs = self.live(self.history())

@@ -605,8 +605,13 @@ def guard_section(guard, now, public=False):
             level, text = "bad", f"cannot write variables ({esc(state.get('permission'))})"
         elif (state.get("maintenance_hold") or {}).get("status") == "active":
             hold = state["maintenance_hold"]
-            level, text = "warn", (f"maintenance hold ({esc(hold.get('reason'))}) until {clock(hold.get('expires_at'))}:"
-                                   " CI waits on the server")
+            named = f"maintenance hold ({esc(hold.get('reason'))}) until {clock(hold.get('expires_at'))}"
+            stall = state.get("stall") or {}
+            if state.get("desired") == "off" and stall.get("mode") == "act" and stall.get("active"):
+                # A stall switch outlasts a hold (route_guard.py): the server gets no new run, held or not.
+                level, text = "bad", f"routes OFF, new runs go to Blacksmith · {named}"
+            else:
+                level, text = "warn", f"{named}: CI waits on the server"
         elif state.get("desired") == "off":
             level, text = "bad", "routes OFF (Blacksmith)"
         elif state.get("desired") == "on" and spilled:

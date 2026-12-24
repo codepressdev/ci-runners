@@ -23,7 +23,8 @@ maintenance holds; without it none is known.
 `--config` is the server's config.json, whose `route_guard` settings and pressure levels the replay then uses, with the
 GUARD_* overrides in the guard/guard.env beside it. `jobs` without it uses the defaults. `compare` finds it by itself
 when the report is in its place (<root>/guard/), stops when there is none, and takes the classes from the report. If the
-report's classes changed, it compares the lines since then.
+report's classes changed, it compares the lines since then. A config that is missing or cannot be used is one line and
+exit status 2. The `settings:` line names the files used.
 
 `compare` prints one line per disagreement and exits 1 when there is any. It checks each report line twice: its verdict
 against the rule on that line's own numbers, and its numbers and verdict against the job history, give or take
@@ -70,14 +71,12 @@ def config(classes, root="/nonexistent", **overrides):
 
 
 def server_config(path):
-    """The settings of the guard whose config.json this is, guard/guard.env beside it included."""
-    path, env = Path(path), {}
-    with contextlib.suppress(FileNotFoundError):
-        for line in (path.parent / "guard" / "guard.env").read_text().splitlines():
-            name, equals, value = line.strip().partition("=")
-            if equals and name.startswith("GUARD_"):
-                env[name.strip()] = value.strip().strip("\"'")
-    return dataclasses.replace(route_guard.load_config(path, env=env, root=path.parent), stall_mode="report")
+    """(settings, whether there is a guard.env) of the guard whose config.json this is, guard/guard.env beside it
+    included."""
+    root = Path(path).parent
+    env = route_guard.guard_env(root)
+    cfg = route_guard.load_config(path, env=env or {}, root=root)
+    return dataclasses.replace(cfg, stall_mode="report"), env is not None
 
 
 def same_classes(records):
@@ -543,7 +542,16 @@ def main(argv=None):
         if path is None:
             print(f"no {beside}: name the server's config.json with --config")
             return 2
-    cfg = server_config(path) if path else config(route_guard.STALL_CLASSES)
+    cfg, source = config(route_guard.STALL_CLASSES), "the defaults"
+    if path:
+        try:
+            cfg, overridden = server_config(path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            why = f"no {error.args[0]!r} in it" if isinstance(error, KeyError) else " ".join(str(error).split())
+            print(f"cannot use {path}: {why}")
+            return 2
+        beside = Path(path).parent / "guard" / "guard.env"
+        source = f"{path} and {beside}" if overridden else f"{path} ({beside} not found)"
     if args.command == "compare":
         lines = read_jsonl(args.report)
         classes, report = same_classes(lines)
@@ -555,7 +563,7 @@ def main(argv=None):
             print(f"the classes changed: {len(lines) - len(report)} earlier report lines are left out")
     elif args.classes:
         cfg = dataclasses.replace(cfg, stall_classes=tuple(args.classes.split(",")))
-    print(f"settings: {path or 'the defaults'}; classes {', '.join(cfg.stall_classes)}")
+    print(f"settings: {source}; classes {', '.join(cfg.stall_classes)}")
     history = JobHistory(read_jsonl(args.timelines), cfg.stall_classes)
     holds = read_holds(args.flips) if args.flips else []
     if history.first > history.last:

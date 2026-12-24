@@ -441,6 +441,20 @@ class StallLineTests(unittest.TestCase):
         self.assertIn(f"Stuck-server check: routes OFF since {status_page.stamp(since)} because the server stopped "
                       f"starting jobs ({self.REASON}); it needs 10m00s of good health to return", text)
 
+    def test_a_hold_during_a_stall_comes_after_where_new_runs_go(self):
+        hold = {"status": "active", "reason": "imgswap", "expires_at": NOW + 600}
+        until = f"maintenance hold (imgswap) until {status_page.clock(NOW + 600)}"
+        stalled = self.stall(verdict="unknown", why="maintenance_hold", active=True, since=NOW - 3600, reason=self.REASON,
+                             window_s=600.0)
+        off = {"desired": "off", "reasons": [self.REASON], "maintenance_hold": hold}
+        text = self.text(stalled, **off)
+        self.assertIn(f"Route guard: routes OFF, new runs go to Blacksmith · {until}", text)
+        self.assertNotIn("CI waits on the server", text)
+        as_today = f"Route guard: {until}: CI waits on the server"
+        self.assertIn(as_today, self.text(self.stall(), maintenance_hold=hold))
+        self.assertIn(as_today, self.text(None, maintenance_hold=hold))
+        self.assertIn(as_today, self.text({**stalled, "mode": "report"}, maintenance_hold=hold))  # on paper only
+
     def test_a_report_says_no_route_changed(self):
         text = self.text(self.stall(mode="report", active=True, since=NOW - 60, reason=self.REASON, window_s=600.0))
         self.assertIn("routes ON: small", text)
