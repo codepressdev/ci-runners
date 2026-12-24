@@ -39,9 +39,9 @@
           "toolchain": "1.99.1"
         },
         "runner": {
-          "version": "2.338.2",
-          "url": "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-osx-arm64-2.338.2.tar.gz",
-          "sha256": "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388"
+          "version": "2.339.1",
+          "url": "https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-osx-arm64-2.339.1.tar.gz",
+          "sha256": "7858ee3f0b31047857e4d2a5ab1858ac57dc585152033cc3c806434376826962"
         }
       }
     },
@@ -69,9 +69,9 @@
           "toolchain": "1.99.1"
         },
         "runner": {
-          "version": "2.338.2",
-          "url": "https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-arm64-2.338.2.tar.gz",
-          "sha256": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"
+          "version": "2.339.1",
+          "url": "https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-arm64-2.339.1.tar.gz",
+          "sha256": "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"
         }
       }
     }

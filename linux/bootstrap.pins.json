@@ -8,13 +8,13 @@
     "member": "release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64"
   },
   "runner": {
-    "version": "2.338.2",
-    "sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+    "version": "2.339.1",
+    "sha256": "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
   },
   "runner_arm64": {
     "about": "actions-runner-linux-arm64-<version>.tar.gz, for an arm64 (AWS Graviton) EC2 image only (ec2_spot/build_ami.py --arch arm64); the same version as `runner`.",
-    "version": "2.338.2",
-    "sha256": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"
+    "version": "2.339.1",
+    "sha256": "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"
   },
   "ubuntu": {
     "release_date": "20261017",

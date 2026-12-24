@@ -510,8 +510,8 @@ class Arm64Tests(BuildAmiCase):
                                 "calls": ["ssm:GetParameter", "DescribeImages"], "requires": "available, arm64"})
         self.assertEqual(launch["instance_type"], "m7g.large")
         arm_runner = {"version": PINS["runner_arm64"]["version"], "sha256": PINS["runner_arm64"]["sha256"]}
-        self.assertEqual(arm_runner, {"version": "2.338.2", "sha256":
-                                      "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"})
+        self.assertEqual(arm_runner, {"version": "2.339.1", "sha256":
+                                      "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"})
         self.assertEqual(bake["runner"], arm_runner)
         self.assertEqual(bake["node"], {"version": MINIMAL_NODE["version"], "sha256": MINIMAL_NODE["sha256_arm64"]})
         build = self.build_json("--arch", "arm64")
@@ -573,7 +573,7 @@ class Arm64Tests(BuildAmiCase):
                                     runner_arm64=PINS["runner_arm64"])
             code, _, err = self.main("--dry-run", "--arch", "arm64", "--pins", skewed)
             self.assertEqual(code, 2)
-            self.assertIn("runner_arm64 is 2.338.2, runner is 2.339.0", err)
+            self.assertIn("runner_arm64 is 2.339.1, runner is 2.339.0", err)
         self.assertEqual(self.ec2.calls, [])
 
     def test_a_pins_override_with_an_arm64_row_is_used_for_arm64(self):
