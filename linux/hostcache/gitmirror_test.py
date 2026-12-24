@@ -1081,7 +1081,8 @@ class PackCacheCase(unittest.TestCase):
             self.assertEqual(line["first_byte_s"], 2.0)
             self.assertEqual(line["seconds"], 102.0)
             self.assertGreater(line["bytes"], 0)
-        self.assertNotIn("first_byte_s", self.served("/info/refs")[0])  # only upload-pack answers carry it
+            self.assertFalse({"size", "ended_early"} & set(line))  # a streamed answer's size is not known
+        self.assertFalse({"first_byte_s", "size", "ended_early"} & set(self.served("/info/refs")[0]))  # upload-pack only
         self.assertEqual(self.slow_lines(), [])  # a long answer that started at once is not a silence
 
     def test_a_first_byte_past_the_threshold_logs_one_slow_line(self):
@@ -1093,6 +1094,8 @@ class PackCacheCase(unittest.TestCase):
         self.assertEqual((len(built), len(hit)), (1, 1))
         self.assertEqual(built[0]["first_byte_s"], 80.0)
         self.assertEqual(hit[0]["first_byte_s"], 0.0)  # sent from disk at once
+        for line in built + hit:
+            self.assertEqual((line["size"], line["ended_early"]), (line["bytes"], False))
         slow = [line for line in self.served() if line["first_byte_s"] > 70]
         self.assertEqual(len(self.slow_lines()), len(slow))  # exactly one line per slow answer
         line = next(e for e in self.slow_lines() if e["cache"] == "built")
@@ -1164,18 +1167,95 @@ class PackCacheCase(unittest.TestCase):
                     self.events.clear()
                     self.client_gone_before_any_byte(reset, cache)
 
+    def test_a_cached_answer_cut_off_midway_is_logged_as_ended_early(self):
+        size = 64 << 20  # far more than both sockets' buffers hold, so the mirror is still sending when the client goes
+        building = threading.Event()
+
+        def big(handler_self, name, rest, query, body, path):
+            building.set()
+            with self.cache.lock:  # the build ends once a second request waits for it
+                self.cache.lock.wait_for(lambda: self.cache.followers, timeout=30)
+            with open(path, "wb") as out:
+                out.truncate(size)
+            return {"status": 200, "headers": []}
+
+        def request():
+            client = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=30)
+            self.addCleanup(client.close)
+            self.send_upload_pack(client, self.fetch_body(1))
+            return client
+
+        def leave_midway(client):
+            self.assertTrue(client.recv(1024).startswith(b"HTTP/1.1 200"))
+            client.close()
+
+        with mock.patch.object(self.server.RequestHandlerClass, "_backend_to_file", big):
+            first = request()
+            self.assertTrue(building.wait(30))
+            second = request()
+            leave_midway(first)
+            leave_midway(second)
+            leave_midway(request())
+            with self.logged:
+                self.assertTrue(self.logged.wait_for(lambda: len(self.served()) == 3, timeout=30))
+        self.assertEqual(sorted(line["cache"] for line in self.served()), ["built", "followed", "hit"])
+        for line in self.served():
+            self.assertEqual((line["size"], line["ended_early"]), (size, True), line["cache"])
+            self.assertLess(line["bytes"], size)
+
+    def test_a_client_gone_at_the_first_write_is_logged_with_no_bytes(self):
+        client = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=30)
+        sendfile = socket.socket.sendfile
+
+        def after_a_reset(connection, stream):  # the headers are out, and the client goes before the first body byte
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+            client.close()
+            self.assertTrue(gitmirror._readable([connection], 30))
+            return sendfile(connection, stream)
+
+        with mock.patch.object(socket.socket, "sendfile", after_a_reset):
+            self.send_upload_pack(client, self.fetch_body(1))
+            line = self.served_line()
+        self.assertEqual((line["bytes"], line["ended_early"], line["first_byte_s"]), (0, True, None))
+        self.assertGreater(line["size"], 0)
+
+    def test_a_cached_answer_that_stalls_or_aborts_is_logged_and_closes_the_connection(self):
+        sendfile = socket.socket.sendfile
+        for error in (TimeoutError(), ConnectionAbortedError()):
+            with self.subTest(error=type(error).__name__):
+                self.events.clear()
+
+                def failing(connection, stream, *args):
+                    sendfile(connection, stream, 0, 10)
+                    raise error
+
+                with mock.patch.object(socket.socket, "sendfile", failing):
+                    client = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=30)
+                    self.addCleanup(client.close)
+                    self.send_upload_pack(client, self.fetch_body(1))
+                    with client.makefile("rb") as answer:
+                        self.assertEqual(len(answer.read().partition(b"\r\n\r\n")[2]), 10)  # then the end: it was closed
+                    line = self.served_line()
+                self.assertEqual((line["bytes"], line["ended_early"]), (10, True))
+                self.assertGreater(line["size"], 10)
+
+    def fetch_body(self, depth):
+        """A protocol v2 fetch from nothing, which the pack cache answers."""
+        return b"".join(b"%04x" % (len(line) + 4) + line if line else b"0001"
+                        for line in (b"command=fetch\n", None, b"want %s\n" % self.sha.encode(),
+                                     b"deepen %d\n" % depth, b"done\n")) + b"0000"
+
+    def send_upload_pack(self, client, body):
+        client.sendall(b"POST /owner/repo/git-upload-pack HTTP/1.1\r\nHost: x\r\nGit-Protocol: version=2\r\n"
+                       b"Content-Type: application/x-git-upload-pack-request\r\n"
+                       b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
     def client_gone_before_any_byte(self, reset, cache):
         reached, go = threading.Event(), threading.Event()
         self.timed(start_delay=2, cache=cache, hold=(reached, go))
         client = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=30)
-        body = b"0014command=ls-refs\n0000"
-        if cache:  # a fetch from nothing, answered through the pack cache
-            body = b"".join(b"%04x" % (len(line) + 4) + line if line else b"0001"
-                            for line in (b"command=fetch\n", None, b"want %s\n" % self.sha.encode(),
-                                         b"deepen %d\n" % (1 + reset), b"done\n")) + b"0000"  # each its own cache entry
-        client.sendall(b"POST /owner/repo/git-upload-pack HTTP/1.1\r\nHost: x\r\nGit-Protocol: version=2\r\n"
-                       b"Content-Type: application/x-git-upload-pack-request\r\n"
-                       b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        # A fetch from nothing goes through the pack cache; each depth is its own entry.
+        self.send_upload_pack(client, self.fetch_body(1 + reset) if cache else b"0014command=ls-refs\n0000")
         self.assertTrue(reached.wait(30))
         if reset:
             client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
@@ -1183,6 +1263,8 @@ class PackCacheCase(unittest.TestCase):
         go.set()
         line = self.served_line()
         self.assertEqual((line["first_byte_s"], line["bytes"], line["cache"]), (None, 0, "built" if cache else "none"))
+        self.assertEqual(line.get("ended_early"), True if cache else None)  # only a cached answer's size is known
+        self.assertEqual("size" in line, cache)
         self.assertEqual(self.slow_lines(), [])
         with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % self.server.server_address[1], timeout=30) as reply:
             self.assertEqual(reply.status, 200)  # the server still answers

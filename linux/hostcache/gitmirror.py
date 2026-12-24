@@ -687,15 +687,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:  # nothing to read after all, or another error the send will meet: not proof the client left
             return False
 
-    def _log_served(self, name, rest, status, sent, code, cache, started, first_byte, stderr):
+    def _log_served(self, name, rest, status, sent, code, cache, started, first_byte, stderr, size=None):
         """The mirror_served line; for an upload-pack answer it carries first_byte_s, the seconds from the request line
         to the first body byte (None when no byte was sent), and a mirror_slow_first_byte line follows when the client
-        waited past slow_first_byte_seconds for it (or for the whole answer, when no byte came)."""
+        waited past slow_first_byte_seconds for it (or for the whole answer, when no byte came). An answer from the pack
+        cache also carries its whole size and ended_early, true when less than that was sent: a broken download."""
         seconds = round(self.clock() - started, 3)
         fields = {}
         if rest == "/" + SERVICE:
             # A first byte counts only once a body byte got out: a client gone before it leaves none sent.
             fields["first_byte_s"] = None if first_byte is None or not sent else round(first_byte - started, 3)
+        if size is not None:
+            fields.update(size=size, ended_early=sent < size)
         log("mirror_served", repo=name, path=rest, status=status, bytes=sent, exit=code, caller=self.client_address[0],
             authorized=getattr(self, "authorized", None), cache=cache, seconds=seconds, stderr=stderr, **fields)
         if "first_byte_s" not in fields:
@@ -851,12 +854,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if size:
                 first_byte = self.clock()  # the body goes to the socket from here
                 sent = self.connection.sendfile(stream)
-        except (BrokenPipeError, ConnectionResetError):
+        except (ConnectionError, TimeoutError) as error:
             self.close_connection = True
-            sent = stream.tell() if first_byte is not None else 0  # sendfile leaves the file at the bytes it sent
+            # sendfile leaves the file at the bytes it sent, except when its first write fails: it then reads a block to
+            # retry with send(), which fails too and leaves the file past bytes that never went out.
+            retried = isinstance(error.__context__, socket._GiveupOnSendfile)
+            sent = stream.tell() if first_byte is not None and not retried else 0
         finally:
             stream.close()
-        self._log_served(name, rest, meta["status"], sent, 0, outcome, started, first_byte, "")
+        self._log_served(name, rest, meta["status"], sent, 0, outcome, started, first_byte, "", size)
         return True
 
     def _start_backend(self, name, rest, query, body):
