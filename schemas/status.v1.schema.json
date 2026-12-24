@@ -659,6 +659,11 @@
           "type": ["number", "null"],
           "minimum": 0
         },
+        "no_start_s": {
+          "description": "since_last_start_s without the time when no start was possible: counted from the end of a maintenance hold, and at most the time watched, so a lower bound; null during a hold or when not known.",
+          "type": ["number", "null"],
+          "minimum": 0
+        },
         "stalled": {
           "description": "null: not known, after a restart for instance.",
           "type": ["boolean", "null"]

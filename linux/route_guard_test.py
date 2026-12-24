@@ -2776,9 +2776,9 @@ class OffHostStallTests(unittest.TestCase):
         self.gh.run(T0 - 300, "set")
 
     @staticmethod
-    def health(wait=600.0, idle=720.0, stalled=True, hold=False, age=121.0, mode="act", since=None, beat=3.0):
+    def health(wait=600.0, idle=720.0, stalled=True, hold=False, age=121.0, mode="act", since=None, beat=3.0, **able):
         return {"v": 1, "heartbeat_age_s": beat, "starts": {
-            "oldest_wait_s": wait, "since_last_start_s": idle, "stalled": stalled, "hold": hold,
+            "oldest_wait_s": wait, "since_last_start_s": idle, "no_start_s": idle, **able, "stalled": stalled, "hold": hold,
             "guard": {"age_s": age, "stall_mode": mode, "stall_since": since}}}
 
     def config(self):
@@ -2854,7 +2854,8 @@ class OffHostStallTests(unittest.TestCase):
     def test_each_condition_alone_keeps_the_routes(self):
         for change in (dict(age=120.0), dict(age=8.0), dict(age=None), dict(mode="report"), dict(mode="off"),
                        dict(mode=None), dict(stalled=False), dict(stalled=None), dict(hold=True), dict(hold=None),
-                       dict(wait=599.9), dict(idle=719.9), dict(wait=None), dict(idle=None)):
+                       dict(wait=599.9), dict(idle=719.9), dict(wait=None), dict(idle=None),
+                       dict(idle=9000.0, no_start_s=719.9), dict(no_start_s=None), dict(idle=None, no_start_s=9000.0)):
             with self.subTest(change):
                 _, summary = self.assert_verdict(self.health(**change), False)
                 self.assertEqual(summary, "")
@@ -2870,11 +2871,30 @@ class OffHostStallTests(unittest.TestCase):
             self.assert_verdict(self.health(wait=idle, idle=idle, stalled=idle >= 420), False)
         self.assert_verdict(self.health(wait=700.0, idle=2.0, stalled=False), False)
 
+    def test_after_a_hold_the_proof_counts_from_its_end_and_the_words_from_the_last_start(self):
+        for minutes, confirmed in ((7, False), (11, False), (12, True)):
+            page = self.health(wait=4000.0, idle=4000.0, age=4000.0, no_start_s=60.0 * minutes)
+            _, summary = self.assert_verdict(page, confirmed)
+        self.assertIn("no regular job has started for 1 hour 6 minutes", summary)
+
+    def test_a_page_without_no_start_s_never_unsets_and_the_other_rules_still_work(self):
+        def old(page):  # from a scheduler older than the field
+            del page["starts"]["no_start_s"]
+            return page
+
+        events, summary = self.assert_verdict(old(self.health(wait=9000.0, idle=9000.0, age=9000.0)), False)
+        self.assertEqual(([e["verdict"] for e in events if e["event"] == "offhost_stall"], summary), (["unknown"], ""))
+        self.assert_verdict(old(self.health(beat=121.0)), False, code=1)
+        page, at = self.stall(15)
+        self.assertEqual(self.tick(old(page), at), "opened")
+        page, at = self.recovered(60)
+        self.assertEqual(self.tick(old(page), at), "closed")
+
     def test_an_older_or_malformed_page_gives_todays_answer(self):
         good = self.health()
         broken = [{"v": 1, "heartbeat_age_s": 3.0}, {**good, "starts": None}, {**good, "starts": "garbled"},
                   {**good, "starts": [1]}, {**good, "starts": {**good["starts"], "guard": None}}]
-        for name in ("oldest_wait_s", "since_last_start_s"):
+        for name in ("oldest_wait_s", "since_last_start_s", "no_start_s"):
             for value in ("900", True, -1, 10**400, 1e300, float("nan"), float("inf"), [], {}):
                 broken.append({**good, "starts": {**good["starts"], name: value}})
         for name, values in (("stalled", (1, "true")), ("hold", (0, "false"))):
@@ -2883,7 +2903,7 @@ class OffHostStallTests(unittest.TestCase):
                              ("stall_since", ("now", 0, T0 + 121, 1e300))):
             broken += [{**good, "starts": {**good["starts"], "guard": {**good["starts"]["guard"], name: value}}}
                        for value in values]
-        for name in good["starts"]:
+        for name in good["starts"].keys() - {"no_start_s"}:
             broken.append({**good, "starts": {k: v for k, v in good["starts"].items() if k != name}})
         for page in broken:
             _, events, _, outputs, summary = self.probe(page)
@@ -2967,6 +2987,7 @@ class OffHostStallTests(unittest.TestCase):
         self.assertEqual(self.tick(*self.recovered(85)), "closed")
         self.assertEqual((len(self.gh.issues), self.gh.open()), (1, []))
         self.assertIn("This is over.", issue["body"])
+        self.assertNotIn("has to be started", issue["body"])
         self.assertIn("about Jan 14, 2027, 11:52 PM PST", issue["body"])
         self.assertEqual(self.tick(*self.recovered(90)), "nothing")
         self.assertEqual([call[0] for call in self.gh.writes()], ["POST", "PATCH", "PATCH", "PATCH"])
@@ -3102,6 +3123,26 @@ class OffHostStallTests(unittest.TestCase):
             self.gh.issues[-1].update(state="closed", closed_at=self.gh.iso())
         self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 5:05 AM PST", self.gh.issues[0]["body"])
 
+    def test_a_dead_guards_old_switch_does_not_keep_the_issue_open_once_ci_is_back(self):
+        # The guard moved the routes and died. The server is repaired and the routes are set by hand.
+        for self.mode in ("report", "act"):
+            for seen in (self.gh.issues, self.gh.calls, self.gh.runs):
+                seen.clear()
+            self.gh.run(T0 - 300, "set")
+            self.assertEqual(self.tick(*self.stall(20, age=900.0)), "opened")
+            [issue] = self.gh.issues
+            self.routes = self.ON
+            repaired = {"wait": None, "idle": 3.0, "since": T0}
+            for change in ({"stalled": False, "age": 8.0}, {"stalled": False, "age": 120.0}, {"stalled": False, "age": None},
+                           {"stalled": None, "age": 900.0}, {"stalled": True, "age": 900.0},
+                           {"stalled": False, "age": 900.0, "hold": True}):
+                self.assertEqual((self.tick(self.health(**{**repaired, **change})), issue["state"]), ("nothing", "open"), change)
+            did = [self.tick(self.health(**repaired, stalled=False, age=age)) for age in (900.0, 1200.0)]
+            self.assertEqual((did, issue["state"]), (["closed", "nothing"], "closed"))
+            self.assertIn("This is over.", issue["body"])
+            self.assertIn("The server's own guard is not running and has to be started.", issue["body"])
+            self.assertEqual([call[0] for call in self.gh.writes()], ["POST", "PATCH"])
+
     def test_a_restart_or_a_single_start_after_the_switch_changes_nothing_about_it(self):
         def switched(own):
             if own:
@@ -3231,9 +3272,12 @@ class OffHostStallTests(unittest.TestCase):
         self.assertIn("one would have been opened or updated", self.summary)
         # That guard dies: its switch on paper counts while the server is stuck, not once it starts jobs again.
         quiet(self.stall(20, mode="report", age=900.0)[0], at, self.ON, "reported")
-        for stalled in (False, None):
-            quiet(self.stall(20, mode="report", age=900.0, stalled=stalled, wait=None, idle=3.0)[0], at, self.ON)
-            self.assertEqual(self.summary, "")
+        quiet(self.stall(20, mode="report", age=900.0, stalled=None, wait=None, idle=3.0)[0], at, self.ON)
+        self.assertEqual(self.summary, "")
+        page, _ = self.stall(20, mode="report", age=900.0, stalled=False, wait=None, idle=3.0)
+        self.routes = self.ON
+        self.assertEqual((self.tick(page, at), self.summary, self.gh.writes()), ("nothing", "", []))  # none to close
+        self.gh.calls.clear()
         quiet(self.stall(20, mode="report", stalled=False, wait=None, idle=3.0)[0], at, self.ON, "reported")
         self.mode = "report"
         quiet(self.health(wait=1600, idle=1700, age=1100), at, self.ON, "reported")  # this check's, on paper

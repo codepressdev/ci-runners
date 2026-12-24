@@ -5151,8 +5151,8 @@ class Scheduler:
             return self.starts_known(now)
         except Exception as error:  # noqa: BLE001 - see above
             self.starts_failed(error)
-            return {"oldest_wait_s": None, "since_last_start_s": None, "stalled": None, "hold": None,
-                    "guard": dict(NO_GUARD)}
+            return {"oldest_wait_s": None, "since_last_start_s": None, "no_start_s": None, "stalled": None,
+                    "hold": None, "guard": dict(NO_GUARD)}
 
     def starts_known(self, now):
         """The route guard's stall rule (route_guard.starts_stalled) on exact start times: the regular classes' starts
@@ -5161,7 +5161,10 @@ class Scheduler:
         A start is a job bound to a runner. Another repository's are not saved, and nobody saw what happened while the
         scheduler was down: so until this process has watched for `stall_no_start_s`, only a start known to be more
         recent than that gives an answer, and `since_last_start_s` can be the time watched, a lower bound. Under a
-        maintenance hold, whose empty windows say nothing, the time without a start counts from the hold's end."""
+        maintenance hold, whose empty windows say nothing, the time without a start counts from the hold's end.
+
+        `no_start_s` is that time for the off-host guard, so never more than is known: null under a hold, and at most
+        the time watched, because a restarted scheduler does not know of a hold that ended while it was down."""
         rule, watched = self.stall_rule, max(0.0, now - self.watching_since)
         limit = rule.stall_no_start_s
         starts = [at for signals in (self, *self.other_signals.values()) for kind in self.regular
@@ -5194,12 +5197,14 @@ class Scheduler:
                     and (self.reconciled_at is None or now - self.reconciled_at > rule.reconcile_stale_s)):
                 stalled = None  # GitHub's list of jobs is unread, or as old as the guard refuses: others may wait
         oldest = max((wait for wait in waits.values() if wait is not None), default=None)
+        no_start = None if since is None or hold is not False else max(0.0, min(since, able, watched))
         guard = dict(NO_GUARD)
         if self.guard_stall is not None and self.guard_stall[0] <= now + CLOCK_SKEW_S:
             at, mode, switched = self.guard_stall
             guard = {"age_s": round(max(0.0, now - at), 1), "stall_mode": mode, "stall_since": switched}
         return {"oldest_wait_s": None if oldest is None else round(oldest, 1),
                 "since_last_start_s": None if since is None else round(since, 1),
+                "no_start_s": None if no_start is None else round(no_start, 1),
                 "stalled": stalled, "hold": hold, "guard": guard}
 
     def health_response(self):

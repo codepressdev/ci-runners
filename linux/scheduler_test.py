@@ -4521,7 +4521,20 @@ class StartsTests(SchedulerCase):
         status = self.sched.status()
         code, body = self.sched.health_response()
         self.assertEqual((code, body["starts"]), (200, status["starts"]))
-        return json.loads(json.dumps(body, allow_nan=False))["starts"]
+        body = json.loads(json.dumps(body, allow_nan=False))
+        starts, seen = body["starts"], route_guard.offhost_starts(body, self.clock())  # from outside
+        self.assertEqual({key: seen[key] for key in starts if key != "guard"},
+                         {key: value for key, value in starts.items() if key != "guard"})
+        if starts["since_last_start_s"] is None or starts["hold"] is not False:
+            self.assertIsNone(starts["no_start_s"])
+        else:
+            self.assertTrue(0 <= starts["no_start_s"] <= starts["since_last_start_s"], starts)
+        return starts
+
+    def offhost_verdict(self):
+        """What the check outside the server makes of /health now, with the rule's default limits."""
+        seen = route_guard.offhost_starts(json.loads(json.dumps(self.sched.health())), self.clock())
+        return route_guard.offhost_stall(seen, 300.0, 420.0, 120.0)[0]
 
     async def run_for(self, seconds, each=lambda: None):
         """Guard ticks of 15 s. [(time, /health's `stalled`, the guard's verdict)]"""
@@ -4599,9 +4612,11 @@ class StartsTests(SchedulerCase):
                 await self.sched.idle()
                 starts = self.starts()
                 self.assertEqual((starts["since_last_start_s"], starts["stalled"]), just)
+                self.assertEqual(starts["no_start_s"], None if just[0] is None else 0.0)
                 await self.run_for(420)
                 starts = self.starts()
                 self.assertEqual((starts["since_last_start_s"], starts["stalled"]), later)
+                self.assertEqual(starts["no_start_s"], 420.0)  # the time watched
 
     async def test_a_hold_and_its_grace_are_no_stall_and_the_420_s_begin_when_it_ends(self):
         self.deliver(1, "queued")
@@ -4621,13 +4636,48 @@ class StartsTests(SchedulerCase):
                 self.assertEqual(max((at for at, _, hold in seen if hold), default=0), grace)
                 self.assertEqual([stalled for _, stalled, _ in seen], [False] * 28 + [True] * 12)
 
+    async def test_the_check_outside_waits_twelve_minutes_after_a_hold(self):
+        self.deliver(1, "queued")
+        self.guard_state({"at": self.clock(), "stall": {"mode": "act", "active": False, "since": None}})  # its last word
+        for end in ("released", "expired"):
+            with self.subTest(end):
+                maintenance_hold.write(self.tmp, maintenance_hold.Hold("swap", self.clock(), 900.0))
+                await self.run_for(885)
+                self.assertEqual((self.starts()["no_start_s"], self.offhost_verdict()), (None, "maintenance_hold"))
+                if end == "released":
+                    maintenance_hold.path(self.tmp).unlink()
+                ended, verdicts = self.clock() + 15, {}
+                for _ in range(50):
+                    await self.run_for(15)
+                    after, starts = self.clock() - ended, self.starts()
+                    self.assertEqual(starts["no_start_s"], None if starts["hold"] else after)
+                    self.assertGreater(starts["since_last_start_s"], 885 + after)
+                    verdicts[after] = self.offhost_verdict()
+                self.assertEqual((verdicts[405], verdicts[420], verdicts[660]), ("not_stalled", "too_short", "too_short"))
+                self.assertEqual(min(after for after, verdict in verdicts.items() if verdict == "stuck"), 720)
+
+    async def test_a_hold_that_ended_while_the_scheduler_was_down_is_no_time_without_a_start(self):
+        self.bind()
+        self.sched.save()
+        self.clock.advance(1000)  # held, stopped and released: the next scheduler cannot know
+        self.serve()
+        await self.sched.adopt()
+        self.deliver(1, "queued", created_at=iso(self.clock() - T0))
+        await self.sched.idle()
+        self.guard_state({"at": self.clock(), "stall": {"mode": "act", "active": False, "since": None}})
+        await self.run_for(705)
+        self.assertEqual((self.starts()["since_last_start_s"], self.starts()["no_start_s"]), (1710.0, 710.0))
+        self.assertEqual((self.starts()["stalled"], self.offhost_verdict()), (True, "too_short"))
+        await self.run_for(15)
+        self.assertEqual(self.offhost_verdict(), "stuck")
+
     async def test_a_hold_that_expired_since_the_last_plan_has_ended(self):
         self.deliver(1, "queued")
         maintenance_hold.write(self.tmp, maintenance_hold.Hold("swap", self.clock(), 900.0))
         await self.run_for(885)
         self.clock.advance(15.5)
         starts = self.sched.health()["starts"]
-        self.assertEqual((starts["stalled"], starts["hold"]), (False, False))
+        self.assertEqual((starts["stalled"], starts["hold"], starts["no_start_s"]), (False, False, 0.5))
 
     async def test_a_job_that_leaves_the_queue_waits_no_more_before_the_next_view(self):
         self.deliver(1, "queued")
@@ -4722,7 +4772,7 @@ class StartsTests(SchedulerCase):
         self.assertIsNone(self.guard_state({"at": now, "stall": {**stall, "since": "x"}})["stall_since"])
 
     async def test_a_failure_is_nulls_and_never_a_failed_answer_or_loop(self):
-        unknown = {"oldest_wait_s": None, "since_last_start_s": None, "stalled": None, "hold": None,
+        unknown = {"oldest_wait_s": None, "since_last_start_s": None, "no_start_s": None, "stalled": None, "hold": None,
                    "guard": {"age_s": None, "stall_mode": None, "stall_since": None}}
         with contextlib.redirect_stderr(io.StringIO()) as logged:
             with patch.object(self.sched, "starts_known", side_effect=RuntimeError("x")):
@@ -4738,11 +4788,11 @@ class StartsTests(SchedulerCase):
         self.serve(repositories=(REPO, "acme/gadgets"))
         self.deliver(1, "queued", labels=MEDIUM)
         maintenance_hold.write(self.tmp, maintenance_hold.Hold("secret swap", self.clock(), 900.0))
-        self.guard_state({"at": self.clock(), "stall": {"mode": "act", "active": True, "since": 1.0, "reason": "medium"}})
+        self.guard_state({"at": self.clock(), "stall": {"mode": "act", "active": True, "since": self.clock() - 1.0, "reason": "medium"}})
         with patch.object(self.sched, "queue_view", side_effect=AssertionError), \
                 patch.object(Path, "read_text", side_effect=AssertionError):
             starts = self.sched.health()["starts"]
-        self.assertEqual(set(starts), {"oldest_wait_s", "since_last_start_s", "stalled", "hold", "guard"})
+        self.assertEqual(set(starts), {"oldest_wait_s", "since_last_start_s", "no_start_s", "stalled", "hold", "guard"})
         values = [*starts["guard"].values(), *(value for key, value in starts.items() if key != "guard")]
         self.assertTrue(all(value is None or type(value) in (int, float, bool) or value == "act" for value in values), starts)
 

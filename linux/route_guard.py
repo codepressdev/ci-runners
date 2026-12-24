@@ -1748,6 +1748,7 @@ def offhost_stall_rule(raw):
 
 def offhost_starts(health, now):
     """What /health's `starts` says, checked and flat, or None when it is absent or any field is missing or malformed.
+    Only `no_start_s` may be missing, as from an older scheduler: it is then None, not known.
     /health is public text: only numbers in range, true, false, null and STALL_MODES words come through."""
     def seconds(value, low=0.0, high=PAGE_MAX_S):
         return value is None or (type(value) in (int, float) and low <= value <= high)
@@ -1756,11 +1757,11 @@ def offhost_starts(health, now):
         block = health["starts"]
         guard = block["guard"]
         starts = {"at": now, "oldest_wait_s": block["oldest_wait_s"], "since_last_start_s": block["since_last_start_s"],
-                  "stalled": block["stalled"], "hold": block["hold"], "guard_age_s": guard["age_s"],
-                  "guard_mode": guard["stall_mode"], "stall_since": guard["stall_since"]}
+                  "no_start_s": block.get("no_start_s"), "stalled": block["stalled"], "hold": block["hold"],
+                  "guard_age_s": guard["age_s"], "guard_mode": guard["stall_mode"], "stall_since": guard["stall_since"]}
     except (KeyError, TypeError, IndexError):
         return None
-    good = (all(seconds(starts[name]) for name in ("oldest_wait_s", "since_last_start_s", "guard_age_s"))
+    good = (all(seconds(starts[name]) for name in ("oldest_wait_s", "since_last_start_s", "no_start_s", "guard_age_s"))
             and all(starts[name] is None or type(starts[name]) is bool for name in ("stalled", "hold"))
             and (starts["guard_mode"] is None or starts["guard_mode"] in STALL_MODES)
             and seconds(starts["stall_since"], now - PAGE_MAX_S, now + PAGE_SKEW_S))
@@ -1772,7 +1773,8 @@ def offhost_stall(starts, wait_s, no_start_s, max_age_s):
 
     Stuck: the server's own rule says stalled, there is no hold, and the server's guard would act but does not run
     (`max_age_s` since it last wrote). The page's numbers prove the stall has lasted OFFHOST_HELD_S: with both limits
-    exceeded by that much, a reading that long ago was a stall too, so no earlier run has to be remembered."""
+    exceeded by that much, a reading that long ago was a stall too, so no earlier run has to be remembered. The time
+    without a start is `no_start_s`, which leaves out a maintenance hold; `since_last_start_s` is for people."""
     if starts["hold"]:
         return "maintenance_hold", None
     if starts["stalled"] is None or starts["hold"] is None:
@@ -1783,9 +1785,9 @@ def offhost_stall(starts, wait_s, no_start_s, max_age_s):
         return "guard_not_acting", None
     if starts["guard_age_s"] is None or starts["guard_age_s"] <= max_age_s:
         return "guard_running", None
-    if starts["oldest_wait_s"] is None or starts["since_last_start_s"] is None:
+    if any(starts[name] is None for name in ("oldest_wait_s", "since_last_start_s", "no_start_s")):
         return "unknown", None
-    lasted = min(starts["oldest_wait_s"] - wait_s, starts["since_last_start_s"] - no_start_s)
+    lasted = min(starts["oldest_wait_s"] - wait_s, starts["no_start_s"] - no_start_s)
     if lasted < OFFHOST_HELD_S:
         return "too_short", None
     return "stuck", min(lasted - OFFHOST_HELD_S, starts["guard_age_s"] - max_age_s)
@@ -1932,15 +1934,18 @@ OFFHOST_ALERT_TITLE = "The CI server has stopped starting jobs, so new CI runs g
 def offhost_alert_body(starts, stopped, moved, max_age_s, guide=None, status=None, over=False):
     """The issue's text: fixed words, numbers and Pacific times only. `stopped` and `moved` are None when not known."""
     at = starts["at"]
+    guard_down = starts["guard_age_s"] is not None and starts["guard_age_s"] > max_age_s
     mark = f"{OFFHOST_ALERT_MARK} stopped={stopped or 0:.0f} moved={moved or 0:.0f} updated={at:.0f} -->"
     times = [f"- {what}: about {pacific(when)}" for what, when in (
         ("Jobs stopped starting", stopped), ("New runs moved to Blacksmith", moved)) if when]
     if over:
         lines = [f"{OFFHOST_ALERT_OVER} The CI server is starting jobs again, and new CI runs use it again.", "", *times,
                  f"- New runs back on the server: by {pacific(at)}"]
+        if guard_down:
+            lines += ["", "The server's own guard is not running and has to be started. Without it, nothing on the server "
+                      "moves new runs to Blacksmith when it gets stuck, or back afterwards."]
     else:
         # Only the server's own guard turns the routes on, so without it no text may promise that runs return.
-        guard_down = starts["guard_age_s"] is not None and starts["guard_age_s"] > max_age_s
         if starts["stalled"]:
             state = "The server is still not starting jobs."
         elif starts["stalled"] is False:
@@ -2015,7 +2020,10 @@ def offhost_alert(offhost, repo, starts, api, max_age_s, guide=None, workflow=OF
     stuck_s = 0.0 if held is None else held
     guard_s = 0.0 if starts["stall_since"] is None else at - starts["stall_since"]
     if starts["routes"] == "set":
-        if starts["guard_mode"] is not None and starts["stall_since"] is None and starts["stalled"] is False:
+        # A guard that runs empties `stall_since` when the stall is over. One that does not run never will.
+        guard_down = starts["guard_age_s"] is not None and starts["guard_age_s"] > max_age_s
+        if (starts["guard_mode"] is not None and starts["stalled"] is False
+                and (starts["stall_since"] is None or guard_down)):
             issues = offhost_alerts(api, repo, "open", OFFHOST_ALERT_PAGES)
             for issue in issues:
                 stopped, moved, _ = written(issue)
