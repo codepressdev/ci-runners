@@ -213,6 +213,14 @@ fi
 #   is cut; such a call passes `-q` (skip .curlrc) or its own --speed-time.
 # - git (system gitconfig): the same low-speed abort after the handshake. Git has no connect timeout setting. This is no
 #   URL rewrite, so assert_no_system_git_rewrites still passes.
+# - git (runner environment): the same limit as GIT_HTTP_LOW_SPEED_LIMIT/_TIME in /opt/runner/.env, which reaches every job
+#   step that runs on the VM itself (a container step gets only what its job sets). The steps that use the
+#   host's git mirror set GIT_CONFIG_NOSYSTEM=1 for their whole job, which switches the
+#   system gitconfig off; git reads these variables either way. They win over every http.lowSpeed* config, `git -c`
+#   included, so a step that needs its own limit sets the variables, not the config.
+#   90 s, not 60: the mirror sends nothing while it builds a pack. Of 46,818 answered waits for a pack on 2026-12-17..22
+#   the longest silence was 54.8 s, and the median large build grew from 25.6 s to 31.9 s in those days. A limit that
+#   cuts a healthy wait makes a job download from GitHub, which costs more than 30 s more on a real hang.
 # - Action archives (the profile's action_archives): the runner copies
 #   $ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE/<owner>_<repo>/<sha>.tar.gz instead of downloading the action (its HTTP timeout
 #   cannot go below 100 s). Read from /opt/runner/.env, which the runner loads at start. A SHA not listed is downloaded
@@ -231,13 +239,21 @@ bake_network_guards() {
     echo 'bake_network_guards: curlrc failed; not baked' >&2
     rm -f -- "$home/.curlrc"
   fi
-  if git config --file "$gitconfig" http.lowSpeedLimit 1000 && git config --file "$gitconfig" http.lowSpeedTime 60 \
+  if git config --file "$gitconfig" http.lowSpeedLimit 1000 && git config --file "$gitconfig" http.lowSpeedTime 90 \
     && chmod 0644 "$gitconfig"; then
-    printf 'git-low-speed@lowSpeedLimit=1000,lowSpeedTime=60\t%s\n' "$gitconfig"
+    printf 'git-low-speed@lowSpeedLimit=1000,lowSpeedTime=90\t%s\n' "$gitconfig"
   else
     echo 'bake_network_guards: git low-speed config failed; not baked' >&2
     git config --file "$gitconfig" --unset http.lowSpeedLimit 2> /dev/null || true
     git config --file "$gitconfig" --unset http.lowSpeedTime 2> /dev/null || true
+  fi
+  # The runner's .env is replaced whole, so it never holds half a line: first with the git limits, then with the archives.
+  if printf '%s\n' 'GIT_HTTP_LOW_SPEED_LIMIT=1000' 'GIT_HTTP_LOW_SPEED_TIME=90' > "$runner_env.new" \
+    && chmod 0644 "$runner_env.new" && mv -- "$runner_env.new" "$runner_env"; then
+    printf 'git-low-speed-env@GIT_HTTP_LOW_SPEED_LIMIT=1000,GIT_HTTP_LOW_SPEED_TIME=90\t%s\n' "$runner_env"
+  else
+    echo 'bake_network_guards: git low-speed runner .env failed; not baked' >&2
+    rm -f -- "$runner_env.new"
   fi
   for pin in "${baked_actions[@]}"; do
     read -r repo sha <<< "$pin"
@@ -256,15 +272,16 @@ bake_network_guards() {
       rm -f -- "$dir/$sha.tar.gz.part"
     fi
   done
-  if ((${#done_pins[@]})) && printf 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=%s\n' "$archives" > "$runner_env" \
-    && chmod 0644 "$runner_env"; then
+  if ((${#done_pins[@]})) && { [[ ! -e "$runner_env" ]] || cat -- "$runner_env"; } > "$runner_env.new" \
+    && printf 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=%s\n' "$archives" >> "$runner_env.new" \
+    && chmod 0644 "$runner_env.new" && mv -- "$runner_env.new" "$runner_env"; then
     for pin in "${done_pins[@]}"; do
       printf 'action-archive:%s\t%s/%s/%s.tar.gz\n' "$pin" "$archives" "$(tr / _ <<< "${pin%@*}")" "${pin#*@}"
     done
   else
     ((${#done_pins[@]} == 0)) || echo 'bake_network_guards: runner .env failed; action archives not baked' >&2
     rm -rf -- "$archives"
-    rm -f -- "$runner_env"
+    rm -f -- "$runner_env.new"
   fi
   return 0
 }
