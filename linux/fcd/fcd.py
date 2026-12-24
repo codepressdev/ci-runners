@@ -332,6 +332,11 @@ class Config:
     clone_pool: int = 96
     clone_warn_ms: float = 100.0
     clone_workers: int = 64
+    # Deletes (a destroyed VM's folders, its scratch file, the scratch sweep, a refused import) run in their own
+    # pool, so a delete stuck in XFS's inode inactivation never holds a thread a clone needs. `shared` puts them
+    # back in the clone pool, as before; both are read at start.
+    delete_workers: int = 64
+    delete_pool: str = "separate"
     # Snapshot restore (off until an operator turns it on). Snapshots live in
     # <root>/snapshots/<class>/ on the reflink volume, installed by install-fcd.sh.
     restore: bool = False
@@ -480,6 +485,8 @@ class Config:
             clone_pool=_env("CLONE_POOL", c.clone_pool, int),
             clone_warn_ms=_env("CLONE_WARN_MS", c.clone_warn_ms, float),
             clone_workers=_env("CLONE_WORKERS", c.clone_workers, int),
+            delete_workers=_env("DELETE_WORKERS", c.delete_workers, int),
+            delete_pool=_env("DELETE_POOL", c.delete_pool),
             restore=_env("RESTORE", c.restore, _on),
             snapshots=_env("SNAPSHOTS", c.snapshots),
             restore_pool=_env("RESTORE_POOL", c.restore_pool, int),
@@ -564,7 +571,15 @@ class Config:
         config.scratch_check()
         config.cache_giveback_check()
         config.admit_memory_basis_check()
+        config.delete_pool_check()
         return config
+
+    def delete_pool_check(self):
+        """A bad delete pool setting is an error at start, not a pool with no thread that never frees a slot."""
+        if self.delete_workers < 1:
+            raise ValueError("FCD_DELETE_WORKERS must be at least 1")
+        if self.delete_pool not in ("separate", "shared"):
+            raise ValueError("FCD_DELETE_POOL must be separate or shared")
 
     @property
     def host_service(self):
@@ -1701,6 +1716,13 @@ class TrashPurge:
         else:
             self.left.append((path, "type:%o" % stat.S_IFMT(mode)))
             return False
+        # A folder at the top of the trash is removed with itself held open (as SystemHost._remove_tree does): its
+        # inode's last iput, where XFS can throttle a delete, then comes at the close, with trash/ unlocked, so a
+        # rename into the trash or into vms/ never waits on it.
+        held = None
+        if depth == 0 and stat.S_ISDIR(mode):
+            with contextlib.suppress(OSError):
+                held = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
         try:
             remove()
         except FileNotFoundError:
@@ -1708,6 +1730,9 @@ class TrashPurge:
         except OSError as e:
             self.failed.append((path, _errname(e)))
             return False
+        finally:
+            if held is not None:
+                os.close(held)
         self.removed += 1
         if depth == 0 and stat.S_ISLNK(mode):
             self.links.append(name)
@@ -1821,6 +1846,228 @@ def render_firewall(slots, denied, pool_networks, host_service=None):
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------- thread pools, with accounting
+
+# What each submission to a pool is, by the function it runs (low_priority_io by the function it wraps): call
+# metrics counts busy workers by these, and a clone_slow event names what the workers ahead of a clone are doing.
+IO_KINDS = {
+    "_clone_into": "clone",
+    "_restore_clone_into": "restore_clone",
+    "_make_spare": "spare",
+    "_make_restore_spare": "restore_spare",
+    "_make_shards": "shards",
+    "_image_shards": "shards",
+    "_stabilize_serving": "stabilize",
+    "rmtree": "rmtree",
+    "_remove_tree": "rmtree",
+    "_scratch_remove": "scratch_remove",
+    "scratch_sweep": "scratch_sweep",
+}
+# vm.phases entries that are counts, not seconds: the clone pool's queued and running jobs when a clone was submitted.
+# They ride in phases_ms because that is the one dict the scheduler copies into timelines.jsonl.
+COUNT_PHASES = frozenset({"clone_depth", "clone_busy"})
+DELETE_KINDS = frozenset({"rmtree", "rmtree_host", "rmtree_import", "scratch_remove", "scratch_sweep"})
+# The files of a VM folder that hold its disk blocks: what a delete's bytes_pending reads, by name, never a walk.
+VM_DISK_FILES = (DRIVE_NAME, "memory", "vmstate", SCRATCH_DRIVE_NAME)
+CLONE_SLOW_S = 5.0  # a clone still unfinished this long is logged (clone_slow) with what it waits on
+CLONE_SLOW_EVERY_S = 30.0  # at most one clone_slow event in this long
+CLONE_SLOW_CAPTURE_S = 2.0  # a procfs capture that takes longer is logged without it
+_io_job = threading.local()
+
+
+def io_kind(fn, args=()):
+    name = getattr(fn, "__name__", None) or type(fn).__name__
+    if name == "low_priority_io" and args:
+        return io_kind(args[0], args[1:])
+    return IO_KINDS.get(name, name.lstrip("_"))
+
+
+def current_io_job():
+    """The IoJob the calling pool thread is running, or None outside one."""
+    return getattr(_io_job, "job", None)
+
+
+class IoJob:
+    """One submission to a TrackedPool: what it is, for which VM, and when it was submitted, started and ended
+    (time.monotonic), with the native id of the thread that ran it and, for a delete, the bytes it frees."""
+
+    __slots__ = ("kind", "vm", "submitted", "started", "ended", "tid", "bytes")
+
+    def __init__(self, kind, vm, submitted):
+        self.kind, self.vm, self.submitted = kind, vm, submitted
+        self.started = self.ended = self.tid = None
+        self.bytes = 0
+
+
+class TrackedPool(ThreadPoolExecutor):
+    """A ThreadPoolExecutor that knows, for every submission (run_in_executor's included), what is queued and what
+    is running on which thread. Observe-only: it changes nothing about how or when work runs, and it never reads
+    the executor's private queue."""
+
+    def __init__(self, max_workers, thread_name_prefix, clock=time.monotonic):
+        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+        self.workers, self.clock = max_workers, clock
+        self.jobs_lock = threading.Lock()
+        self.waiting = {}  # IoJob -> None, oldest first: submitted, not started (cancelled ones leave on done)
+        self.running = {}  # native tid -> IoJob
+
+    def submit(self, fn, /, *args, **kwargs):
+        return self.track(io_kind(fn, args), None, fn, *args, **kwargs)[0]
+
+    def track(self, kind, vm_id, fn, *args, **kwargs):
+        """Submit fn(*args) as `kind` for `vm_id`; (future, IoJob)."""
+        job = IoJob(kind, vm_id, self.clock())
+        with self.jobs_lock:
+            self.waiting[job] = None
+        try:
+            future = super().submit(self._run, job, fn, args, kwargs)
+        except BaseException:
+            self._unqueue(job)
+            raise
+        future.add_done_callback(lambda _: self._unqueue(job))  # a job cancelled before it ran
+        return future, job
+
+    def _unqueue(self, job):
+        with self.jobs_lock:
+            self.waiting.pop(job, None)
+
+    def _run(self, job, fn, args, kwargs):
+        job.tid, job.started = threading.get_native_id(), self.clock()
+        with self.jobs_lock:
+            self.waiting.pop(job, None)
+            self.running[job.tid] = job
+        _io_job.job = job
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _io_job.job = None
+            job.ended = self.clock()
+            with self.jobs_lock:
+                self.running.pop(job.tid, None)
+
+    def depth(self):
+        """(queued, running) now."""
+        with self.jobs_lock:
+            return len(self.waiting), len(self.running)
+
+    def snapshot(self):
+        """(queued jobs oldest first, running jobs)."""
+        with self.jobs_lock:
+            return list(self.waiting), list(self.running.values())
+
+    def report(self, backlog=False):
+        """What call metrics shows of the pool; with `backlog`, the deletes in it, how old the oldest is, and what
+        they will free (the bytes of each started delete's disk files, read once when it started, in its delete thread:
+        a delete still queued is counted in `queued` and adds no bytes until it starts)."""
+        now = self.clock()
+        waiting, running = self.snapshot()
+        out = {
+            "workers": self.workers,
+            "busy": len(running),
+            "busy_by_kind": dict(sorted(collections.Counter(j.kind for j in running).items())),
+            "queued": len(waiting),
+            "oldest_queued_s": round(now - waiting[0].submitted, 3) if waiting else 0.0,
+        }
+        if backlog:
+            queued = [j for j in waiting if j.kind in DELETE_KINDS]
+            started = [j for j in running if j.kind in DELETE_KINDS]
+            out["backlog"] = {
+                "queued": len(queued),
+                "running": len(started),
+                "oldest_s": round(now - min(j.submitted for j in queued + started), 3) if queued or started else 0.0,
+                "bytes_pending": sum(j.bytes for j in queued + started),
+            }
+        return out
+
+
+def disk_bytes(dir_fd):
+    """Bytes the disk files of the open VM folder `dir_fd` hold (st_blocks), each read by name: never a walk."""
+    total = 0
+    for name in VM_DISK_FILES:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_blocks * 512
+    return total
+
+
+def _task_read(proc, tid, name, limit=4096):
+    try:
+        return (Path(proc) / "self" / "task" / str(tid) / name).read_bytes()[:limit].decode(errors="replace")
+    except OSError as e:
+        return "!" + _errname(e)
+
+
+def _task_state(stat_text):
+    """The one-letter state in /proc/<pid>/task/<tid>/stat (after the parenthesised name, which may hold spaces)."""
+    rest = stat_text.rpartition(")")[2].split()
+    return rest[0] if rest else "?"
+
+
+def _stack_frames(stack_text, n=None):
+    """Function names of /proc/.../stack lines (`[<0>] xfs_inodegc_queue+0x1/0x2`), innermost first."""
+    frames = []
+    for line in stack_text.splitlines():
+        name = line.split("] ", 1)[-1].split("+", 1)[0].strip()
+        if name:
+            frames.append(name)
+    return frames[:n] if n else frames
+
+
+def clone_wait_capture(proc, job, pool):
+    """What a late clone waits on, from procfs. Started: its own thread's state, wchan and kernel stack. Still
+    queued: the pool's running workers counted by kind and state, with the top three frames of each D one.
+    Runs in its own thread: a read that hangs or fails can never touch the clone."""
+    if job.started is not None and job.ended is None and job.tid is not None:
+        stat_text = _task_read(proc, job.tid, "stat")
+        return {
+            "tid": job.tid,
+            "state": _task_state(stat_text) if not stat_text.startswith("!") else stat_text,
+            "wchan": _task_read(proc, job.tid, "wchan", 256).strip(),
+            "stack": _stack_frames(_task_read(proc, job.tid, "stack"), 32),
+        }
+    counts, stuck = collections.Counter(), collections.Counter()
+    for worker in pool.snapshot()[1]:
+        stat_text = _task_read(proc, worker.tid, "stat")
+        state = _task_state(stat_text) if not stat_text.startswith("!") else "?"
+        counts[worker.kind + ":" + state] += 1
+        if state == "D":
+            frames = _stack_frames(_task_read(proc, worker.tid, "stack"), 3)
+            stuck[(worker.kind, " < ".join(frames))] += 1
+    return {
+        "workers": dict(sorted(counts.items())),
+        "d_stacks": [
+            {"kind": kind, "frames": frames, "count": n} for (kind, frames), n in stuck.most_common()
+        ],
+    }
+
+
+async def off_loop(fn, *args, timeout):
+    """fn(*args) in a new daemon thread, awaited for at most `timeout` s (TimeoutError past it). The thread is
+    never joined: a read stuck in the kernel stays there, not in the event loop or any pool."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def settle(outcome, value):
+        if not done.done():
+            (done.set_result if outcome else done.set_exception)(value)
+
+    def work():
+        try:
+            value = fn(*args)
+        except BaseException as e:  # noqa: BLE001 - handed to the waiter
+            with contextlib.suppress(RuntimeError):  # the loop is closed
+                loop.call_soon_threadsafe(settle, False, e)
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(settle, True, value)
+
+    threading.Thread(target=work, name="fcd-capture", daemon=True).start()
+    return await asyncio.wait_for(done, timeout)
+
+
 class SystemHost:
     """Real effects. Everything it creates is named so sweep() can prove ownership."""
 
@@ -1847,9 +2094,15 @@ class SystemHost:
         self.image_switch_lock = threading.Lock()
         self.image_boot_ids = collections.deque(maxlen=1024)
         self.uid = self.gid = None
-        self.pool = ThreadPoolExecutor(
-            max_workers=cfg.clone_workers, thread_name_prefix="fcd-io"
+        self.pool = TrackedPool(cfg.clone_workers, "fcd-io")
+        # Deletes have their own threads (Config.delete_pool): XFS can hold a delete for minutes in inode
+        # inactivation, and one in the clone pool takes a thread every clone, spare and standby needs.
+        self.deleter = (
+            self.pool
+            if cfg.delete_pool == "shared"
+            else TrackedPool(cfg.delete_workers, "fcd-delete")
         )
+        self.clone_slow_at = None  # loop time of the last clone_slow event (one per CLONE_SLOW_EVERY_S)
         self.watchers = {}
         # In-flight clone/start work per VM. A cancelled await does not stop a thread
         # or a systemd-run that already began, so destroy settles these first.
@@ -2876,7 +3129,7 @@ class SystemHost:
         while True:
             await asyncio.sleep(self.cfg.scratch_sweep_s)
             try:
-                await self.loop.run_in_executor(self.pool, self.scratch_sweep)
+                await self.loop.run_in_executor(self.deleter, self.scratch_sweep)
             except Exception as e:  # noqa: BLE001 - the next round tries again
                 log("scratch_sweep_failed", error=str(e)[:200])
 
@@ -3092,13 +3345,78 @@ class SystemHost:
 
     async def clone(self, vm):
         if vm.snapshot is not None:
-            step = self.pool.submit(self._restore_clone_into, vm)
+            await self._timed_clone(vm, "restore_clone", self._restore_clone_into, vm)
         else:
             shards, pool, _ = self._image_for_clone(vm)
             shard = shards[vm.slot.index % len(shards)]
-            step = self.pool.submit(self._clone_into, vm, shard, pool)
-        self._track(vm, step)
-        await asyncio.wrap_future(step)
+            await self._timed_clone(vm, "clone", self._clone_into, vm, shard, pool)
+
+    async def _timed_clone(self, vm, kind, fn, *args, track=True):
+        """fn(*args) in the clone pool, timed apart: vm.phases clone_queue (submitted to started) and clone_work
+        (started to done), with clone_depth (queued) and clone_busy (running) at submit. One still unfinished after
+        CLONE_SLOW_S is logged as clone_slow, and awaited on unchanged. Observe-only."""
+        depth, busy = self.pool.depth()
+        step, job = self.pool.track(kind, vm.id, fn, *args)
+        if track:
+            self._track(vm, step)
+        vm.phases["clone_depth"], vm.phases["clone_busy"] = depth, busy
+        fut = asyncio.wrap_future(step)
+        try:
+            try:
+                await asyncio.wait_for(asyncio.shield(fut), CLONE_SLOW_S)
+            except asyncio.CancelledError:
+                # The shield must not outlive its awaiter: a cancelled create (or standby) cancels its job as a bare
+                # await did, so a clone still queued never runs after destroy has proved the VM gone.
+                fut.cancel()
+                raise
+            except TimeoutError:
+                if not fut.done():
+                    self._clone_slow(vm, job, depth, busy)
+                await fut
+        finally:
+            if job.started is not None:
+                vm.phases["clone_queue"] = job.started - job.submitted
+                if job.ended is not None:
+                    vm.phases["clone_work"] = job.ended - job.started
+
+    def _clone_slow(self, vm, job, depth, busy):
+        """Log one clone_slow (at most one per CLONE_SLOW_EVERY_S) for a clone that is late, with what it waits on.
+        The procfs capture runs in its own thread in the background: the clone is never kept waiting on it, and
+        nothing it does or raises reaches the clone."""
+        try:
+            now = asyncio.get_running_loop().time()
+            if self.clone_slow_at is not None and now - self.clone_slow_at < CLONE_SLOW_EVERY_S:
+                return
+            self.clone_slow_at = now
+            self._background(self._clone_slow_report(vm, job, depth, busy))
+        except Exception:  # noqa: BLE001 - telemetry must never touch the clone
+            pass
+
+    async def _clone_slow_report(self, vm, job, depth, busy):
+        try:
+            t = time.monotonic()
+            started = job.started
+            fields = {
+                "vm": vm.id,
+                "class": vm.klass,
+                "kind": job.kind,
+                "state": "queued" if started is None else "working",
+                "queued_s": round((t if started is None else started) - job.submitted, 3),
+                **({"working_s": round(t - started, 3)} if started is not None else {}),
+                "depth": depth,
+                "busy": busy,
+            }
+            try:
+                fields["capture"] = await off_loop(
+                    clone_wait_capture, self.proc, job, self.pool, timeout=CLONE_SLOW_CAPTURE_S
+                )
+            except Exception as e:  # noqa: BLE001 - a capture that fails or hangs is reported, not raised
+                fields["capture_error"] = (
+                    "timeout" if isinstance(e, TimeoutError) else type(e).__name__ + ":" + str(e)[:200]
+                )
+            log("clone_slow", **fields)
+        except Exception:  # noqa: BLE001 - telemetry must never touch the clone
+            pass
 
     # -- snapshots: discovery, verification, per-VM files
 
@@ -3743,11 +4061,8 @@ class SystemHost:
         removed = self.generations[klass].pop(gen, None)
         if removed is not None:
             self.snapshot_refs.pop(id(removed), None)
-        await asyncio.get_running_loop().run_in_executor(
-            self.pool,
-            shutil.rmtree,
-            self.cfg.root / "snapshots.gen" / gen / klass,
-            True,
+        await self._delete(
+            "rmtree_import", None, shutil.rmtree, self.cfg.root / "snapshots.gen" / gen / klass, True
         )
 
     async def _verify_staged_class(self, entry, snapshot):
@@ -4032,7 +4347,7 @@ class SystemHost:
         vm.standby = True
         self.snapshot_acquire(vm)
         try:
-            await loop.run_in_executor(self.pool, self._restore_clone_into, vm)
+            await self._timed_clone(vm, "standby_clone", self._restore_clone_into, vm, track=False)
             vm.disk_source = "standby"
             await self.start(vm)
         except BaseException:
@@ -4051,6 +4366,8 @@ class SystemHost:
             vm=vm.id,
             pid=vm.pid,
             pool=len(self.standby[snapshot.klass]),
+            clone_ms={k: round(vm.phases[k] * 1000, 1) for k in ("clone_queue", "clone_work") if k in vm.phases},
+            clone_depth=vm.phases.get("clone_depth"),
             **{"class": vm.klass},
         )
 
@@ -4701,28 +5018,60 @@ class SystemHost:
             raise HostError("vmm_still_present")
         if vm.scratch_tmpfs:
             # Its RAM goes back before anything slow below (the disk's extents take a while to free).
-            await asyncio.get_running_loop().run_in_executor(
-                self.pool, self._scratch_remove, vm
-            )
+            await self._delete("scratch_remove", vm.id, self._scratch_remove, vm)
             if vm.scratch_file.exists():
                 raise HostError("scratch_present")
         else:
             vm.scratch_released = True  # granted but never attached (the clone failed first): nothing can write
         if vm.pid is not None and vm.slot is not None:
             await self._flush_conntrack(vm)
-        await asyncio.get_running_loop().run_in_executor(
-            self.pool, shutil.rmtree, vm.dir, True
-        )
+        await self._delete("rmtree", vm.id, self._remove_tree, vm.dir, disk=True)
         if vm.dir.exists():
             raise HostError("vm_dir_present")
         if os.path.lexists(vm.host_dir):  # made by start (VM_HOST_DIR)
-            await asyncio.get_running_loop().run_in_executor(
-                self.pool, shutil.rmtree, vm.host_dir, True
-            )
+            await self._delete("rmtree_host", vm.id, self._remove_tree, vm.host_dir)
             if os.path.lexists(vm.host_dir):
                 raise HostError("vm_host_dir_present")
         self.snapshot_release(vm)
         self.image_release(vm)
+
+    async def _delete(self, kind, vm_id, fn, *args, **kwargs):
+        """fn(*args, **kwargs) in the delete pool (the clone pool with FCD_DELETE_POOL=shared), as `kind` for `vm_id`."""
+        future, _ = self.deleter.track(kind, vm_id, fn, *args, **kwargs)
+        return await asyncio.wrap_future(future)
+
+    @staticmethod
+    def _remove_tree(path, disk=False):
+        """shutil.rmtree(path, True) with the folder itself held open across it. Its last rmdir, under the
+        parent's lock (vms/ for every VM), then only unhashes the name; the inode's final iput, where XFS can
+        throttle a delete for minutes, comes at the close below, with no folder locked, so no mkdir or rename
+        into the parent waits on it. Opened as fcd opens its own folders: never through a link; a
+        path that is not a folder is left to rmtree as before. With `disk`, the bytes of the VM's disk files
+        are read once (by name, through the held fd) into this delete's IoJob for call metrics."""
+        try:
+            fd = os.open(path, DIR_FLAGS)
+        except FileNotFoundError:
+            return
+        except OSError:
+            fd = None
+        try:
+            job = current_io_job()
+            if disk and fd is not None and job is not None:
+                with contextlib.suppress(OSError):
+                    job.bytes = disk_bytes(fd)
+            shutil.rmtree(path, True)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def pool_report(self):
+        """call metrics' io_pool and delete_pool blocks, the same shape whether the pools are shared or not: with
+        FCD_DELETE_POOL=shared both describe the one pool, and the delete backlog is in delete_pool alone."""
+        shared = self.deleter is self.pool
+        return {
+            "io_pool": self.pool.report(),
+            "delete_pool": {"shared": shared, **self.deleter.report(backlog=True)},
+        }
 
     async def _flush_conntrack(self, vm):
         """The next VM on this slot reuses its IP and MAC; drop the old flows so late
@@ -5192,7 +5541,8 @@ class Fcd:
         self.warm_wake.set()  # a warm VM's slot is back: the pool may be short
 
     def _ms(self, vm):
-        return {k: round(v * 1000, 1) for k, v in vm.phases.items()}
+        """vm.phases as phases_ms: seconds as milliseconds, and the counts (COUNT_PHASES) as they are."""
+        return {k: v if k in COUNT_PHASES else round(v * 1000, 1) for k, v in vm.phases.items()}
 
     def _expired(self, vm):
         if vm.destroy_task is None:
@@ -5969,6 +6319,8 @@ class Fcd:
                 "p50": percentile(clones, 50),
                 "p95": percentile(clones, 95),
             },
+            # the clone pool and the delete pool: what is queued and running in each, and the deletes not yet done
+            **self._pool_report(),
             "counters": self.counters,
             **({"scratch": self._scratch_report()} if self.cfg.scratch else {}),
             **(
@@ -5977,6 +6329,10 @@ class Fcd:
                 else {}
             ),
         }
+
+    def _pool_report(self):
+        pools = getattr(self.host, "pool_report", dict)()
+        return {"io_pool": pools.get("io_pool"), "delete_pool": pools.get("delete_pool")}
 
     def _restore_report(self):
         status = getattr(self.host, "restore_status", None)
