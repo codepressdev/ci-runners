@@ -5208,7 +5208,7 @@ class Scheduler:
 
     def health(self):
         """What /health tells anyone, tunnel included: how long since the main loop
-        last ran, and whether jobs still start (`starts`, which nothing acts on yet). The off-host guard unsets the
+        last ran, and whether jobs still start (`starts`, which the off-host guard also reads). That guard unsets the
         routes when the first stops advancing."""
         now = self.clock()
         health = {"v": 1, "heartbeat_age_s": round(max(0.0, now - self.heartbeat_at), 1), "starts": self.starts_view(now)}

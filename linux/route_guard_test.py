@@ -3,6 +3,7 @@ import base64
 import contextlib
 import dataclasses
 import datetime
+import functools
 import io
 import json
 import os
@@ -2692,6 +2693,592 @@ class OffHostTests(unittest.TestCase):
         gh.lost_writes = {"RUNNER_LINUX_X64_SMALL"}
         self.assertEqual(self.unset(gh), 1)
         self.assertEqual(gh.sets(), [])
+
+
+class FakeIssues:
+    """GitHub's issues of one repository, and the workflow's earlier runs, as an opener. `page` is the /health body."""
+
+    def __init__(self):
+        self.page, self.issues, self.calls = None, [], []
+        self.now = T0
+        self.fail = lambda method, path: False
+        self.runs, self.searches = [], 0  # the workflow's runs, oldest first (`run`), and the requests for them
+
+    def run(self, at, routes, probe="success", unset="skipped", ended=None, conclusion="success"):
+        """A run created at `at` that found the routes "set" or "unset"."""
+        self.runs.append({"created_at": self.iso(at), "conclusion": conclusion, "display_title": f"guard, routes {routes}",
+                          "jobs": [{"name": name, "conclusion": did, "completed_at": self.iso(ended or at)}
+                                   for name, did in (("probe", probe), ("unset", unset))]})
+
+    def add(self, body, login="github-actions[bot]", state="open", **fields):
+        issue = {"number": len(self.issues) + 1, "user": {"login": login}, "state": state, "title": "t", "body": body,
+                 "closed_at": None, **fields}
+        self.issues.append(issue)
+        return issue
+
+    def open(self):
+        return [issue for issue in self.issues if issue["state"] == "open"]
+
+    def writes(self):
+        return [call for call in self.calls if call[0] != "GET"]
+
+    def iso(self, at=None):
+        return datetime.datetime.fromtimestamp(self.now if at is None else at, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def __call__(self, request, timeout=30):
+        url, method = request.full_url, request.get_method()
+        if url.endswith("/health"):
+            if self.page is None:
+                raise urllib.error.URLError("unreachable")
+            return Response(self.page if isinstance(self.page, bytes) else json.dumps(self.page).encode())
+        if "/actions/workflows/" in url:
+            self.searches += 1
+            size = int(urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["per_page"][0])
+            runs = [{"id": number, **run} for number, run in enumerate(self.runs)][::-1]
+            return Response(json.dumps({"workflow_runs": runs[:size]}).encode())
+        if "/actions/runs/" in url:
+            self.searches += 1
+            return Response(json.dumps(self.runs[int(url.split("/runs/")[1].split("/")[0])]).encode())
+        path = url.split("api.github.com")[1]
+        body = json.loads(request.data) if request.data else None
+        self.calls.append((method, path, body))
+        if self.fail(method, path):
+            raise FakeGithub.error(502)
+        if method == "GET" and path.startswith("/repos/o/r/issues?"):
+            query = {key: value[0] for key, value in urllib.parse.parse_qs(path.split("?")[1]).items()}
+            assert query["creator"] == "github-actions[bot]", query  # the value the real API takes, encoded
+            found = [issue for issue in self.issues if issue["state"] == query["state"]]  # everyone's: the reader checks
+            first = (int(query["page"]) - 1) * int(query["per_page"])
+            return Response(json.dumps(found[first:first + int(query["per_page"])]).encode())
+        if method == "POST" and path == "/repos/o/r/issues":
+            return Response(json.dumps(self.add(body["body"], title=body["title"])).encode())
+        if method == "PATCH":
+            issue = self.issues[int(path.rsplit("/", 1)[1]) - 1]
+            issue.update(body)
+            if body.get("state") == "closed":
+                issue["closed_at"] = self.iso()
+            return Response(json.dumps(issue).encode())
+        raise AssertionError((method, path))
+
+
+class OffHostStallTests(unittest.TestCase):
+    """The off-host side of a server that is alive but starts no jobs: offhost-probe, then offhost-alert with what it
+    said, as the workflow runs them."""
+
+    ON = "\n".join([SMALL, "", MEDIUM])
+    OFF = " \n \n"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="guard-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.gh = FakeIssues()
+        self.mode, self.rule, self.routes = "act", {}, self.ON
+        self.gh.run(T0 - 300, "set")
+
+    @staticmethod
+    def health(wait=600.0, idle=720.0, stalled=True, hold=False, age=121.0, mode="act", since=None, beat=3.0):
+        return {"v": 1, "heartbeat_age_s": beat, "starts": {
+            "oldest_wait_s": wait, "since_last_start_s": idle, "stalled": stalled, "hold": hold,
+            "guard": {"age_s": age, "stall_mode": mode, "stall_since": since}}}
+
+    def config(self):
+        raw = json.loads(FIXTURE_CONFIG.read_text())
+        raw["route_guard"].update({"offhost_stall_mode": self.mode, **self.rule})
+        path = self.tmp / "config.json"
+        path.write_text(json.dumps(raw))
+        return str(path)
+
+    def command(self, *argv, **env):
+        """(exit status, log events, stdout, step outputs, job summary) of one command, on a UTC machine."""
+        output, summary = self.tmp / "out", self.tmp / "summary"
+        for path in (output, summary):
+            path.unlink(missing_ok=True)
+        err, out = io.StringIO(), io.StringIO()
+        env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary), "GH_TOKEN": "t", "TZ": "UTC", **env}
+        with (mock.patch.dict(os.environ, env), mock.patch.object(route_guard.time, "time", lambda: self.gh.now),
+              contextlib.redirect_stderr(err), contextlib.redirect_stdout(out)):
+            code = route_guard.main([*argv, "--config", self.config()], opener=self.gh)
+        events = [json.loads(line) for line in err.getvalue().splitlines()]
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return code, events, out.getvalue(), outputs, summary.read_text() if summary.exists() else ""
+
+    def probe(self, page):
+        self.gh.page = page
+        quick = functools.partial(route_guard.offhost_probe, sleep=lambda _s: None)
+        with mock.patch.object(route_guard, "offhost_probe", quick):
+            return self.command("offhost-probe", ROUTES=self.routes)
+
+    def tick(self, page, at=None):
+        """One run of the workflow. What its issue step did (None: skipped)."""
+        self.gh.now = self.gh.now if at is None else at
+        code, _, _, outputs, summary = self.probe(page)
+        confirmed = outputs["confirmed"] == "true"
+        self.gh.run(self.gh.now, "set" if self.routes.strip() else "unset", "failure" if code else "success",
+                    "success" if confirmed else "skipped")
+        if outputs["confirmed"] == "true":
+            self.routes = self.OFF  # the unset job
+        self.summary = summary
+        if code != 0 or outputs["confirmed"] == "true":
+            return None
+        code, events, stdout, _, summary = self.command("offhost-alert", "--guide", "https://guide.example/x",
+                                                        STARTS=outputs.get("starts", ""))
+        self.assertEqual(code, 0)
+        self.summary, self.stdout, self.events = self.summary + summary, stdout, events
+        return events[-1].get("did", events[-1]["event"])
+
+    def assert_verdict(self, page, confirmed, code=0):
+        got, events, _, outputs, summary = self.probe(page)
+        self.assertEqual((got, outputs["confirmed"], outputs["stale"]),
+                         (code, str(confirmed).lower(), str(bool(code)).lower()), page)
+        return events, summary
+
+    def test_alive_stuck_and_no_guard_unsets_the_routes_without_failing_the_run(self):
+        events, summary = self.assert_verdict(self.health(), True)
+        self.assertEqual([e["verdict"] for e in events if e["event"] == "offhost_stall"], ["stuck"])
+        self.assertIn("New runs are being sent to Blacksmith", summary)
+        self.routes = self.OFF  # the next run has nothing left to unset, so its issue step can run
+        self.assert_verdict(self.health(), False)
+        self.routes = self.ON
+        env = {name: value for name, value in os.environ.items() if name != "ROUTES"}
+        self.gh.page = self.health()
+        with mock.patch.dict(os.environ, env, clear=True):  # not told: unset
+            self.assertEqual(self.command("offhost-probe")[3]["confirmed"], "true")
+
+    def test_report_changes_nothing_and_says_what_act_would_do(self):
+        self.mode = "report"
+        _, summary = self.assert_verdict(self.health(), False)
+        self.assertIn("it would have sent new runs to Blacksmith", summary)
+        self.assertIn("::notice::", self.probe(self.health())[2])
+        self.assertEqual(self.gh.calls, [])
+
+    def test_each_condition_alone_keeps_the_routes(self):
+        for change in (dict(age=120.0), dict(age=8.0), dict(age=None), dict(mode="report"), dict(mode="off"),
+                       dict(mode=None), dict(stalled=False), dict(stalled=None), dict(hold=True), dict(hold=None),
+                       dict(wait=599.9), dict(idle=719.9), dict(wait=None), dict(idle=None)):
+            with self.subTest(change):
+                _, summary = self.assert_verdict(self.health(**change), False)
+                self.assertEqual(summary, "")
+
+    def test_the_limits_are_the_rules_settings(self):
+        self.rule = {"stall_wait_s": 400, "stall_no_start_s": 500}
+        self.assert_verdict(self.health(wait=700, idle=799), False)
+        self.assert_verdict(self.health(wait=699, idle=800), False)
+        self.assert_verdict(self.health(wait=700, idle=800), True)
+
+    def test_a_short_stall_that_ends_never_unsets(self):
+        for idle in range(0, 700, 20):  # stalled from 420 s; 700 s is under 5 minutes of it
+            self.assert_verdict(self.health(wait=idle, idle=idle, stalled=idle >= 420), False)
+        self.assert_verdict(self.health(wait=700.0, idle=2.0, stalled=False), False)
+
+    def test_an_older_or_malformed_page_gives_todays_answer(self):
+        good = self.health()
+        broken = [{"v": 1, "heartbeat_age_s": 3.0}, {**good, "starts": None}, {**good, "starts": "garbled"},
+                  {**good, "starts": [1]}, {**good, "starts": {**good["starts"], "guard": None}}]
+        for name in ("oldest_wait_s", "since_last_start_s"):
+            for value in ("900", True, -1, 10**400, 1e300, float("nan"), float("inf"), [], {}):
+                broken.append({**good, "starts": {**good["starts"], name: value}})
+        for name, values in (("stalled", (1, "true")), ("hold", (0, "false"))):
+            broken += [{**good, "starts": {**good["starts"], name: value}} for value in values]
+        for name, values in (("age_s", (True, "9", float("inf"))), ("stall_mode", ("ACT", 1, ["act"], "@someone")),
+                             ("stall_since", ("now", 0, T0 + 121, 1e300))):
+            broken += [{**good, "starts": {**good["starts"], "guard": {**good["starts"]["guard"], name: value}}}
+                       for value in values]
+        for name in good["starts"]:
+            broken.append({**good, "starts": {k: v for k, v in good["starts"].items() if k != name}})
+        for page in broken:
+            _, events, _, outputs, summary = self.probe(page)
+            self.assertEqual((outputs, summary), ({"stale": "false", "confirmed": "false"}, ""), page)
+            self.assertEqual([e["event"] for e in events], ["offhost_probe"])
+
+    def test_a_dead_server_keeps_its_own_rule_whatever_the_page_says(self):
+        for page in (self.health(beat=121.0), None, b"not json"):
+            _, events, _, outputs, summary = self.probe(page)
+            self.assertEqual((outputs, summary), ({"stale": "true", "confirmed": "false"}, ""))
+
+    def test_an_unusable_mode_is_off_and_logged_and_the_heartbeat_rule_still_runs(self):
+        for mode, rule in (("ACT", {}), (None, {}), (["act"], {}), ("act", {"stall_no_start_s": 299}),
+                           ("act", {"stall_wait_s": "x"})):
+            self.mode, self.rule = mode, rule
+            events, _ = self.assert_verdict(self.health(), False)
+            self.assertEqual(events[0]["event"], "offhost_stall_mode_invalid")
+            self.assert_verdict(self.health(beat=500), False, code=1)
+        self.mode, self.rule = "off", {}
+        self.assertEqual(self.probe(self.health())[3], {"stale": "false", "confirmed": "false"})
+
+    def test_an_error_in_the_stall_check_leaves_todays_answer(self):
+        for name in ("offhost_starts", "offhost_stall", "offhost_stall_rule"):
+            with mock.patch.object(route_guard, name, side_effect=RuntimeError("bug")):
+                events, _ = self.assert_verdict(self.health(), False)
+                self.assertIn("offhost_stall_failed", [e["event"] for e in events])
+        with mock.patch.object(route_guard, "offhost_note", side_effect=OSError("full")):
+            self.assert_verdict(self.health(), True)  # and a summary that cannot be written stops no unset
+
+    def test_the_guard_on_the_server_gets_the_same_answer_whatever_starts_says(self):
+        cfg = route_guard.Config(repo="o/r", app={}, root=self.tmp, status_url="", public_url="https://ci-hooks.example")
+        guard = route_guard.Guard(cfg, None)
+        for beat in (3.0, 120, 121):
+            answers = set()
+            for page in ({"v": 1, "heartbeat_age_s": beat}, self.health(beat=beat), self.health(beat=beat, since=T0),
+                         {"heartbeat_age_s": beat, "starts": "garbled"}):
+                body = json.dumps(page).encode()
+                with mock.patch.object(route_guard, "fetch", return_value=(200, body)):
+                    answers.add(guard.probe_public())
+            self.assertEqual(answers, {(beat > 120, f"heartbeat_age={beat:.0f}s")})
+
+    # --- the issue
+
+    def stall(self, minutes, **change):
+        """The page `minutes` after the server's guard, alive, moved the routes."""
+        self.routes = self.OFF
+        at = T0 + 60 * minutes
+        since_start = 430.0 + 60 * minutes
+        page = {"wait": since_start - 60, "idle": since_start, "age": 8.0, "since": T0, **change}
+        return self.health(**page), at
+
+    def recovered(self, minutes):
+        self.routes = self.ON
+        return self.health(wait=None, idle=5.0, stalled=False, age=8.0), T0 + 60 * minutes
+
+    def test_one_issue_from_fifteen_minutes_until_the_routes_are_back(self):
+        self.mode = "report"  # the server's guard is what acts here, and it is alive
+        self.assertEqual(self.tick(*self.stall(5)), "too_early")
+        self.assertEqual(self.tick(*self.stall(14.9)), "too_early")
+        self.assertEqual(self.gh.writes(), [])
+        self.assertEqual(self.tick(*self.stall(15)), "opened")
+        [issue] = self.gh.issues
+        # T0 is 2027-01-15 08:00 UTC: the routes moved at midnight Pacific, 430 s after the last start.
+        self.assertIn("Jobs stopped starting: about Jan 14, 2027, 11:52 PM PST", issue["body"])
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", issue["body"])
+        self.assertIn("Longest wait for a machine: 21 minutes", issue["body"])
+        self.assertIn("Time since a regular job last started: 22 minutes", issue["body"])
+        self.assertIn("(https://guide.example/x)", issue["body"])
+        did = [self.tick(*self.stall(minutes)) for minutes in (20, 25, 30, 35, 40, 44.9)]
+        self.assertEqual(did, ["open"] * 6)
+        self.assertEqual(self.tick(*self.stall(45)), "updated")
+        # Jobs start again, the routes are still off: the same issue, with its first start time.
+        page, at = self.stall(75, stalled=False, idle=4.0, wait=None)
+        self.assertEqual(self.tick(page, at), "updated")
+        self.assertIn("about Jan 14, 2027, 11:52 PM PST", issue["body"])
+        self.assertIn("no longer looks stuck", issue["body"])
+        # The switch has ended, but this run was created before the routes came back.
+        page, at = self.recovered(80)
+        self.routes = self.OFF
+        self.assertEqual(self.tick(page, at), "open")
+        self.assertEqual(self.tick(*self.recovered(85)), "closed")
+        self.assertEqual((len(self.gh.issues), self.gh.open()), (1, []))
+        self.assertIn("This is over.", issue["body"])
+        self.assertIn("about Jan 14, 2027, 11:52 PM PST", issue["body"])
+        self.assertEqual(self.tick(*self.recovered(90)), "nothing")
+        self.assertEqual([call[0] for call in self.gh.writes()], ["POST", "PATCH", "PATCH", "PATCH"])
+        self.gh.now = T0 + 6 * 3600  # another stall is another issue
+        self.assertEqual(self.tick(self.stall(20, since=self.gh.now - 1200)[0]), "opened")
+
+    def test_this_checks_own_switch_opens_the_issue_after_fifteen_minutes(self):
+        did = []
+        for minutes in range(0, 40, 5):
+            page = self.health(wait=600.0 + 60 * minutes, idle=720.0 + 60 * minutes, age=121.0 + 60 * minutes)
+            did.append(self.tick(page, T0 + 60 * minutes))
+        self.assertEqual(did, [None, "too_early", "too_early", "opened", "open", "open", "open", "open"])
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", self.gh.issues[0]["body"])
+        self.assertIn("Jobs stopped starting: about Jan 14, 2027, 11:48 PM PST", self.gh.issues[0]["body"])
+        self.assertEqual(self.tick(self.health(wait=None, idle=3.0, stalled=False, age=5000.0), T0 + 2700), "updated")
+        self.assertEqual(len(self.gh.open()), 1)  # recovered, but the routes wait for the server's guard
+        self.assertEqual(self.tick(*self.recovered(60)), "closed")
+
+    def test_the_fifteen_minutes_count_from_the_run_that_unset_the_routes(self):
+        # The stall is old when the first run sees it (a skipped schedule, or the setting only now "act").
+        def old(minutes):
+            return self.health(wait=3000.0 + 60 * minutes, idle=3000.0 + 60 * minutes, age=3000.0 + 60 * minutes)
+
+        did = [self.tick(old(minutes), T0 + 60 * minutes) for minutes in (0, 5, 10, 14.9, 15)]
+        self.assertEqual(did, [None, "too_early", "too_early", "too_early", "opened"])
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", self.gh.issues[0]["body"])
+        # A person closes it, and the oldest waiting job is cancelled: still the same stall, so no second issue.
+        self.gh.issues[0].update(state="closed", closed_at=self.gh.iso())
+        self.assertEqual(self.tick(self.health(wait=1500.0, idle=5000.0, age=5000.0), T0 + 1800), "closed_by_hand")
+
+    def test_the_issue_opens_after_this_checks_own_unset_whether_or_not_the_server_still_looks_stuck(self):
+        down = "until someone starts the guard again"
+
+        def after(minutes, **page):  # `minutes` after the unset, the server's guard still down
+            page = {"wait": None, "idle": 720.0 + 60 * minutes, "stalled": False, "age": 200.0 + 60 * minutes, **page}
+            return self.health(**page), T0 + 60 * minutes
+
+        cancelled = {}  # the stuck runs are cancelled right after the unset: nothing waits
+        starts = {"wait": 1500.0, "idle": 60.0}  # one job starts every 20 minutes
+        for case, pages, opens in (
+            ("cancelled", [after(m, **cancelled) for m in (5, 14.9, 15, 20)], [*["too_early"] * 2, "opened", "open"]),
+            ("one start", [after(m, **starts) for m in (5, 14.9, 15, 20)], [*["too_early"] * 2, "opened", "open"]),
+            ("a hold", [after(5), after(16, hold=True), after(25, hold=None), after(30)],
+             ["too_early", "nothing", "nothing", "opened"]),
+            ("not known", [after(16, stalled=None), after(20)], ["nothing", "opened"]),
+        ):
+            with self.subTest(case):
+                self.gh.issues.clear()
+                self.gh.runs.clear()
+                self.routes = self.ON
+                self.assertIsNone(self.tick(self.health(), T0))
+                self.assertEqual([self.tick(*page) for page in pages], opens)
+                [issue] = self.gh.issues
+                self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", issue["body"])
+                self.assertIn("no longer looks stuck", issue["body"])
+                self.assertIn(down, issue["body"])
+        # Its guard is started again, sees the server healthy and turns the routes on.
+        self.assertEqual(self.tick(*after(50, age=8.0)), "updated")
+        self.assertIn("sends new runs back", issue["body"])
+        self.assertNotIn(down, issue["body"])
+        self.assertEqual(self.tick(*self.recovered(60)), "closed")
+
+    def test_no_text_promises_that_runs_return_while_the_servers_guard_is_down(self):
+        for stalled in (True, False, None):
+            for age, down in ((121.0, True), (120.0, False), (None, False)):
+                starts = route_guard.offhost_starts(self.health(stalled=stalled, age=age), T0)
+                body = route_guard.offhost_alert_body(starts, T0 - 900, T0, 120)
+                self.assertEqual("stay on Blacksmith until someone starts the guard again" in body, down)
+                self.assertEqual("sends new runs back to it once" in body, stalled is False and not down)
+                self.assertNotIn("until the server works again", body)
+
+    def test_routes_that_no_stall_switch_took_off_get_no_issue(self):
+        self.routes = self.OFF
+        dead = self.health(wait=9000.0, idle=9000.0, age=6000.0)  # this check would act, but the routes were off already
+        old = self.health(wait=9000.0, idle=9000.0, age=6000.0, since=T0 - 6100)  # and the dead guard's was long before
+        an_hour_ago = T0 - 3600
+        for case, runs in {
+            "by hand, after this check's own for an earlier stall": [
+                (an_hour_ago - 900, "set", {"unset": "success"}), (an_hour_ago, "set", {})],
+            "the heartbeat rule": [(an_hour_ago, "set", {"probe": "failure", "unset": "success"})],
+            "an unset that failed": [(an_hour_ago, "set", {"unset": "failure"})],
+            "a run from before the titles": [(an_hour_ago, "?", {"unset": "success"})],
+            "longer ago than the runs go back": [(an_hour_ago, "set", {"unset": "success"}),
+                                                *[(an_hour_ago + 30 * n, "unset", {}) for n in range(1, 100)]],
+        }.items():
+            for page in (dead, old):
+                self.gh.runs, self.gh.searches = [], 0
+                for at, routes, jobs in runs:
+                    self.gh.run(at, routes, **jobs)
+                with self.subTest(case):
+                    self.assertEqual(self.tick(page), "not_a_stall_switch")
+                    self.assertLessEqual(self.gh.searches, 3)
+        # The heartbeat rule's again, with a guard that was still there after the routes were last seen set.
+        self.gh.runs = []
+        self.gh.run(an_hour_ago, "set", probe="failure", unset="success")
+        self.assertEqual(self.tick(self.health(age=1800.0, since=T0 - 2000)), "not_a_stall_switch")
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_routes_not_known_to_be_off_get_no_issue(self):
+        page = {**route_guard.offhost_starts(self.stall(20)[0], T0 + 1200)}
+        for routes, did in ((None, "nothing"), ("set", "nothing"), ("unset", "opened")):
+            _, events, *_ = self.command("offhost-alert", STARTS=json.dumps({**page, "routes": routes}))
+            self.assertEqual(events[-1]["did"], did)
+        # A run created after this one found them set again: they are not off, so nobody took them off.
+        api = route_guard.Variables("o/r", route_guard.StaticCredential("t"), self.gh)
+        self.assertIsNone(route_guard.offhost_last_set(api, "o/r", "w.yml"))
+
+    def test_an_unset_by_the_run_before_the_last_that_saw_the_routes_set_counts(self):
+        # Runs do not overlap, but the next one is created, and titled, while this one still works.
+        self.routes = self.OFF
+        self.gh.runs.clear()
+        self.gh.run(T0 - 1200, "set", unset="success", ended=T0 - 1000)
+        self.gh.run(T0 - 1100, "set", conclusion="cancelled")
+        self.gh.run(T0 - 1050, "set")
+        self.assertEqual(self.tick(self.health(wait=9000.0, idle=9000.0, age=9000.0)), "opened")
+        self.assertIn("New runs moved to Blacksmith: about Jan 14, 2027, 11:43 PM PST", self.gh.issues[0]["body"])
+
+    def test_a_dead_guards_old_switch_is_over_once_the_routes_were_set_again(self):
+        self.assertEqual(self.tick(*self.stall(5, age=100.0)), "too_early")
+        # The server is repaired and the routes set by hand, the guard still down; hours later they are off again.
+        page = self.health(wait=None, idle=3.0, stalled=False, age=500.0, since=T0)
+        self.routes = self.ON
+        self.assertEqual(self.tick(page, T0 + 600), "nothing")
+        self.routes = self.OFF
+        page = self.health(wait=None, idle=3.0, stalled=False, age=17900.0, since=T0)
+        self.assertEqual(self.tick(page, T0 + 18000), "not_a_stall_switch")
+        # And stuck again, this check acts: its own switch counts, not the dead guard's old one.
+        for start in (18300, 90000):  # the second time no job has started since the first
+            self.routes = self.ON
+            did = [self.tick(self.health(wait=700.0 + 60 * minutes, idle=800.0 + 60 * minutes, age=start + 60.0 * minutes,
+                                         since=T0), T0 + start + 60 * minutes) for minutes in (0, 5, 10, 15)]
+            self.assertEqual(did, [None, "too_early", "too_early", "opened"])
+            self.gh.issues[-1].update(state="closed", closed_at=self.gh.iso())
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 5:05 AM PST", self.gh.issues[0]["body"])
+
+    def test_a_restart_or_a_single_start_after_the_switch_changes_nothing_about_it(self):
+        def switched(own):
+            if own:
+                self.assertIsNone(self.tick(self.health(wait=3000.0, idle=3000.0, age=3000.0), T0))
+                return {"age": 5000.0}
+            self.routes = self.OFF
+            return {"age": 1700.0, "since": T0}  # the guard died five minutes after it moved the routes
+
+        for own, stopped in ((True, "11:48"), (False, "11:53")):
+            for self.mode in ("act",) if own else ("act", "report"):
+                self.gh.issues.clear()
+                self.gh.run(T0 - 300, "set")
+                self.routes = self.ON
+                guard = switched(own)
+                page = self.health(wait=5000.0, idle=1700.0, **guard)  # counted from after the switch
+                self.assertEqual(self.tick(page, T0 + 2000), "opened")
+                self.assertIn(f"Jobs stopped starting: about Jan 14, 2027, {stopped} PM PST", self.gh.issues[0]["body"])
+                self.assertIn("moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", self.gh.issues[0]["body"])
+                self.assertNotIn("no run moved", self.summary)
+                # It is kept fresh, and once a person closed it another start does not open a second one.
+                guard["age"] += 1800
+                self.assertEqual(self.tick(self.health(wait=None, idle=3.0, stalled=False, **guard), T0 + 3800), "updated")
+                self.assertIn(f"{stopped} PM PST", self.gh.issues[0]["body"])
+                self.gh.issues[0].update(state="closed", closed_at=self.gh.iso())
+                guard["age"] += 1800
+                self.assertEqual(self.tick(self.health(wait=8000.0, idle=1800.0, **guard), T0 + 5600), "closed_by_hand")
+
+    def test_a_later_stall_gets_its_own_times_in_the_open_issue(self):
+        self.assertEqual(self.tick(*self.stall(15)), "opened")
+        # The first stall ended and the guard switched again, with no run between the two.
+        self.assertEqual(self.tick(self.health(age=8.0, idle=1130.0, since=T0 + 3000), T0 + 3700), "updated")
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:50 AM PST", self.gh.issues[0]["body"])
+        self.assertIn("Jobs stopped starting: about Jan 15, 2027, 12:42 AM PST", self.gh.issues[0]["body"])
+        self.assertEqual(len(self.gh.issues), 1)
+        # The guard dies, a person sets the routes, and this check takes them off for a third one that soon ends.
+        self.routes = self.ON
+        self.assertIsNone(self.tick(self.health(wait=800.0, idle=900.0, age=6000.0, since=T0 + 3000), T0 + 10800))
+        page = self.health(wait=None, idle=3.0, stalled=False, age=6600.0, since=T0 + 3000)
+        self.assertEqual(self.tick(page, T0 + 11400), "updated")
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 3:00 AM PST", self.gh.issues[0]["body"])
+
+    def test_routes_set_by_hand_during_the_guards_stall_count_from_when_they_were_off_again(self):
+        self.assertEqual(self.tick(*self.stall(10)), "too_early")
+        page, at = self.stall(20)
+        self.routes = self.ON
+        self.assertEqual(self.tick(page, at), "nothing")
+        did = [self.tick(*self.stall(minutes)) for minutes in (30, 44.9, 45)]
+        self.assertEqual(did, ["too_early", "too_early", "opened"])
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:30 AM PST", self.gh.issues[0]["body"])
+
+    def test_a_guard_that_comes_back_does_not_restart_the_fifteen_minutes(self):
+        self.assertIsNone(self.tick(self.health(wait=3000.0, idle=3000.0, age=3000.0), T0))
+        page = self.health(wait=3900.0, idle=3900.0, age=8.0, since=T0 + 600)
+        self.assertEqual(self.tick(page, T0 + 900), "opened")
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", self.gh.issues[0]["body"])
+
+    def test_an_issue_the_workflow_closed_does_not_stop_the_next_stalls(self):
+        self.assertEqual(self.tick(*self.stall(15)), "opened")
+        page, at = self.recovered(60)
+        self.assertEqual(self.tick(page, at), "closed")
+        self.routes = self.OFF  # the switch came right after that run read the page
+        page = self.health(wait=1300.0, idle=1505.0, age=8.0, since=at)
+        self.assertEqual(self.tick(page, at + 1500), "opened")
+
+    def test_a_guard_that_died_after_the_switch_still_gets_its_issue(self):
+        # Nobody puts the routes back while it is down, so also when jobs start again.
+        for change in ({}, {"stalled": False, "wait": None, "idle": 3.0}):
+            self.gh.issues.clear()
+            self.assertEqual(self.tick(*self.stall(20, age=900.0, **change)), "opened")
+
+    def test_an_issue_opened_after_jobs_started_again_dates_the_stop_from_the_switch(self):
+        self.assertEqual(self.tick(*self.stall(20, stalled=False, wait=None, idle=4.0)), "opened")
+        self.assertIn("Jobs stopped starting: about Jan 14, 2027, 11:53 PM PST", self.gh.issues[0]["body"])
+
+    def test_no_second_issue_while_one_is_open_or_the_lookup_is_uncertain(self):
+        self.assertEqual(self.tick(*self.stall(15)), "opened")
+        self.assertEqual(self.tick(*self.stall(15.1)), "open")
+        self.assertEqual(len(self.gh.issues), 1)
+        self.gh.issues.clear()
+        self.gh.fail = lambda method, path: "state=open" in path
+        self.assertEqual(self.tick(*self.stall(20)), "offhost_alert_failed")
+        self.gh.fail = lambda method, path: "state=closed" in path
+        self.assertEqual(self.tick(*self.stall(25)), "offhost_alert_failed")
+        self.gh.fail = lambda method, path: False
+        del self.gh.runs[0]["created_at"]
+        self.assertEqual(self.tick(*self.stall(25)), "offhost_alert_failed")
+        self.gh.runs[0]["created_at"] = self.gh.iso(T0 - 300)
+        for _ in range(1000):
+            self.gh.add("another workflow's")
+        self.assertEqual(self.tick(*self.stall(30)), "offhost_alert_failed")  # too many to be sure
+        self.gh.issues.pop()
+        self.assertEqual(self.tick(*self.stall(35)), "opened")
+
+    def test_only_this_workflows_marked_issue_is_its_own(self):
+        mark = route_guard.OFFHOST_ALERT_MARK + " -->"
+        self.gh.add("a nightly failure", title=route_guard.OFFHOST_ALERT_TITLE)
+        self.gh.add(mark, login="someone")
+        self.gh.add(mark, pull_request={})
+        self.gh.add(None)
+        self.assertEqual(self.tick(*self.stall(20)), "opened")
+        self.assertEqual(self.tick(*self.recovered(60)), "closed")
+        self.assertEqual([issue["state"] for issue in self.gh.issues], ["open"] * 4 + ["closed"])
+
+    def test_an_issue_a_person_closed_is_not_opened_again_for_the_same_stall(self):
+        self.assertEqual(self.tick(*self.stall(15)), "opened")
+        self.gh.issues[0].update(state="closed", closed_at=self.gh.iso())
+        self.assertEqual(self.tick(*self.stall(20)), "closed_by_hand")
+        self.assertEqual(len(self.gh.issues), 1)
+
+    def test_a_broken_marker_in_the_issue_is_repaired_or_closed(self):
+        issue = self.gh.add(route_guard.OFFHOST_ALERT_MARK + " stopped=9 moved=x")
+        self.assertEqual(self.tick(*self.stall(20)), "updated")
+        self.assertIn("New runs moved to Blacksmith: about Jan 15, 2027, 12:00 AM PST", issue["body"])
+        self.assertEqual(self.tick(*self.stall(25)), "open")
+        issue["body"] = route_guard.OFFHOST_ALERT_MARK
+        self.assertEqual(self.tick(*self.recovered(60)), "closed")
+        self.assertNotIn("Jobs stopped starting", issue["body"])
+
+    def test_nothing_real_or_nothing_known_opens_and_closes_nothing(self):
+        def quiet(page, at, routes=None, did="nothing"):
+            self.routes = self.routes if routes is None else routes
+            self.assertEqual(self.tick(page, at), did)
+            self.assertEqual(self.gh.calls, [])
+
+        page, at = self.stall(20, mode="report")
+        quiet(page, at, self.ON, "reported")  # the guard's switch, on paper
+        self.assertIn("one would have been opened or updated", self.summary)
+        # That guard dies: its switch on paper counts while the server is stuck, not once it starts jobs again.
+        quiet(self.stall(20, mode="report", age=900.0)[0], at, self.ON, "reported")
+        for stalled in (False, None):
+            quiet(self.stall(20, mode="report", age=900.0, stalled=stalled, wait=None, idle=3.0)[0], at, self.ON)
+            self.assertEqual(self.summary, "")
+        quiet(self.stall(20, mode="report", stalled=False, wait=None, idle=3.0)[0], at, self.ON, "reported")
+        self.mode = "report"
+        quiet(self.health(wait=1600, idle=1700, age=1100), at, self.ON, "reported")  # this check's, on paper
+        self.assertIn("one would have been opened or updated", self.summary)
+        for mode in ("report", "act"):
+            self.mode = mode
+            quiet(*self.stall(20, hold=True))
+            quiet(*self.stall(20, hold=None))
+            quiet(self.health(wait=None, idle=5, stalled=False, age=8.0, hold=True), at, self.ON)
+            quiet(self.health(wait=None, idle=5, stalled=False, hold=None, mode=None, age=None), at, self.ON)
+            quiet(self.health(wait=None, idle=5, stalled=False, mode=None, age=None), at, self.ON)  # no guard state
+            quiet(self.health(wait=None, idle=None, stalled=None, age=8.0), at, self.ON)
+            quiet({"v": 1, "heartbeat_age_s": 3.0}, at, self.ON)
+            quiet(self.stall(20)[0], at, self.ON, "nothing")
+        self.assertIsNone(self.tick(None, at))  # unreadable: the step does not run
+        self.mode = "off"
+        quiet(*self.stall(20))
+
+    def test_a_failed_write_changes_no_result_and_is_tried_again(self):
+        self.gh.fail = lambda method, path: method == "POST"
+        self.assertEqual(self.tick(*self.stall(20)), "offhost_alert_failed")
+        self.assertIn("::warning::", self.stdout)
+        page = self.health(wait=2000.0, idle=2000.0, age=2000.0)
+        self.routes = self.ON
+        self.assert_verdict(page, True)  # the unset does not depend on it
+        self.gh.fail = lambda method, path: False
+        self.assertEqual(self.tick(*self.stall(25)), "opened")
+
+    def test_the_issue_mentions_nobody_and_copies_no_text(self):
+        for over in (False, True):
+            for stalled in (True, False, None):
+                page = self.health(stalled=stalled)
+                starts = {**route_guard.offhost_starts({**page, "stall": "@team"}, T0), "routes": "unset"}
+                body = route_guard.offhost_alert_body(starts, T0 - 900, T0, 120, "https://g.example", "https://s.example", over)
+                self.assertNotIn("@", body + route_guard.OFFHOST_ALERT_TITLE)
+        code, events, *_ = self.command("offhost-alert", "--guide", "https://x.example/@team", STARTS=json.dumps(
+            {**route_guard.offhost_starts(self.stall(20)[0], T0 + 1200), "routes": "unset"}))
+        self.assertEqual((code, events[-1]["error"], self.gh.writes()), (0, "ValueError", []))
+
+    def test_times_are_pacific_in_summer_and_winter_and_durations_are_words(self):
+        for at, text in ((1_800_000_000, "Jan 15, 2027, 12:00 AM PST"), (1_783_000_000, "Jul 2, 2026, 6:46 AM PDT")):
+            self.assertEqual(route_guard.pacific(at), text)
+        for seconds, text in ((59, "under a minute"), (60, "1 minute"), (3600, "1 hour"), (3900, "1 hour 5 minutes"),
+                              (7320.9, "2 hours 2 minutes")):
+            self.assertEqual(route_guard.spell(seconds), text)
 
 
 class ScopedTokenTests(unittest.TestCase):

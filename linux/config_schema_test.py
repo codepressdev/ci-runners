@@ -114,6 +114,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_every_route_guard_key_the_loaders_read_is_in_route_guard(self):
         read = (get_keys(function("route_guard.py", "load_config"), "section")
+                | get_keys(function("route_guard.py", "offhost_stall_rule"), "section")
                 | get_keys(function("ci_runtime_config.py", "route_guard"), "section")
                 | get_keys(function("ci_runtime_config.py", "offhost_extra_routes"), "section")
                 | set(route_guard.KNOBS))

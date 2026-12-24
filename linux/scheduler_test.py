@@ -4557,6 +4557,9 @@ class StartsTests(SchedulerCase):
         self.assertLessEqual(abs(guards - ours), 15)
         self.assertEqual(self.starts()["since_last_start_s"], 600.0)
         self.assertEqual({stalled for at, stalled, _ in stuck if at >= ours}, {True})
+        self.guard_state({"at": self.clock(), "stall": {"mode": "act", "active": True, "since": ours}})
+        seen = route_guard.offhost_starts(json.loads(json.dumps(self.sched.health())), self.clock())  # from outside
+        self.assertEqual((seen["stalled"], seen["hold"], seen["guard_mode"], seen["stall_since"]), (True, False, "act", ours))
         self.bind()
         self.assertIs(self.starts()["stalled"], False)
 

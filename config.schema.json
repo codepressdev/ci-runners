@@ -203,6 +203,11 @@
             "pattern": "^[a-z0-9][a-z0-9-]*$"
           }
         },
+        "offhost_stall_mode": {
+          "description": "Read by the off-host guard only: what it does when the server is up but has stopped starting jobs and the server's own guard, set to act, does not run. Nothing, write a notice, or unset the routes. Default off.",
+          "enum": ["off", "report", "act"],
+          "default": "off"
+        },
         "capacity_spill": {
           "description": "Retired and ignored.",
           "type": "boolean",

@@ -162,10 +162,19 @@ Both read a copy of the server's config.json given with `--config`: its `reposit
 that lacks what the command needs, they log the refusal by name (`missing_config`, `missing_public_url`,
 `missing_route_variables`, `missing_repositories`) and exit 2: they never report the server stale on a guess
 and never unset a route of a repository they were not told about.
+
+The server's guard can be down while the server is stuck. For that case `offhost-probe` also reads the `starts` block
+of the public /health, and `route_guard.offhost_stall_mode` of the off-host config says what it does about a stall:
+"off" (the default), "report" (a notice and the job summary) or "act" (`confirmed`, so the routes are unset). It
+concerns only a stall proven to have lasted `OFFHOST_HELD_S`, outside a maintenance hold, whose guard has
+`stall_mode` "act" and does not run: a guard that runs owns the decision. The command's exit status stays that of the
+heartbeat rule, and any error in this part leaves that rule's answer. `offhost-alert` then keeps at most one GitHub
+issue about a stall that has had the routes off for `OFFHOST_ALERT_AFTER_S`.
 """
 
 import argparse
 import dataclasses
+import datetime
 import http.client
 import json
 import math
@@ -180,7 +189,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zoneinfo
 
 import ci_classes
 import ci_names
@@ -1642,10 +1653,10 @@ def fetch(url, timeout=15, opener=urllib.request.urlopen, user_agent=ci_names.DE
 
 
 def offhost_probe(base, max_age_s, opener=urllib.request.urlopen, attempts=2, sleep=time.sleep, timeout=15,
-                  user_agent=ci_names.DEFAULT.user_agent):
+                  user_agent=ci_names.DEFAULT.user_agent, page=None):
     """(stale, reason) for the server as seen from outside. /health carries the
     scheduler's heartbeat age; where the tunnel does not forward it (404), /healthz
-    must at least answer."""
+    must at least answer. `page`: a list that gets the /health body behind the answer; it changes no answer."""
     reason = "unreachable"
     for attempt in range(attempts):
         if attempt:
@@ -1653,11 +1664,14 @@ def offhost_probe(base, max_age_s, opener=urllib.request.urlopen, attempts=2, sl
         code, body = fetch(f"{base}/health", timeout, opener, user_agent)
         if code == 200:
             try:
-                age = json.loads(body)["heartbeat_age_s"]
+                health = json.loads(body)
+                age = health["heartbeat_age_s"]
                 if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age):
                     raise ValueError(age)
             except (KeyError, TypeError, ValueError):
                 return True, "health_invalid"
+            if page is not None:
+                page.append(health)
             return age > max_age_s, f"heartbeat_age={age:.0f}s"
         if code == 404:
             code, _ = fetch(f"{base}/healthz", timeout, opener, user_agent)
@@ -1699,19 +1713,373 @@ def append_output(**values):
                 handle.write(f"{name}={str(value).lower()}\n")
 
 
+OFFHOST_HELD_S = 300.0  # how long the page must prove a stall has lasted before this side acts: one tick of the workflow
+OFFHOST_ALERT_AFTER_S = 900.0  # an issue is opened once a stall has had the routes off this long
+OFFHOST_ALERT_EVERY_S = 1800.0  # and rewritten at most this often
+OFFHOST_ALERT_AUTHOR = "github-actions[bot]"  # who the workflow's token writes as
+OFFHOST_ALERT_MARK = "<!-- ci-route-guard:stall-alert"
+OFFHOST_ALERT_TIMES = re.compile(
+    re.escape(OFFHOST_ALERT_MARK) + r" stopped=([0-9]{1,11}) moved=([0-9]{1,11}) updated=([0-9]{1,11}) -->")
+OFFHOST_ALERT_OVER = "**This is over.**"  # an issue closed with this was closed by the workflow, not by a person
+OFFHOST_ROUTES_SET = ", routes set"  # how the workflow's run-name ends when a route variable was set as the run was created
+OFFHOST_ROUTES_UNSET = ", routes unset"  # and when none was
+OFFHOST_ALERT_PAGES = 10  # of 100 open issues by that author; more is a lookup that proves nothing
+PAGE_MAX_S = 366 * 86400.0  # a longer duration on /health is not one
+PAGE_SKEW_S = 120.0  # how far the server's clock may be ahead of this one
+PACIFIC = "America/Los_Angeles"
+
+
+def offhost_stall_rule(raw):
+    """(offhost_stall_mode, stall_wait_s, stall_no_start_s) of `route_guard`. The last two are the server's rule's. A
+    value that cannot be used means "off" and a log line, not a refusal: a refusal would stop the heartbeat rule."""
+    section = raw.get("route_guard")
+    section = section if isinstance(section, dict) else {}
+    mode = section.get("offhost_stall_mode", "off")
+    wait_s = section.get("stall_wait_s", Config.stall_wait_s)
+    no_start_s = section.get("stall_no_start_s", Config.stall_no_start_s)
+    if mode not in STALL_MODES:
+        log("offhost_stall_mode_invalid", used="off", detail=f"offhost_stall_mode must be one of {', '.join(STALL_MODES)}")
+        mode = "off"
+    elif not (is_number(wait_s) and is_number(no_start_s) and no_start_s >= STALL_WINDOW_S):
+        log("offhost_stall_mode_invalid", used="off", detail="stall_wait_s or stall_no_start_s cannot be used")
+        mode = "off"
+    return mode, wait_s, no_start_s
+
+
+def offhost_starts(health, now):
+    """What /health's `starts` says, checked and flat, or None when it is absent or any field is missing or malformed.
+    /health is public text: only numbers in range, true, false, null and STALL_MODES words come through."""
+    def seconds(value, low=0.0, high=PAGE_MAX_S):
+        return value is None or (type(value) in (int, float) and low <= value <= high)
+
+    try:
+        block = health["starts"]
+        guard = block["guard"]
+        starts = {"at": now, "oldest_wait_s": block["oldest_wait_s"], "since_last_start_s": block["since_last_start_s"],
+                  "stalled": block["stalled"], "hold": block["hold"], "guard_age_s": guard["age_s"],
+                  "guard_mode": guard["stall_mode"], "stall_since": guard["stall_since"]}
+    except (KeyError, TypeError, IndexError):
+        return None
+    good = (all(seconds(starts[name]) for name in ("oldest_wait_s", "since_last_start_s", "guard_age_s"))
+            and all(starts[name] is None or type(starts[name]) is bool for name in ("stalled", "hold"))
+            and (starts["guard_mode"] is None or starts["guard_mode"] in STALL_MODES)
+            and seconds(starts["stall_since"], now - PAGE_MAX_S, now + PAGE_SKEW_S))
+    return starts if good else None
+
+
+def offhost_stall(starts, wait_s, no_start_s, max_age_s):
+    """(verdict, seconds): "stuck" and how long that has been true, or why this side leaves the routes alone.
+
+    Stuck: the server's own rule says stalled, there is no hold, and the server's guard would act but does not run
+    (`max_age_s` since it last wrote). The page's numbers prove the stall has lasted OFFHOST_HELD_S: with both limits
+    exceeded by that much, a reading that long ago was a stall too, so no earlier run has to be remembered."""
+    if starts["hold"]:
+        return "maintenance_hold", None
+    if starts["stalled"] is None or starts["hold"] is None:
+        return "unknown", None
+    if not starts["stalled"]:
+        return "not_stalled", None
+    if starts["guard_mode"] != "act":
+        return "guard_not_acting", None
+    if starts["guard_age_s"] is None or starts["guard_age_s"] <= max_age_s:
+        return "guard_running", None
+    if starts["oldest_wait_s"] is None or starts["since_last_start_s"] is None:
+        return "unknown", None
+    lasted = min(starts["oldest_wait_s"] - wait_s, starts["since_last_start_s"] - no_start_s)
+    if lasted < OFFHOST_HELD_S:
+        return "too_short", None
+    return "stuck", min(lasted - OFFHOST_HELD_S, starts["guard_age_s"] - max_age_s)
+
+
+def spell(seconds):
+    """A duration in words: "25 minutes", "1 hour 5 minutes"."""
+    minutes = int(seconds // 60)
+    parts = [(minutes // 60, "hour"), (minutes % 60, "minute")]
+    return " ".join(f"{n} {unit}{'' if n == 1 else 's'}" for n, unit in parts if n) or "under a minute"
+
+
+def pacific(at):
+    """An epoch time as Pacific time, whatever the machine's own zone: "Dec 23, 2026, 3:13 AM PST"."""
+    t = datetime.datetime.fromtimestamp(at, zoneinfo.ZoneInfo(PACIFIC))
+    return f"{t:%b} {t.day}, {t.year}, {t.hour % 12 or 12}:{t:%M %p %Z}"
+
+
+def offhost_note(text):
+    """One notice on the run, and the same words in its summary."""
+    print(f"::notice::{text}", flush=True)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as handle:
+            handle.write(text + "\n\n")
+
+
+def offhost_stall_check(offhost, page, max_age_s, now):
+    """(whether to unset the routes for a stall, what offhost-alert needs to know, the note for this run or None).
+    `ROUTES` in the environment is the value of every route variable, one a line, as GitHub had them when this run
+    was created; all blank means the routes are unset already and there is nothing to confirm."""
+    mode, wait_s, no_start_s = offhost_stall_rule(offhost.raw)
+    starts = offhost_starts(page[0], now) if page and mode != "off" else None
+    if starts is None:
+        return False, None, None
+    routes = os.environ.get("ROUTES")
+    starts["routes"] = None if routes is None else "set" if routes.strip() else "unset"
+    verdict, _ = offhost_stall(starts, wait_s, no_start_s, max_age_s)
+    moved = starts["routes"] == "unset"
+    log("offhost_stall", mode=mode, verdict=verdict, **starts)
+    if verdict != "stuck":
+        return False, starts, None
+    if moved:
+        outcome = "New runs already go to Blacksmith, so there is nothing to change."
+    elif mode == "act":
+        outcome = "New runs are being sent to Blacksmith: every route variable is unset next."
+    else:
+        outcome = ("This check only reports (offhost_stall_mode), so nothing changed. Set to act, it would have sent new "
+                   "runs to Blacksmith by unsetting every route variable.")
+    note = (f"The CI server is up but stuck: a job has waited {spell(starts['oldest_wait_s'])} for a machine, no regular "
+            f"job has started for {spell(starts['since_last_start_s'])}, and the server's own guard last ran "
+            f"{spell(starts['guard_age_s'])} ago. {outcome}")
+    return mode == "act" and not moved, starts, note
+
+
 def offhost_probe_command(args, opener=urllib.request.urlopen):
-    """Exit 1 when the server looks dead; `confirmed` when the run before it did too. Exit 2, with no output and no
-    request, when the config does not say which server to probe (OFFHOST_REFUSED)."""
+    """Exit 1 when the server looks dead; `confirmed` when the run before it did too, or, with the exit status still 0,
+    when a stall must unset the routes (offhost_stall_check). Exit 2, with no output and no request, when the config
+    does not say which server to probe (OFFHOST_REFUSED)."""
     settings = offhost_settings(args, "offhost_probe", "repository", "public_url")
     if settings is None:
         return OFFHOST_REFUSED
     offhost, values = settings
-    stale, reason = offhost_probe(values["public_url"], args.max_age, opener, user_agent=offhost.names.user_agent)
+    page = []
+    stale, reason = offhost_probe(
+        values["public_url"], args.max_age, opener, user_agent=offhost.names.user_agent, page=page)
     previous = previous_run_failed(values["repository"], args.workflow, opener) if stale else None
     confirmed = stale and previous is True
+    unset, starts, note = False, None, None
+    if not stale:  # a dead scheduler's page says nothing about its jobs, and the heartbeat rule has it
+        try:
+            unset, starts, note = offhost_stall_check(offhost, page, args.max_age, time.time())
+        except Exception as error:  # noqa: BLE001 - the heartbeat rule's answer stands whatever happens here
+            log("offhost_stall_failed", error=type(error).__name__)
     log("offhost_probe", stale=stale, reason=reason, previous_failed=previous, confirmed=confirmed)
-    append_output(stale=stale, confirmed=confirmed)
+    append_output(stale=stale, confirmed=confirmed or unset)
+    try:
+        if starts is not None:
+            append_output(starts=json.dumps(starts))
+        if note is not None:
+            offhost_note(note)
+    except Exception as error:  # noqa: BLE001 - see above
+        log("offhost_stall_failed", error=type(error).__name__)
     return 1 if stale else 0
+
+
+def offhost_time(text):
+    """GitHub's "2026-12-24T03:08:42Z" as an epoch time."""
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def offhost_last_set(api, repo, workflow):
+    """(when the routes were last seen set, when they were first seen unset after that, (when, whether for a stall) this
+    workflow unset them in between or None), or None when the runs do not say.
+
+    Every run's title says how it found the routes, so the newest 100 runs are their history: about 17 hours. The
+    routes went off after the newest run that saw them set, and have been off since."""
+    runs = api.request("GET", f"/repos/{repo}/actions/workflows/{workflow}/runs?per_page=100")["workflow_runs"]
+    index = 0
+    while index < len(runs) and runs[index]["display_title"].endswith(OFFHOST_ROUTES_UNSET):
+        index += 1
+    if index in (0, len(runs)) or not runs[index]["display_title"].endswith(OFFHOST_ROUTES_SET):
+        return None
+    seen, gone = (offhost_time(runs[at]["created_at"]) for at in (index, index - 1))
+    # That run may have unset them, or the one before it, still at work when that run was created.
+    for run in [run for run in runs[index:] if run["conclusion"] != "cancelled"][:2]:
+        listed = api.request("GET", f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=30")["jobs"]
+        jobs = {job["name"]: job for job in listed}
+        if jobs.get("unset", {}).get("conclusion") == "success":
+            ended = offhost_time(jobs["unset"]["completed_at"])
+            if ended >= seen:  # a probe that failed is the heartbeat rule's unset, not a stall's
+                return seen, gone, (ended, jobs.get("probe", {}).get("conclusion") == "success")
+    return seen, gone, None
+
+
+def offhost_switch(starts, history, no_start_s, max_age_s):
+    """(when jobs stopped, when the routes went off) of the stall switch that has them off now, or None when it was not
+    one, or that is not known. `history` is offhost_last_set's. Whether the server still looks stuck does not matter:
+    with its guard down nothing turns the routes on again, and with it running the guard says when the stall is over."""
+    at, age = starts["at"], starts["guard_age_s"]
+    since = starts["stall_since"] if starts["guard_mode"] == "act" else None  # the server's guard's switch
+    guard_runs = age is not None and age <= max_age_s
+    seen, gone, unset = history or (None, None, None)
+    if unset is not None and unset[1]:  # this check's
+        moved, stopped = unset[0], unset[0] - no_start_s - OFFHOST_HELD_S
+    elif since is None:
+        return None
+    elif guard_runs or (seen is not None and unset is None and age is not None and at - age >= seen):
+        # A guard that runs says so itself. One that does not run left `stall_since` behind: it took the routes off only
+        # if it was still there after they were last seen set. Otherwise someone set them since, and took them off.
+        # Set again during the stall, they went off once more at a time only the runs bound: the later bound, so no issue
+        # is early.
+        moved, stopped = since if seen is None or since >= seen else gone, since - no_start_s
+    else:
+        return None
+    # Jobs may have started since, or a restarted scheduler counts afresh: then only the rule's limits date the stop.
+    last = starts["since_last_start_s"]
+    return (stopped if last is None else min(stopped, at - last)), min(moved, at)
+
+
+OFFHOST_ALERT_TITLE = "The CI server has stopped starting jobs, so new CI runs go to Blacksmith"
+
+
+def offhost_alert_body(starts, stopped, moved, max_age_s, guide=None, status=None, over=False):
+    """The issue's text: fixed words, numbers and Pacific times only. `stopped` and `moved` are None when not known."""
+    at = starts["at"]
+    mark = f"{OFFHOST_ALERT_MARK} stopped={stopped or 0:.0f} moved={moved or 0:.0f} updated={at:.0f} -->"
+    times = [f"- {what}: about {pacific(when)}" for what, when in (
+        ("Jobs stopped starting", stopped), ("New runs moved to Blacksmith", moved)) if when]
+    if over:
+        lines = [f"{OFFHOST_ALERT_OVER} The CI server is starting jobs again, and new CI runs use it again.", "", *times,
+                 f"- New runs back on the server: by {pacific(at)}"]
+    else:
+        # Only the server's own guard turns the routes on, so without it no text may promise that runs return.
+        guard_down = starts["guard_age_s"] is not None and starts["guard_age_s"] > max_age_s
+        if starts["stalled"]:
+            state = "The server is still not starting jobs."
+        elif starts["stalled"] is False:
+            state = "The server no longer looks stuck."
+            if not guard_down:
+                state += " Its own guard sends new runs back to it once it has stayed healthy for a while."
+        else:
+            state = "It is not known right now whether the server starts jobs."
+        if guard_down:
+            state += (" The server's own guard is not running, and nothing else sends new runs back. So they stay on "
+                      "Blacksmith until someone starts the guard again.")
+        numbers = [f"- {name}: {spell(starts[key])}" for name, key in (
+            ("Longest wait for a machine", "oldest_wait_s"),
+            ("Time since a regular job last started", "since_last_start_s")) if starts[key] is not None]
+        lines = [
+            "Our own CI server is running, but it stopped starting jobs while jobs were waiting for a machine. So new "
+            "CI runs go to Blacksmith, a paid hosted service.", "",
+            *times, *numbers, f"- Checked: {pacific(at)}", "", state, "",
+            "## What this means for your run", "",
+            "- **Started after the move:** it runs on Blacksmith. You have nothing to do.",
+            "- **Started before the move:** its waiting jobs stay in the server's queue, because GitHub cannot move a "
+            "queued job." + (f" [What to do with a stuck run]({guide})" if guide else ""), "",
+            "This issue closes by itself when new runs are back on the server. Its numbers are refreshed about every "
+            f"{int(OFFHOST_ALERT_EVERY_S // 60)} minutes." + (f" [Live server status]({status})" if status else "")]
+    return "\n".join([mark, *lines]) + "\n"
+
+
+def offhost_alerts(api, repo, state, pages, since=None):
+    """This workflow's alert issues in `state`, oldest first. Raises when the list may be incomplete: a caller that
+    cannot be sure there is none must not create one."""
+    query = {"state": state, "creator": OFFHOST_ALERT_AUTHOR, "per_page": 100, **({"since": since} if since else {})}
+    found = []
+    for page in range(1, pages + 1):
+        listed = api.request("GET", f"/repos/{repo}/issues?{urllib.parse.urlencode({**query, 'page': page})}")
+        if not isinstance(listed, list):
+            raise GithubError(None, "the list of issues is not a list")
+        found += [issue for issue in listed if "pull_request" not in issue
+                  and (issue.get("user") or {}).get("login") == OFFHOST_ALERT_AUTHOR
+                  and OFFHOST_ALERT_MARK in (issue.get("body") or "")]
+        if len(listed) < 100:
+            return sorted(found, key=lambda issue: issue["number"])
+    raise GithubError(None, "too many issues to be sure")
+
+
+def offhost_alert(offhost, repo, starts, api, max_age_s, guide=None, workflow=OFFHOST_WORKFLOW):
+    """Open, rewrite or close the one issue about a stall that keeps the routes off. What it did, in a word."""
+    mode, wait_s, no_start_s = offhost_stall_rule(offhost.raw)
+    if mode == "off" or starts is None or starts["hold"] is not False:
+        return "nothing"  # unread, or a hold: neither a stall nor a recovery
+    at, path = starts["at"], f"/repos/{repo}/issues"
+    url = ci_runtime_config.public_url(offhost.raw)
+    links = {"guide": guide, "status": url and f"{url}/status"}
+
+    def write(method, where, stopped, moved, over=False, **fields):
+        body = offhost_alert_body(starts, stopped, moved, max_age_s, over=over, **links)
+        if "@" in body:
+            raise ValueError("the text would mention someone")
+        return api.request(method, where, {"body": body, **fields})
+
+    def written(issue):
+        """(stopped, moved, updated) as the issue has them, so its start never drifts; not known when unreadable."""
+        match = OFFHOST_ALERT_TIMES.search(issue["body"])
+        stopped, moved, updated = (float(value) for value in match.groups()) if match else (0.0, 0.0, 0.0)
+        known = stopped <= moved <= updated <= at + PAGE_SKEW_S
+        return (stopped or None, moved or None, updated) if known else (None, None, 0.0)
+
+    def switch():
+        history = offhost_last_set(api, repo, workflow)
+        return offhost_switch(starts, history, no_start_s, max_age_s), history
+
+    _, held = offhost_stall(starts, wait_s, no_start_s, max_age_s)
+    stuck_s = 0.0 if held is None else held
+    guard_s = 0.0 if starts["stall_since"] is None else at - starts["stall_since"]
+    if starts["routes"] == "set":
+        if starts["guard_mode"] is not None and starts["stall_since"] is None and starts["stalled"] is False:
+            issues = offhost_alerts(api, repo, "open", OFFHOST_ALERT_PAGES)
+            for issue in issues:
+                stopped, moved, _ = written(issue)
+                write("PATCH", f"{path}/{issue['number']}", stopped, moved, over=True, state="closed",
+                      state_reason="completed")
+            return "closed" if issues else "nothing"
+        # Only on paper: the guard's switch, or this check's. A guard that died left its own behind, however old.
+        guard_runs = starts["guard_age_s"] is not None and starts["guard_age_s"] <= max_age_s
+        on_paper = starts["guard_mode"] == "report" and (guard_runs or starts["stalled"] is True)
+        for paper, lasted in ((on_paper, guard_s), (mode == "report", stuck_s)):
+            if paper and lasted >= OFFHOST_ALERT_AFTER_S:
+                offhost_note("The CI server has been stuck long enough for a GitHub issue. The stall is only being "
+                             "reported, so no run moved to Blacksmith and no issue was written. With the check set to "
+                             "act, one would have been opened or updated: new runs would have moved about "
+                             f"{pacific(at - lasted)}.")
+                return "reported"
+        return "nothing"  # the text would be wrong: new runs are not known to go to Blacksmith
+    if starts["routes"] != "unset":
+        return "nothing"
+    issues = offhost_alerts(api, repo, "open", OFFHOST_ALERT_PAGES)
+    if issues:
+        stopped, moved, updated = written(issues[0])
+        if at - updated < OFFHOST_ALERT_EVERY_S:
+            return "open"
+        now, history = switch()
+        if now is not None and (moved is None or (history is not None and now[1] > moved + 60)):
+            stopped, moved = now  # the routes came back and a later stall took them off: its times, in the same issue
+        write("PATCH", f"{path}/{issues[0]['number']}", stopped, moved)
+        return "updated"
+    if starts["stalled"] is None:
+        return "nothing"  # not known: no issue is opened on that
+    now, _ = switch()
+    if now is None:
+        return "not_a_stall_switch"
+    stopped, moved = now
+    if at - moved < OFFHOST_ALERT_AFTER_S:
+        return "too_early"
+    moved_at = datetime.datetime.fromtimestamp(moved, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if any((issue.get("closed_at") or "") >= moved_at and OFFHOST_ALERT_OVER not in issue["body"]
+           for issue in offhost_alerts(api, repo, "closed", 1, moved_at)):
+        return "closed_by_hand"  # someone closed this stall's issue: one issue a stall, so no second one
+    write("POST", path, stopped, moved, title=OFFHOST_ALERT_TITLE)
+    return "opened"
+
+
+def offhost_alert_command(args, opener=urllib.request.urlopen):
+    """Keep the issue about a stall, from the `starts` output of offhost-probe (`STARTS`), with the workflow's own token.
+    Always exit 0 after a failure, which is logged and tried again by the next run: this never judges the server."""
+    settings = offhost_settings(args, "offhost_alert", "repository")
+    if settings is None:
+        return OFFHOST_REFUSED
+    offhost, values = settings
+    try:
+        starts = json.loads(os.environ.get("STARTS") or "null")
+        api = Variables(values["repository"], StaticCredential(os.environ["GH_TOKEN"]), opener)
+        did = offhost_alert(offhost, values["repository"], starts, api, args.max_age, args.guide, args.workflow)
+        log("offhost_alert", did=did)
+        if did in ("opened", "updated", "closed"):
+            offhost_note(f"The GitHub issue about the stuck CI server was {did}.")
+    except Exception as error:  # noqa: BLE001 - see above
+        log("offhost_alert_failed", error=type(error).__name__, status=getattr(error, "status", None))
+        print("::warning::The GitHub issue about the stuck CI server could not be checked or written. The next run "
+              "tries again. This changes nothing about where CI runs.", flush=True)
+    return 0
 
 
 # GitHub's published REST description of this call lists no variables permission, and
@@ -1840,9 +2208,17 @@ def main(argv=None, opener=urllib.request.urlopen, jwt=github_app.app_jwt):
     unset = sub.add_parser("offhost-unset")
     unset.add_argument("--config", help=config_help)
     unset.add_argument("--repo", help="default: the config's primary repository")
+    alert = sub.add_parser("offhost-alert")
+    alert.add_argument("--config", help=config_help)
+    alert.add_argument("--repo", help="default: the config's primary repository")
+    alert.add_argument("--max-age", type=float, default=HEARTBEAT_MAX_AGE_S, help="as offhost-probe's")
+    alert.add_argument("--workflow", default=OFFHOST_WORKFLOW)
+    alert.add_argument("--guide", help="a page the issue links for people whose run is stuck")
     args = parser.parse_args(argv)
     if args.command == "offhost-probe":
         return offhost_probe_command(args, opener)
+    if args.command == "offhost-alert":
+        return offhost_alert_command(args, opener)
     if args.command == "offhost-unset":
         return offhost_unset_command(args, opener, jwt)
     root = Path(args.root)
