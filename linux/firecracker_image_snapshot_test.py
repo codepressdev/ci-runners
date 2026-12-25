@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -19,6 +20,7 @@ WARM = {"state": "done", "files": 270, "bytes": 130 << 20, "unreadable": 0, "sec
 READY = {"ready": True, "docker_ready": True, "ipv6_loopback": True, "balloon": True, "runner_processes": 0,
          "runner_warm": WARM, "job": {"state": "not_launched"}, "uptime_s": 3.0}
 DISK_EXTENTS = snap.disk_extents  # the real reading; Fixture replaces the module's
+ITABLE_GROUPS = snap.itable_groups  # the real reading; Fixture replaces the module's
 LOOPBACK = {"loopbackIPv4": True, "loopbackIPv6": True, "localhostFamilies": [2, 10], "curlLocalhostIPv6Only": True}
 
 
@@ -131,6 +133,12 @@ class Fixture(unittest.TestCase):
         extents = patch.object(snap, "disk_extents", side_effect=lambda path, run=None: self.disk_extents.get(Path(path).parent.name, 322))
         extents.start()
         self.addCleanup(extents.stop)
+        # The snapshot disks' inode-table groups (dumpe2fs on the host), likewise: ItableListingTests reads real images.
+        self.disk_itables = {}
+        itables = patch.object(snap, "itable_groups", side_effect=lambda path, run=None: self.disk_itables.get(
+            Path(path).parent.name, {"groups": 640, "uninit": 0, "reason": None}))
+        itables.start()
+        self.addCleanup(itables.stop)
 
     def install_firecracker(self, version):
         self.firecracker.unlink(missing_ok=True)
@@ -479,6 +487,37 @@ class SnapshotDiskLayoutTests(Fixture):
         self.assertFalse((self.image / "snapshots/manifest.json").exists())
         self.assertIn("FC_IMAGE_SNAPSHOT_DISK class=large extents=null max=2000\n", self.log.getvalue())
 
+    def test_disks_whose_inode_tables_are_all_initialised_pass_and_the_count_is_logged_and_recorded(self):
+        result = self.run_all()
+        self.assertEqual(result["disk_itable_uninit"], {"small": 0, "medium": 0, "large": 0})
+        report = json.loads((self.image / "build-report.json").read_text())
+        self.assertEqual(report["snapshot_disk_itable_uninit"], {"small": 0, "medium": 0, "large": 0})
+        self.assertEqual(report["native_rootfs_extents"]["count"], 88, "finalize's report kept")
+        self.assertIn("FC_IMAGE_SNAPSHOT_ITABLE class=medium groups=640 uninit=0\n", self.log.getvalue())
+
+    def test_a_disk_with_groups_lacking_an_initialised_inode_table_fails_the_stage_and_writes_no_aggregate(self):
+        self.disk_itables = {"medium": {"groups": 640, "uninit": 180, "reason": None}}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_itable_uninit:medium:180$"):
+            self.run_all()
+        self.assertFalse((self.image / "snapshots/manifest.json").exists())
+        self.assertNotIn("snapshot_disk_itable_uninit", json.loads((self.image / "build-report.json").read_text()))
+        self.assertIn("FC_IMAGE_SNAPSHOT_ITABLE class=medium groups=640 uninit=180\n", self.log.getvalue())
+
+    def test_a_reused_class_snapshotted_from_an_older_unfinished_disk_is_refused(self):
+        self.run_all(("small",))
+        self.disk_itables = {"small": {"groups": 640, "uninit": 180, "reason": None}}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_itable_uninit:small:180$"):
+            self.run_all(("large",))
+        self.assertEqual(list(json.loads((self.image / "snapshots/manifest.json").read_text())["classes"]), ["small"],
+                         "the aggregate is still the first run's")
+
+    def test_an_unreadable_inode_table_listing_fails_closed(self):
+        self.disk_itables = {"large": {"groups": None, "uninit": None, "reason": "dumpe2fs_exit_1"}}
+        with self.assertRaisesRegex(RuntimeError, "^snapshot_itable_unreadable:large:dumpe2fs_exit_1$"):
+            self.run_all()
+        self.assertFalse((self.image / "snapshots/manifest.json").exists())
+        self.assertIn("FC_IMAGE_SNAPSHOT_ITABLE class=large groups=None uninit=null reason=dumpe2fs_exit_1\n", self.log.getvalue())
+
     def test_the_count_is_read_with_filefrag_through_the_run_seam(self):
         calls = []
 
@@ -498,6 +537,86 @@ class SnapshotDiskLayoutTests(Fixture):
                            ("timeout", run(error=subprocess.TimeoutExpired(["filefrag"], 60))), ("missing", run(error=FileNotFoundError(2, "filefrag")))):
             with self.subTest(name):
                 self.assertIsNone(DISK_EXTENTS(disk, call))
+
+
+UUID = "11111111-2222-3333-4444-555555555555"
+
+
+@unittest.skipUnless(shutil.which("mkfs.ext4") and shutil.which("dumpe2fs"), "e2fsprogs (mkfs.ext4, dumpe2fs) not installed")
+class ItableListingTests(unittest.TestCase):
+    """The inode-table reading on real ext4 images: 16 MiB files made by mkfs.ext4 in a temporary folder, read by dumpe2fs.
+    Nothing is mounted and nothing runs as root."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="fc-itable-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def mkfs(self, name, lazy, features="metadata_csum"):
+        """16 groups of 1 MiB. Fixed UUID, hash seed and clock, so two images differ only in what the options make differ.
+        nodiscard: mke2fs would otherwise punch the file, see it read as zeros, and mark every table initialised."""
+        path = self.root / name
+        with path.open("wb") as stream:
+            stream.truncate(16 << 20)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "1024", "-g", "1024", "-N", "2048", "-U", UUID, "-O", features,
+                        "-E", "nodiscard,lazy_itable_init=%d,hash_seed=%s" % (lazy, UUID), str(path)],
+                       check=True, capture_output=True, env={**os.environ, "E2FSPROGS_FAKE_TIME": "1766000000"}, timeout=60)
+        return path
+
+    def test_a_lazily_made_image_has_groups_without_an_initialised_inode_table_and_a_finished_one_has_none(self):
+        calls = []
+
+        def run(argv, timeout=0):
+            calls.append(list(argv))
+            return vm_tools.command(argv, timeout=timeout)
+
+        lazy, finished = self.mkfs("lazy.ext4", 1), self.mkfs("finished.ext4", 0)
+        self.assertEqual(ITABLE_GROUPS(lazy, run), {"groups": 16, "uninit": 16, "reason": None})
+        self.assertEqual(ITABLE_GROUPS(finished, run), {"groups": 16, "uninit": 0, "reason": None})
+        self.assertEqual(calls, [["dumpe2fs", str(lazy)], ["dumpe2fs", str(finished)]], "the full listing, never -h")
+
+    def test_the_header_alone_is_the_same_for_both_images_and_is_never_taken_as_a_pass(self):
+        lazy, finished = self.mkfs("lazy.ext4", 1), self.mkfs("finished.ext4", 0)
+        header = lambda path: vm_tools.command(["dumpe2fs", "-h", str(path)]).stdout
+        self.assertEqual(header(lazy), header(finished), "dumpe2fs -h cannot tell the unfinished image from the finished one")
+        header_only = lambda argv, timeout=0: vm_tools.command([argv[0], "-h", *argv[1:]], timeout=timeout)
+        self.assertEqual(ITABLE_GROUPS(lazy, header_only), {"groups": None, "uninit": None, "reason": "dumpe2fs_group_listing_incomplete"})
+
+    def test_a_listing_that_cannot_be_read_or_is_not_whole_fails_closed(self):
+        lazy = self.mkfs("lazy.ext4", 1)
+        junk = self.root / "junk.ext4"
+        junk.write_bytes(os.urandom(1 << 16))
+        full = vm_tools.command(["dumpe2fs", str(lazy)]).stdout
+        last = full.decode().splitlines().index(next(line for line in full.decode().splitlines() if line.startswith("Group 15:")))
+        truncated = "\n".join(full.decode().splitlines()[:last]).encode()
+
+        def raises(error):
+            return lambda argv, timeout=0: (_ for _ in ()).throw(error)
+
+        cases = (("missing", lazy, raises(FileNotFoundError(2, "dumpe2fs")), "dumpe2fs_unavailable_ENOENT"),
+                 ("not ext4", junk, vm_tools.command, None),
+                 ("timeout", lazy, raises(subprocess.TimeoutExpired(["dumpe2fs"], snap.ITABLE_CHECK_TIMEOUT)), "dumpe2fs_timeout"),
+                 ("truncated", lazy, lambda argv, timeout=0: SimpleNamespace(stdout=truncated, returncode=0), "dumpe2fs_group_listing_incomplete"),
+                 ("no header", lazy, lambda argv, timeout=0: SimpleNamespace(stdout=b"", returncode=0), "dumpe2fs_output_unparsed"))
+        for name, path, run, reason in cases:
+            with self.subTest(name):
+                found = ITABLE_GROUPS(path, run)
+                self.assertEqual((found["groups"], found["uninit"]), (None, None))
+                if reason is None:
+                    self.assertRegex(found["reason"], r"^dumpe2fs_exit_[0-9]+$")
+                else:
+                    self.assertEqual(found["reason"], reason)
+
+    def test_a_filesystem_without_group_descriptor_checksums_has_no_lazy_init_and_counts_none(self):
+        plain = self.mkfs("plain.ext4", 1, features="^metadata_csum,^uninit_bg")
+        self.assertEqual(ITABLE_GROUPS(plain, vm_tools.command), {"groups": 16, "uninit": 0, "reason": None})
+
+    def test_the_snapshot_guard_names_the_class_and_count_of_a_real_unfinished_disk(self):
+        out_root = self.root / "snapshots"
+        (out_root / "small").mkdir(parents=True)
+        os.rename(self.mkfs("lazy.ext4", 1), out_root / "small" / "disk.ext4")
+        with patch.object(snap.sys, "stderr", io.StringIO()), self.assertRaisesRegex(RuntimeError, "^snapshot_itable_uninit:small:16$"):
+            snap.check_disk_itables(out_root, ["small"], vm_tools.command)
 
 
 class SIMULATEDCheckTests(Fixture):

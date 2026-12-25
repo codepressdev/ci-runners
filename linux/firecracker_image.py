@@ -482,13 +482,51 @@ def prepare(config, output, profile_dir, run=command):
          "skip="+str(partition["offset"]), "count="+str(partition["bytes"]), "conv=sparse", "status=none"], timeout=900)
     run(["truncate", "-s", str(size)+"G", str(rootfs)])
     fsck(rootfs, run)
-    run(["resize2fs", str(rootfs)], timeout=300)
+    grow(rootfs, run)
+    itables(rootfs, run, "prepare")
     root = output/"mount";root.mkdir()
     mounted(rootfs, root, lambda r: overlay(r, output, cfg, sources, summary), run)
     value = manifest(cfg, rootfs, sources, "image-builder", summary)
     value["origin"] = {**cfg["origin"], "verification": proofs}
     save(output/"manifest.json", value)
     return {"prepared": str(output), "purpose": "image-builder", "manifest_sha256": sha(output/"manifest.json")}
+
+
+# prepare's grow of the Ubuntu root to rootfs_gib adds about 600 groups. resize2fs leaves their inode tables to the kernel's lazy
+# init when the host kernel has it (/sys/fs/ext4/features/lazy_itable_init), and that init then ran in whatever had the disk
+# mounted long enough: the builder VM, finalize's seal mount, and, when neither finished, every CI VM (4 MiB written per group).
+# RESIZE2FS_FORCE_ITABLE_INIT makes resize2fs initialise them itself, offline, before the builder boots: on a file it zeroes them
+# with fallocate (unwritten extents, no data written); reflink clones share those extents and finalize's sparse byte copy makes them
+# holes again. RESIZE2FS_FORCE_LAZY_ITABLE_INIT would win over it.
+RESIZE_TIMEOUT = 600
+
+
+def grow(rootfs, run):
+    """Grow the filesystem to fill `rootfs`, with every new group's inode table initialised (ITABLE_ZEROED). A failing or
+    timed-out resize2fs, or one that can't start, raises RuntimeError("rootfs_itable_init_failed:<exit_N|timeout|unavailable_ERRNO>"),
+    before any builder exists."""
+    env = {key: value for key, value in os.environ.items() if key != "RESIZE2FS_FORCE_LAZY_ITABLE_INIT"}
+    try:
+        run(["resize2fs", str(rootfs)], timeout=RESIZE_TIMEOUT, env={**env, "RESIZE2FS_FORCE_ITABLE_INIT": "1"})
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("rootfs_itable_init_failed:exit_"+str(error.returncode)) from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("rootfs_itable_init_failed:timeout") from None
+    except OSError as error:
+        raise RuntimeError("rootfs_itable_init_failed:unavailable_"+errno_name(error.errno or 0)) from None
+
+
+def itables(rootfs, run, label):
+    """Fail closed unless every group of `rootfs` has an initialised inode table: rootfs_itable_uninit:<n>, or
+    rootfs_itable_unreadable:<why> when the full dumpe2fs listing can't be read. Logged as FC_IMAGE_ITABLE; returns
+    {"groups": n, "uninit": 0}."""
+    import firecracker_image_snapshot
+    found = firecracker_image_snapshot.itable_groups(rootfs, run)
+    print("FC_IMAGE_ITABLE stage=%s groups=%s uninit=%s%s" % (label, found["groups"], "null" if found["uninit"] is None else found["uninit"],
+          "" if found["reason"] is None else " reason="+found["reason"]), file=sys.stderr, flush=True)
+    require(found["reason"] is None, "rootfs_itable_unreadable:"+str(found["reason"]))
+    require(found["uninit"] == 0, "rootfs_itable_uninit:"+str(found["uninit"]))
+    return {"groups": found["groups"], "uninit": 0}
 
 
 def fsck(rootfs, run):
@@ -602,6 +640,12 @@ def finalize(output, receipt_file, run=command):
     need_docker = profiles.readiness(summary)["docker"]
     result = mounted(rootfs, root, lambda r: seal_root(r, sources, receipt, sha(output/"guest-inputs.json"), need_docker), run)
     run(["e2fsck", "-fn", str(rootfs)], timeout=300)
+    try:
+        # The finished native rootfs, as the cold-boot image and every class snapshot will copy it.
+        itable = itables(rootfs, run, "native")
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
     value = manifest(cfg, rootfs, sources, "ci-runner", summary)
     value["origin"] = {**cfg["origin"], "verification": json.loads((output/"verified-inputs.json").read_text())["signature_proofs"]}
     value["build"] = {"id": identity, "readiness": result, "seal_receipt_sha256": sha(receipt_file)}
@@ -610,7 +654,8 @@ def finalize(output, receipt_file, run=command):
     print("FC_IMAGE_NATIVE rootfs_extents="+("null reason="+extents["reason"] if extents["count"] is None else str(extents["count"])),
           file=sys.stderr, flush=True)
     save(destination/"build-report.json", {"outcome": "NATIVE_BUILD_READY_NOT_CI_QUALIFIED", "build": value["build"],
-                                          "manifest_sha256": sha(destination/"manifest.json"), "native_rootfs_extents": extents})
+                                          "manifest_sha256": sha(destination/"manifest.json"), "native_rootfs_extents": extents,
+                                          "native_rootfs_itable": itable})
     return {"native": str(destination), "manifest_sha256": sha(destination/"manifest.json")}
 
 

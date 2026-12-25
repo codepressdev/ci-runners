@@ -40,6 +40,18 @@ PROFILE_FILES = ("profile/profile.json", "profile/bake.sh")
 REPOSITORY_INPUTS = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".node-version", "scripts/ci-service-images.json")
 
 
+def listing(groups=640, unzeroed=()):
+    """A full dumpe2fs listing of an 80 GiB image in the shape the CI host's dumpe2fs 1.47 prints (Dec 22's: groups 460-639
+    without ITABLE_ZEROED); `unzeroed`, the groups lacking it."""
+    lines = ["Filesystem features:      has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
+             "Block count:              %d" % (groups*32768), "First block:              0", "Blocks per group:         32768",
+             "Group descriptor size:    64", ""]
+    for n in range(groups):
+        flags = "INODE_UNINIT, BLOCK_UNINIT" + ("" if n in unzeroed else ", ITABLE_ZEROED")
+        lines += ["Group %d: (Blocks %d-%d) csum 0x%04x [%s]" % (n, n*32768, n*32768+32767, n, flags), "  Inode table at 1-1024"]
+    return SimpleNamespace(stdout=("\n".join(lines)+"\n").encode(), returncode=0)
+
+
 class SIMULATEDNativeImageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="fc-native-SIMULATED-")
@@ -767,6 +779,7 @@ class StoreReflinkTests(unittest.TestCase):
         self.calls, self.clones = [], []
         self.cp = lambda src, dst: shutil.copyfile(src, dst)
         self.filefrag = lambda path: SimpleNamespace(stdout=(path+": 88 extents found\n").encode(), returncode=0)
+        self.dumpe2fs = lambda path: listing()
 
     def scope(self, store):
         build_root = self.root/"fcd"/"image-builder" if store else self.root/"build"
@@ -784,6 +797,8 @@ class StoreReflinkTests(unittest.TestCase):
             self.cp(argv[-2], argv[-1])
         if argv[0] == "filefrag":
             return self.filefrag(argv[-1])
+        if argv[0] == "dumpe2fs":
+            return self.dumpe2fs(argv[-1])
         return SimpleNamespace(stdout=b"", returncode=0)
 
     def clone_file(self, src, dst):
@@ -822,7 +837,9 @@ class StoreReflinkTests(unittest.TestCase):
         rootfs = output/"native"/"rootfs.ext4"
         self.assertEqual(self.clones, [])
         self.assertEqual(self.calls[0], ["cp", "--reflink=never", "--sparse=always", "--no-clobber", str(exported), str(rootfs)])
-        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "filefrag"], "fsck, the seal (mounted), the check, the count")
+        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "dumpe2fs", "filefrag"],
+                         "fsck, the seal (mounted), the check, the inode tables, the count")
+        self.assertEqual(self.calls[-2], ["dumpe2fs", str(rootfs)], "the full group listing of the finished native rootfs, never -h")
         self.assertEqual(self.calls[-1], ["filefrag", str(rootfs)], "the extents of the finished native rootfs")
         self.assertNotEqual(rootfs.stat().st_ino, exported.stat().st_ino)
         self.assertEqual((rootfs.read_bytes(), exported.read_bytes()), (before, before))
@@ -833,7 +850,33 @@ class StoreReflinkTests(unittest.TestCase):
         self.assertEqual(result["manifest_sha256"], image.sha(output/"native"/"manifest.json"))
         report = json.loads((output/"native"/"build-report.json").read_text())
         self.assertEqual(report["native_rootfs_extents"], {"count": 88, "reason": None})
+        self.assertEqual(report["native_rootfs_itable"], {"groups": 640, "uninit": 0})
         self.assertIn("FC_IMAGE_NATIVE rootfs_extents=88\n", stderr.getvalue())
+        self.assertIn("FC_IMAGE_ITABLE stage=native groups=640 uninit=0\n", stderr.getvalue())
+
+    def test_a_native_rootfs_with_groups_lacking_an_initialised_inode_table_fails_and_writes_no_native_image(self):
+        def raises(error):
+            return lambda path: (_ for _ in ()).throw(error)
+
+        cases = (("uninit", lambda path: listing(unzeroed=range(460, 640)), "rootfs_itable_uninit:180"),
+                 ("exit", raises(subprocess.CalledProcessError(1, ["dumpe2fs"])), "rootfs_itable_unreadable:dumpe2fs_exit_1"),
+                 ("missing", raises(FileNotFoundError(image.errno.ENOENT, "dumpe2fs")), "rootfs_itable_unreadable:dumpe2fs_unavailable_ENOENT"),
+                 ("timeout", raises(subprocess.TimeoutExpired(["dumpe2fs"], 300)), "rootfs_itable_unreadable:dumpe2fs_timeout"),
+                 ("header only", lambda path: SimpleNamespace(stdout=b"\n".join(listing().stdout.split(b"\n")[:5]), returncode=0),
+                  "rootfs_itable_unreadable:dumpe2fs_group_listing_incomplete"))
+        for store in (True, False):
+            for name, dumpe2fs, code in cases:
+                with self.subTest(name, store=store):
+                    exported, output = self.sealed_export(self.scope(store=store))
+                    self.dumpe2fs, self.calls = dumpe2fs, []
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr), self.assertRaisesRegex(RuntimeError, "^"+code+"$"):
+                        self.finalize(output, lambda src, dst: self.fail("FICLONE for native/rootfs.ext4"))
+                    self.assertFalse((output/"native").exists(), "no native/ to promote, and none to block a rerun")
+                    self.assertEqual([argv[0] for argv in self.calls], ["cp", "e2fsck", "e2fsck", "dumpe2fs"], "checked after the seal")
+                    self.assertIn("FC_IMAGE_ITABLE stage=native ", stderr.getvalue())
+                    shutil.rmtree(self.root/("fcd" if store else "build"))
+                    shutil.rmtree(output)
 
     def test_on_the_store_a_failed_or_timed_out_copy_is_named_and_writes_no_native_image(self):
         def exits(src, dst):
@@ -904,7 +947,7 @@ class StoreReflinkTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.finalize(output, lambda src, dst: self.fail("FICLONE off the store"))
         self.assertEqual(self.calls[0], ["cp", "--reflink=auto", "--sparse=always", "--no-clobber", str(exported), str(output/"native"/"rootfs.ext4")])
-        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "filefrag"])
+        self.assertEqual([argv[0] for argv in self.calls[1:]], ["e2fsck", "e2fsck", "dumpe2fs", "filefrag"], "the same check off the store")
         self.assertTrue((output/"native"/"manifest.json").is_file())
 
     def assets_fixture(self, build_root, boot=b"KERNEL"):
@@ -1441,6 +1484,84 @@ class SIMULATEDOrchestrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "dirty_upstream_refused|guest_symlink_path_refused"):
                     image.overlay(guest, self.root, {"kernel": {"release": "6.8.0-147-generic"}}, {})
                 shutil.rmtree(guest/"opt")
+
+
+class PrepareItableTests(unittest.TestCase):
+    """prepare grows the Ubuntu root with every new group's inode table initialised, and checks the full group listing before the
+    builder image is mounted, installed or booted. Inputs, partition and mount are faked; the commands go through the `run` seam."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="fc-native-prepare-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.calls, self.mounts = [], []
+        self.dumpe2fs = lambda path: listing()
+        self.resize = lambda: None
+        (self.root/"config.json").write_text(json.dumps({"rootfs_size_gib": 1, "ubuntu_image": str(self.root/"ubuntu.img"),
+                                                          "origin": {"sha256": "c"*64}}))
+
+    def runner(self, argv, timeout=0, **kwargs):
+        argv = [str(x) for x in argv]
+        self.calls.append((argv, timeout, kwargs))
+        if argv[:2] == ["qemu-img", "info"]:
+            return SimpleNamespace(stdout=b"{}", returncode=0)
+        if argv[:2] == ["qemu-img", "convert"]:
+            Path(argv[-1]).write_bytes(b"RAW")
+        if argv[0] == "dd":
+            Path(next(a for a in argv if a.startswith("of="))[3:]).write_bytes(b"ROOTFS")
+        if argv[0] == "resize2fs":
+            self.resize()
+        if argv[0] == "dumpe2fs":
+            return self.dumpe2fs(argv[-1])
+        return SimpleNamespace(stdout=b"", returncode=0)
+
+    def prepare(self, env=None):
+        stack = contextlib.ExitStack()
+        for patcher in (patch.object(image.profiles, "load", return_value={"directory": str(self.root/"profile")}), patch.object(image, "profile_plan", return_value=[]),
+                        patch.object(image, "verify_inputs", return_value={}), patch.object(image.profiles, "summary", return_value={}),
+                        patch.object(image, "stage", return_value={}), patch.object(image, "qcow_info"),
+                        patch.object(image, "root_partition", return_value={"offset": 0, "bytes": 4096, "number": 1}),
+                        patch.object(image, "mounted", side_effect=lambda rootfs, root, action, run: self.mounts.append(len(self.calls))),
+                        patch.object(image, "manifest", return_value={"schema": 1, "origin": {}}),
+                        patch.dict(image.os.environ, env or {}), contextlib.redirect_stderr(io.StringIO())):
+            stack.enter_context(patcher)
+        with stack:
+            return image.prepare(self.root/"config.json", self.root/"out", self.root/"profile", run=self.runner)
+
+    def test_the_grow_initialises_every_new_groups_inode_table_and_is_checked_before_the_image_is_mounted(self):
+        self.prepare(env={"RESIZE2FS_FORCE_LAZY_ITABLE_INIT": "1"})
+        names = [argv[0] for argv, _, _ in self.calls]
+        rootfs = str(self.root/"out"/"rootfs.ext4")
+        self.assertEqual(names[names.index("truncate"):], ["truncate", "e2fsck", "resize2fs", "dumpe2fs"])
+        argv, timeout, kwargs = self.calls[names.index("resize2fs")]
+        self.assertEqual((argv, timeout), (["resize2fs", rootfs], image.RESIZE_TIMEOUT))
+        self.assertEqual(kwargs["env"]["RESIZE2FS_FORCE_ITABLE_INIT"], "1")
+        self.assertNotIn("RESIZE2FS_FORCE_LAZY_ITABLE_INIT", kwargs["env"], "it would win over the forced init")
+        self.assertEqual(kwargs["env"]["PATH"], image.os.environ["PATH"])
+        self.assertEqual(self.calls[names.index("dumpe2fs")][0], ["dumpe2fs", rootfs])
+        self.assertEqual(self.mounts, [len(self.calls)], "the overlay mount comes after the check, so before install, build, the native copy and snapshots")
+
+    def test_a_grow_that_leaves_groups_unfinished_or_fails_stops_prepare_before_the_mount(self):
+        def raises(error):
+            def fail():
+                raise error
+            return fail
+
+        cases = (("uninit", None, lambda path: listing(unzeroed=range(460, 640)), "rootfs_itable_uninit:180"),
+                 ("unreadable", None, lambda path: (_ for _ in ()).throw(subprocess.CalledProcessError(8, ["dumpe2fs"])),
+                  "rootfs_itable_unreadable:dumpe2fs_exit_8"),
+                 ("resize exit", raises(subprocess.CalledProcessError(1, ["resize2fs"])), None, "rootfs_itable_init_failed:exit_1"),
+                 ("resize timeout", raises(subprocess.TimeoutExpired(["resize2fs"], image.RESIZE_TIMEOUT)), None, "rootfs_itable_init_failed:timeout"),
+                 ("resize missing", raises(FileNotFoundError(image.errno.ENOENT, "resize2fs")), None, "rootfs_itable_init_failed:unavailable_ENOENT"))
+        for name, resize, dumpe2fs, code in cases:
+            with self.subTest(name):
+                self.calls, self.mounts = [], []
+                self.resize, self.dumpe2fs = resize or (lambda: None), dumpe2fs or (lambda path: listing())
+                with self.assertRaisesRegex(RuntimeError, "^"+code+"$"):
+                    self.prepare()
+                self.assertEqual(self.mounts, [], "no overlay, no builder manifest")
+                self.assertFalse((self.root/"out"/"manifest.json").exists())
+                shutil.rmtree(self.root/"out")  # a rerun of prepare needs a new output
 
 
 if __name__ == "__main__":

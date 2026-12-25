@@ -5,6 +5,7 @@ Each class directory holds `vmstate`, `memory` and `disk.ext4` (the disk as of t
 memory depends on) plus a manifest binding their hashes, the class and the Firecracker version. Restore
 logic is not here: this proves the artifacts exist, are hashed, and load.
 """
+import errno
 import hashlib
 import json
 import os
@@ -85,13 +86,73 @@ def check_disk_layouts(out_root, names, run=vm_tools.command):
     return counts
 
 
-def record_disk_extents(image_dir, counts):
-    """Add the classes' snapshot disk extent counts to finalize's native/build-report.json, if there is one, replaced whole."""
+# A full dumpe2fs of an 80 GiB image lists 640 groups in well under a second; this bounds a stuck read.
+ITABLE_CHECK_TIMEOUT = 300
+GROUP_LINE = re.compile(r"Group (\d+): \(Blocks [0-9]+-[0-9]+\)(.*)")
+
+
+def itable_groups(path, run=vm_tools.command):
+    """How many of the ext4 image's groups have no initialised inode table, from the full `dumpe2fs` group listing (every
+    group's flags; `dumpe2fs -h` prints the header alone, the same for a finished image and an unfinished one).
+
+    A group without ITABLE_ZEROED is one the kernel's lazy init still zeroes, 4 MiB at a time, in whatever VM mounts the
+    disk next. Returns {"groups": n, "uninit": m, "reason": None}, or {"groups": None, "uninit": None, "reason": <why>} when
+    the listing can't be read or is not whole: the callers fail closed on that. A filesystem without group descriptor
+    checksums (neither metadata_csum nor uninit_bg) has no lazy init: mke2fs and resize2fs always write its tables."""
+    unread = lambda reason: {"groups": None, "uninit": None, "reason": reason}
+    try:
+        out = run(["dumpe2fs", str(path)], timeout=ITABLE_CHECK_TIMEOUT).stdout.decode(errors="replace")
+    except OSError as error:
+        return unread("dumpe2fs_unavailable_" + (errno.errorcode.get(error.errno or 0, "EUNKNOWN")))
+    except subprocess.CalledProcessError as error:
+        return unread("dumpe2fs_exit_" + str(error.returncode))
+    except subprocess.TimeoutExpired:
+        return unread("dumpe2fs_timeout")
+    header = {}
+    for key in ("Filesystem features", "Block count", "First block", "Blocks per group"):
+        match = re.search(r"^" + key + r":[ \t]*(.*?)[ \t]*$", out, re.M)
+        if match is None:
+            return unread("dumpe2fs_output_unparsed")
+        header[key] = match[1]
+    try:
+        blocks, first, per_group = (int(header[key]) for key in ("Block count", "First block", "Blocks per group"))
+    except ValueError:
+        return unread("dumpe2fs_output_unparsed")
+    if per_group <= 0 or blocks <= first:
+        return unread("dumpe2fs_output_unparsed")
+    expected = -(-(blocks - first) // per_group)
+    groups = [(int(match[1]), match[2]) for line in out.splitlines() if (match := GROUP_LINE.fullmatch(line))]
+    if [number for number, _ in groups] != list(range(expected)):
+        return unread("dumpe2fs_group_listing_incomplete")
+    if not {"metadata_csum", "uninit_bg"} & set(header["Filesystem features"].split()):
+        return {"groups": expected, "uninit": 0, "reason": None}
+    flags = [set(re.findall(r"[A-Z_]+", tail.partition("[")[2].partition("]")[0])) for _, tail in groups]
+    return {"groups": expected, "uninit": sum("ITABLE_ZEROED" not in found for found in flags), "reason": None}
+
+
+def check_disk_itables(out_root, names, run=vm_tools.command):
+    """Each class's snapshot disk's groups without an initialised inode table, logged; any such group, or a listing that can't be
+    read, fails the stage (fail-closed). A class snapshotted from an older, unfinished disk is refused here even when the image is whole."""
+    counts = {}
+    for name in names:
+        found = itable_groups(Path(out_root) / name / "disk.ext4", run)
+        print("FC_IMAGE_SNAPSHOT_ITABLE class=%s groups=%s uninit=%s%s" % (
+            name, found["groups"], "null" if found["uninit"] is None else found["uninit"],
+            "" if found["reason"] is None else " reason=" + found["reason"]), file=sys.stderr, flush=True)
+        require(found["reason"] is None, "snapshot_itable_unreadable:%s:%s" % (name, found["reason"]))
+        require(found["uninit"] == 0, "snapshot_itable_uninit:%s:%d" % (name, found["uninit"]))
+        counts[name] = found["uninit"]
+    return counts
+
+
+def record_disk_extents(image_dir, counts, key="snapshot_disk_extents"):
+    """Add the classes' snapshot disk counts (`key`: extents, or groups without inode tables) to finalize's
+    native/build-report.json, if there is one, replaced whole."""
     report = Path(image_dir) / "build-report.json"
     if not report.is_file():
         return
     value = json.loads(report.read_text())
-    value["snapshot_disk_extents"] = {**value.get("snapshot_disk_extents", {}), **counts}
+    value[key] = {**value.get(key, {}), **counts}
     pending = report.with_name("build-report.json.pending")
     pending.unlink(missing_ok=True)
     save(pending, value)
@@ -288,7 +349,9 @@ def snapshot_all(image_dir, classes, make_vm, overrides=None, verify_load=True, 
                                           scratch_gib=(scratch_gib or {}).get(name), shape=(shapes or {}).get(name), **seams)
             built.append(name)
     extents = check_disk_layouts(out_root, list(values), seams.get("run", vm_tools.command))
+    itables = check_disk_itables(out_root, list(values), seams.get("run", vm_tools.command))
     record_disk_extents(image_dir, extents)
+    record_disk_extents(image_dir, itables, key="snapshot_disk_itable_uninit")
     entries = {name: {"manifest": name + "/manifest.json", "manifest_sha256": sha(out_root / name / "manifest.json"),
                       "vmstate_sha256": value["files"]["vmstate"]["sha256"], "memory_sha256": value["files"]["memory"]["sha256"],
                       "disk_sha256": value["files"]["disk"]["sha256"]} for name, value in values.items()}
@@ -299,4 +362,4 @@ def snapshot_all(image_dir, classes, make_vm, overrides=None, verify_load=True, 
     save(pending, aggregate)
     os.replace(pending, out_root / "manifest.json")
     return {"snapshots": str(out_root), "manifest_sha256": sha(out_root / "manifest.json"), "classes": list(entries),
-            "built": built, "reused": reused, "disk_extents": extents}
+            "built": built, "reused": reused, "disk_extents": extents, "disk_itable_uninit": itables}
