@@ -7,6 +7,7 @@ import {
   parseHostSample,
   validatePoolConfig,
 } from "../ci-macbook-linux/pool-governor.mjs";
+import { NO_MACOS_GUEST_PLACE } from "./macos-guest-places.mjs";
 import { CommandError, runProcess } from "./tart.mjs";
 
 /**
@@ -258,6 +259,9 @@ export class VmPool {
       const stats = fs.statfsSync(root);
       return (stats.bavail * stats.bsize) / 1024 ** 3;
     },
+    // Free places in the machine's shared count of macOS guests, or null.
+    // Tart holds that count only for macOS guests.
+    macosPlaces = async () => tart.places?.free() ?? null,
   }) {
     Object.assign(this, {
       root,
@@ -273,6 +277,7 @@ export class VmPool {
     this.sampleHost = sample;
     this.diskFree = diskFree;
     this.firewallAge = firewallAge;
+    this.macosPlaces = macosPlaces;
     this.once = once;
     this.slots = new Map();
     this.launched = 0;
@@ -458,6 +463,8 @@ export class VmPool {
   async waitReady(slot) {
     const deadline = this.now() + this.config.boot_timeout_seconds * 1000;
     while (this.now() < deadline) {
+      if (slot.exitCode === NO_MACOS_GUEST_PLACE)
+        throw new CommandError("no_capacity");
       if (slot.exitCode !== undefined) throw new CommandError("vm_exited");
       const result = await this.tart.exec(slot.name, ["/usr/bin/true"], {
         timeoutMs: 15_000,
@@ -536,12 +543,19 @@ export class VmPool {
       if (slot.phase === "registering" && !slot.runnerId)
         slot.pendingUntil =
           this.now() + this.config.registration_grace_seconds * 1000;
-      slot.outcome = "failed";
-      cause = error instanceof CommandError ? error.code : "slot_failed";
-      // A broken golden or host would otherwise fail a fresh clone every tick.
-      this.backoffUntil =
-        this.now() + this.config.failure_backoff_seconds * 1000;
-      this.log(`slot ${slot.name} failed: ${cause} ${error.detail ?? ""}`);
+      if (error instanceof CommandError && error.code === "no_capacity") {
+        // Someone took the last place first. No runner was registered yet, so
+        // no job is lost, and the next tick reads the places again.
+        slot.outcome = "no_capacity";
+        this.log(`slot ${slot.name} not started: no_capacity`);
+      } else {
+        slot.outcome = "failed";
+        cause = error instanceof CommandError ? error.code : "slot_failed";
+        // A broken golden or host would otherwise fail a fresh clone every tick.
+        this.backoffUntil =
+          this.now() + this.config.failure_backoff_seconds * 1000;
+        this.log(`slot ${slot.name} failed: ${cause} ${error.detail ?? ""}`);
+      }
     }
     const retireStart = this.now();
     const file = path.join(this.root, "active", `${slot.name}.json`);
@@ -697,6 +711,19 @@ export class VmPool {
       }
       if (!(age <= maxAge))
         decision = { admit: false, reason: "firewall", free: 0 };
+    }
+    // This pool's booted guests hold their places already; one that is still
+    // cloning takes its place when it boots.
+    const places = decision.admit ? await this.macosPlaces() : null;
+    if (places !== null) {
+      const cloning = [...this.slots.values()].filter(
+        (slot) => slot.phase === "cloning",
+      ).length;
+      const room = Math.min(decision.free, places - cloning);
+      decision =
+        room > 0
+          ? { ...decision, free: room }
+          : { admit: false, reason: "macos_guests", free: 0 };
     }
     // Read after the awaits above: a stop or halt during them must count.
     const draining = this.draining();

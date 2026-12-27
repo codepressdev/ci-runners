@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { buildGolden } from "./golden.mjs";
+import { MacosGuestPlaces } from "./macos-guest-places.mjs";
 import { loadConfig, VmPool } from "./pool.mjs";
 import { CommandError, GitHub, Tart } from "./tart.mjs";
 
@@ -39,6 +40,7 @@ export const SOURCE_FILES = [
   "ci-macbook-vm/golden.mjs",
   "ci-macbook-vm/guest-provision.sh",
   "ci-macbook-vm/guest-provision-linux.sh",
+  "ci-macbook-vm/macos-guest-places.mjs",
   "ci-macbook-vm/pins.json",
   "ci-macbook-vm/pool.mjs",
   "ci-macbook-vm/tart.mjs",
@@ -405,13 +407,16 @@ export async function main(
   if (!COMMANDS.has(command)) throw new Error(USAGE);
   const { config, root } = resolvePool({ ...values, home });
   fs.mkdirSync(path.join(root, "logs"), { recursive: true, mode: 0o700 });
+  const log = (line) => out.write(`${new Date().toISOString()} ${line}\n`);
+  // Linux guests are not limited, so a Linux pool takes no place.
+  const places = config.os === "macos" ? new MacosGuestPlaces({ log }) : null;
   const tart = () =>
     new Tart({
       binary: tartBinary(root),
       home: path.join(root, "tart-home"),
       toolsBin: toolsBin(root),
+      places,
     });
-  const log = (line) => out.write(`${new Date().toISOString()} ${line}\n`);
 
   switch (command) {
     case "install-tart":

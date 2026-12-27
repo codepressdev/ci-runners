@@ -11,10 +11,15 @@ import {
   agentLabel,
   launchAgentPlist,
   lockOwner,
+  main,
   processStart,
   stageFirewall,
 } from "./cli.mjs";
 import { buildGolden, goldenName, provisionInput } from "./golden.mjs";
+import {
+  MacosGuestPlaces,
+  NO_MACOS_GUEST_PLACE,
+} from "./macos-guest-places.mjs";
 import { heartbeatValue, loadConfig, VmPool } from "./pool.mjs";
 import { CommandError, GitHub, Tart } from "./tart.mjs";
 
@@ -69,6 +74,8 @@ function world(t, overrides = {}) {
     configure: async (name, spec) => calls.push(["configure", name, spec]),
     boot: (name, options) => {
       calls.push(["boot", name, options.network]);
+      if (overrides.bootExit !== undefined)
+        return { pid: 1, exited: Promise.resolve(overrides.bootExit) };
       vms.get(name).state = "running";
       const exit = deferred();
       vms.get(name).exit = exit;
@@ -76,6 +83,7 @@ function world(t, overrides = {}) {
     },
     exec: async (name, argv, options = {}) => {
       calls.push(["exec", name, argv, options.input]);
+      if (overrides.bootExit !== undefined) return { code: 1 };
       if (argv[0].endsWith("/ci/start-runner")) {
         const exit = deferred();
         runnerExits.push(exit);
@@ -150,6 +158,7 @@ function world(t, overrides = {}) {
       clock.now += ms;
       await flush();
     },
+    macosPlaces: overrides.macosPlaces,
     uuid: () => `0000000${++n}-aaaa-bbbb-cccc-dddddddddddd`,
     once: overrides.once ?? false,
   });
@@ -265,6 +274,73 @@ test("heartbeat writes the configured variable at the configured cadence", async
   w.clock.now += 60_000;
   await w.pool.tick();
   assert.equal(w.heartbeats.at(-1).value.free, 0, "a busy guest is not free");
+});
+
+test("the pool reads the count its Tart takes places from before it offers room", async (t) => {
+  const w = world(t, { config: { max_guests: 2 } });
+  w.pool.tart.places = { free: async () => 0 };
+  await w.pool.tick();
+  assert.equal(w.heartbeats.at(-1).value.free, 0);
+  assert.equal(w.pool.slots.size, 0);
+  w.pool.tart.places = { free: async () => 1 };
+  w.clock.now += 60_000;
+  await w.pool.tick();
+  assert.equal(w.pool.slots.size, 1);
+});
+
+test("another program's guest leaves this pool one macOS slot and its running job", async (t) => {
+  let places = 1; // the other program holds the second one
+  const w = world(t, {
+    config: { max_guests: 2 },
+    macosPlaces: async () => places,
+  });
+  await w.pool.tick();
+  await w.settle();
+  assert.equal(w.heartbeats.at(-1).value.free, 1);
+  const [slot] = w.pool.slots.values();
+  w.runners.get(slot.runnerId).busy = true;
+  places = 0; // and this pool's guest holds the first
+  w.clock.now += 60_000;
+  await w.pool.tick();
+  await w.settle();
+  assert.equal(w.heartbeats.at(-1).value.free, 0);
+  assert.deepEqual([...w.pool.slots.values()], [slot]);
+  assert.equal(slot.outcome, undefined);
+});
+
+test("with no other holder the pool runs as many macOS guests as before", async (t) => {
+  const w = world(t, {
+    config: { max_guests: 2 },
+    macosPlaces: async () => 2 - w.pool.slots.size,
+  });
+  for (let guest = 0; guest < 3; guest += 1) {
+    await w.pool.tick();
+    await w.settle();
+  }
+  assert.equal(w.pool.slots.size, 2);
+});
+
+test("a guest that is still cloning counts as a place already", async (t) => {
+  const w = world(t, {
+    config: { max_guests: 2 },
+    macosPlaces: async () => 1,
+  });
+  w.pool.slots.set("cloning", { phase: "cloning" });
+  await w.pool.tick();
+  assert.equal(w.heartbeats.at(-1).value.free, 0);
+  assert.equal(w.pool.slots.size, 1);
+});
+
+test("losing the race for the last place is no failed job and no backoff", async (t) => {
+  const w = world(t, { bootExit: 75 });
+  await w.pool.tick();
+  const [slot] = w.pool.slots.values();
+  await slot.done;
+  assert.equal(slot.outcome, "no_capacity");
+  assert.equal(w.runners.size, 0, "no runner was registered");
+  assert.equal(w.vms.has(slot.name), false);
+  await w.pool.tick();
+  assert.equal(w.pool.slots.size, 1, "the next tick tries again");
 });
 
 test("an idle guest is replaced after the idle timeout", async (t) => {
@@ -416,6 +492,20 @@ test("Tart and gh argv: no host shares, scrubbed env, bodies on stdin", async ()
   ]);
   tart.boot("ci-vm-c-1", { network: "softnet", log: "/dev/null" });
   assert.equal(started[1].at(-1), "--net-softnet");
+  // A pool of macOS guests starts them through the shared count.
+  let launched;
+  new Tart({
+    binary: "/t/tart",
+    home: "/t/home",
+    start: (file, args) => (launched = [file, ...args]),
+    places: { launch: (file, args) => ({ file: "/bin/sh", args: [file, ...args] }) },
+  }).boot("ci-vm-c-1", { log: "/dev/null" });
+  assert.deepEqual(launched.slice(0, 4), [
+    "/bin/sh",
+    "/t/tart",
+    "run",
+    "ci-vm-c-1",
+  ]);
   await tart.exec("ci-vm-c-1", ["/x"], { input: "secret" });
   assert.deepEqual(seen[0].args, ["exec", "-i", "ci-vm-c-1", "/x"]);
   assert.deepEqual(Object.keys(seen[0].options.env).sort(), [
@@ -889,6 +979,130 @@ test("N6: a golden build that fails after cloning deletes its build VM", async (
     /tart_set_failed/,
   );
   assert.deepEqual([...vms], [PINS.base.ref]);
+});
+
+test("a golden build without a place says so and deletes its build VM", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cpvm-golden-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const vms = new Set([PINS.base.ref]);
+  const tart = {
+    exists: async (name) => vms.has(name),
+    clone: async (from, name) => vms.add(name),
+    configure: async () => {},
+    boot: () => ({
+      exited: Promise.resolve(NO_MACOS_GUEST_PLACE),
+      kill: () => {},
+    }),
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+    stop: async () => {},
+    delete: async (name) => vms.delete(name),
+  };
+  await assert.rejects(
+    buildGolden({
+      root,
+      tart,
+      pins: PINS,
+      script: "true",
+      wait: async () => {},
+    }),
+    /no_capacity/,
+  );
+  assert.deepEqual([...vms], [PINS.base.ref]);
+});
+
+test("a failed golden build ends its own guest when Tart cannot, and no other", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cpvm-golden-"));
+  fs.mkdirSync(path.join(root, "logs"));
+  const binary = path.join(root, "tart");
+  fs.writeFileSync(binary, "#!/bin/sh\nexec /usr/bin/tail -f /dev/null\n", {
+    mode: 0o755,
+  });
+  const vms = new Set([PINS.base.ref]);
+  const answers = {
+    list: () => [...vms].map((Name) => ({ Name })),
+    clone: (from, name) => vms.add(name),
+    delete: (name) => vms.delete(name),
+  };
+  const tart = new Tart({
+    binary,
+    home: root,
+    toolsBin: root,
+    run: async (file, [command, ...rest]) => ({
+      // The guest answers, then its provisioning fails, and so does its stop.
+      code: command === "stop" || rest.includes("-i") ? 1 : 0,
+      stdout: JSON.stringify(answers[command]?.(...rest) ?? null),
+      stderr: "",
+    }),
+  });
+  const other = tart.boot("ci-vm-job", { log: path.join(root, "job.log") });
+  const guests = [other];
+  t.after(() => {
+    for (const guest of guests) guest.kill();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const killed = [];
+  const boot = tart.boot.bind(tart);
+  tart.boot = (...args) => {
+    const guest = boot(...args);
+    guests.push(guest);
+    return { ...guest, kill: () => (killed.push(guest.pid), guest.kill()) };
+  };
+  await assert.rejects(
+    buildGolden({
+      root,
+      tart,
+      pins: PINS,
+      script: "true",
+      wait: async () => {},
+    }),
+    /golden_provision_failed/,
+  );
+  assert.deepEqual(killed, [guests[1].pid]);
+  await guests[1].exited;
+  assert.throws(() => process.kill(guests[1].pid, 0), /ESRCH/);
+  // A killed child that is not reaped yet still answers a signal; ps shows Z.
+  const state = execFileSync("ps", ["-o", "stat=", "-p", String(other.pid)]);
+  assert.match(String(state), /^[^Z]/, "the other guest still runs");
+});
+
+test("the golden command takes a place for a macOS guest and none for Linux", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cpvm-golden-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Stopped short of this machine's own folder.
+  const launch = t.mock.method(
+    MacosGuestPlaces.prototype,
+    "launch",
+    (file, args) => ({ file, args }),
+  );
+  const version = JSON.parse(
+    fs.readFileSync(new URL("./pins.json", import.meta.url), "utf8"),
+  ).tart.version;
+  const taken = [];
+  for (const name of ["pool.example.json", "pool-linux.example.json"]) {
+    const dir = path.join(root, name);
+    const bin = path.join(dir, `tools/tart-${version}/tart.app/Contents/MacOS`);
+    fs.mkdirSync(bin, { recursive: true });
+    execFileSync("mkfifo", [path.join(dir, "up")]);
+    // `exec` waits on the pipe until the guest is up; `stop` ends the guest.
+    fs.writeFileSync(
+      path.join(bin, "tart"),
+      `#!/bin/sh
+case "$1 $3" in
+  "list "*) echo "[]" ;;
+  "run "*) echo $$ >"${dir}/up"; exec /usr/bin/tail -f /dev/null ;;
+  "exec /usr/bin/true") read -r pid <"${dir}/up"; echo "$pid" >"${dir}/pid" ;;
+  "stop "*) read -r pid <"${dir}/pid"; kill "$pid" ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const config = new URL(`./${name}`, import.meta.url);
+    await main(["golden", "--config", config.pathname, "--root", dir], {
+      out: { write: () => {} },
+    });
+    taken.push(launch.mock.calls.map((call) => call.arguments[1][0]));
+  }
+  assert.deepEqual(taken, [["run"], ["run"]]);
 });
 
 test("the controller lock: stale and empty locks are taken, a live one is refused", (t) => {

@@ -102,6 +102,15 @@ Guests run on Tart's shared NAT, which otherwise lets them reach the host and yo
 
 Set `guest_firewall_max_age_seconds` (for example `900`) once it is installed: the controller then admits no guest unless `applied` is that fresh.
 
+## Two macOS guests per machine
+
+macOS refuses a third macOS guest, whichever program starts it. This pool and CodePress App therefore share one count: before a macOS guest or golden build starts, it takes a kernel lock on `0` or `1` in `~/Library/Application Support/CodePress/macos-guests/`, and the `tart run` process holds it until it ends. A crash frees the place, so there is nothing to clean up.
+
+- The pool admits and publishes no more guests than there are free places. The decision reason is `macos_guests`.
+- A guest that loses the last place ends as `no_capacity` before a runner is registered, and the next tick tries again.
+- If the folder cannot be used, the controller logs why and counts only its own guests.
+- Linux guests take no place, and a Linux pool never creates the folder.
+
 ## Heartbeat variable
 
 Every `heartbeat_seconds`, the controller writes the repository variable named by `variable`, as JSON:

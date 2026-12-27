@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { NO_MACOS_GUEST_PLACE } from "./macos-guest-places.mjs";
 import { CommandError } from "./tart.mjs";
 
 /**
@@ -66,16 +67,23 @@ export async function buildGolden({
     log(`pulling ${pins.base.ref}`);
     await tart.pull(pins.base.ref);
   }
-  let exited = false;
+  let exited;
+  let vm;
   try {
     await tart.clone(pins.base.ref, build);
     await tart.configure(build, { cpu, memoryGib, diskGib });
-    const vm = tart.boot(build, {
+    vm = tart.boot(build, {
       log: path.join(root, "logs", `${build}.log`),
     });
-    vm.exited.then(() => (exited = true));
+    vm.exited.then((code) => (exited = code));
     for (let attempt = 0; ; attempt += 1) {
-      if (exited || attempt > 150) throw new CommandError("golden_boot_failed");
+      if (exited === NO_MACOS_GUEST_PLACE)
+        throw new CommandError(
+          "no_capacity",
+          "two macOS virtual machines are already running on this machine",
+        );
+      if (exited !== undefined || attempt > 150)
+        throw new CommandError("golden_boot_failed");
       const ready = await tart.exec(build, ["/usr/bin/true"], {
         timeoutMs: 15_000,
       });
@@ -104,6 +112,8 @@ export async function buildGolden({
     await tart.rename(build, name);
   } catch (error) {
     await tart.stop(build).catch(() => {});
+    // A guest that outlived its stop would keep its place.
+    vm?.kill();
     await tart.delete(build).catch(() => {});
     throw error;
   }

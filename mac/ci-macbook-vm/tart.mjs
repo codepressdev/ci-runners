@@ -47,7 +47,9 @@ export function startProcess(file, args, { env, log }) {
     child.on("error", () => resolve(1));
     child.on("exit", (code) => resolve(code ?? 1));
   });
-  return { pid: child.pid, exited };
+  // Signals only the process started here: Node drops the handle once it ended,
+  // so a pid that was used again is never hit.
+  return { pid: child.pid, exited, kill: () => child.kill("SIGKILL") };
 }
 
 export class CommandError extends Error {
@@ -68,11 +70,14 @@ export class Tart {
     toolsBin,
     run = runProcess,
     start = startProcess,
+    // The machine's shared count, for a pool of macOS guests only.
+    places = null,
   }) {
     this.binary = binary;
     this.home = home;
     this.run = run;
     this.start = start;
+    this.places = places;
     this.env = {
       HOME: process.env.HOME,
       PATH: [toolsBin, "/usr/bin:/bin:/usr/sbin:/sbin"]
@@ -128,7 +133,10 @@ export class Tart {
     ]);
   }
 
-  /** Headless boot with no directory shares, clipboard, audio or USB. */
+  /**
+   * Headless boot with no directory shares, clipboard, audio or USB. A macOS
+   * guest exits with NO_MACOS_GUEST_PLACE when both places are taken.
+   */
   boot(name, { network = "nat", log }) {
     const args = [
       "run",
@@ -140,7 +148,11 @@ export class Tart {
     ];
     if (network === "softnet") args.push("--net-softnet");
     else if (network !== "nat") throw new CommandError("network_unsupported");
-    return this.start(this.binary, args, { env: this.env, log });
+    const command = this.places?.launch(this.binary, args) ?? {
+      file: this.binary,
+      args,
+    };
+    return this.start(command.file, command.args, { env: this.env, log });
   }
 
   /** Run argv in the guest through the Tart Guest Agent. */
