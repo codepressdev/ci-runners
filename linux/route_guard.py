@@ -151,6 +151,18 @@ rule above is unchanged. On a controller a route of a plugin provider's class is
 labels. A pool host's routes keep the label set above for every class, a plugin provider's included, exactly as before
 this mode existed.
 
+A plugin class at a limit of its fleet is full, not unhealthy, by the same reasoning as a full server. Admission refuses
+nothing there, so in this mode the guard reads `remote.classes.<class>.full_age_s`: how long ago demand for the class
+last waited only because a limit was reached. Which limit is the plugin's business. `headroom` cannot say it, being 0 in
+a backoff and in an unhealthy fleet too. A job over `queued_unserved_s` is capacity (`class_full`) while the class was
+full within `capacity_restore_s` (one machine leaving, or the last job's machine booting, is no gap), is `live` (no
+launch backoff, a healthy fleet), is not held for failures, and bound a job in the last `never_online_window_s`:
+machines that fill the limit and take no job are a broken fleet, not a full one. A slow_start p95 is capacity only when
+every class with slow starts (p90 over `latency_p95_max_s` in `latency_windows_by_class`, at least `latency_min_slow`
+starts) is live, is not held for failures and was full within `latency_window_s` plus p95: another class's slowness is
+still health. It need not have bound a job lately, because its slow starts stay in the window after its queue has
+drained. A status without the field is judged as before it existed.
+
 Does nothing unless `route_guard.enabled` is true in `<root>/config.json`.
 
 A guard on the server cannot see the server die, so `offhost-probe` and
@@ -763,6 +775,32 @@ def unserved_explained(cfg, status, kind, age, view):
     return None
 
 
+def full_ages(cfg, status, held):
+    """Controller-only mode: {class: seconds since it was last full} for the plugin classes that are live and not `held`
+    for failures (admission_view's), or None when the status does not say (an older scheduler, a plugin without
+    `full_age_s`) and on a pool host. A class that never was full or has an unreadable age is left out."""
+    remote = status.get("remote") if cfg.controller else None
+    rows = remote.get("classes") if isinstance(remote, dict) else None
+    rows = {kind: row for kind, row in (rows if isinstance(rows, dict) else {}).items()
+            if isinstance(row, dict) and "full_age_s" in row}
+    if not rows:
+        return None
+    return {kind: row["full_age_s"] for kind, row in rows.items()
+            if row.get("live") is True and kind not in held and is_number(row["full_age_s"])}
+
+
+def slow_from_full(cfg, status, ages, within_s):
+    """Whether classes full within `within_s` (`ages`: full_ages) are all there is to a slow p95: some class started
+    slowly, and every class that did is one of them."""
+    try:
+        waits = status["latency_windows_by_class"][str(cfg.latency_window_s)]
+        slow = [kind for kind, row in waits.items() if row["count"] >= cfg.latency_min_slow
+                and row["p90"] is not None and row["p90"] > cfg.latency_p95_max_s]
+    except (AttributeError, KeyError, TypeError):
+        return False
+    return bool(slow) and all(ages.get(kind, math.inf) <= within_s for kind in slow)
+
+
 def hold_backlog(cfg, now, released_at, age):
     """Whether a job unserved for `age` was queued under a maintenance hold released at `released_at`, and the
     scheduler has had no longer than `queued_unserved_s + capacity_restore_s` since to start a VM for it."""
@@ -789,7 +827,8 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=No
     already in `full`: the window selects starts, whose waits began earlier.
     `released_at`, when a maintenance hold was released: the jobs it queued are its backlog
     (see the module docstring), not a sick host, for a bounded grace.
-    Older status retains the latency-window-only rule. Without `capacity`,
+    Older status retains the latency-window-only rule. On a controller whose status says when each plugin class was
+    last full (`full_ages`), that decides instead, class by class (the module docstring). Without `capacity`,
     or without the admission fields, every reason is a health reason."""
     service, immediate = [], []
     blocked, paced, slow = {}, {}, None
@@ -806,6 +845,7 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=No
             service.append("scheduler_reconcile_stale")
         view = (admission_view(status, cfg.known_classes, cfg.failure_hold_streak, cfg.failure_hold_s)
                 if capacity is not None else None)
+        ages = full_ages(cfg, status, view[2]) if view is not None else None
         for kind in cfg.known_classes:
             if health_window is not None:
                 health = health_window[kind]
@@ -826,6 +866,9 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=No
                     if resource in DYNAMIC_CAPACITY_REFUSALS or "last_capacity_refusal" in status["admission"]:
                         reason += f":{resource}"
                     blocked[kind] = reason
+                elif (ages is not None and ages.get(kind, math.inf) <= cfg.capacity_restore_s
+                        and health_window is not None and health_window[kind]["job_bound"] > 0):
+                    blocked[kind] = f"{reason}:class_full"
                 elif (why := unserved_explained(cfg, status, kind, age, view)) is not None:
                     paced[kind] = f"{reason}:{why}"
                 elif hold_backlog(cfg, now, released_at, age):
@@ -849,7 +892,11 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=No
                            and 0 <= now - last_full_at <= span)
             room = refused_for_room(view, span) and (not modern or view[0] in RESOURCE_CAPACITY_REFUSALS)
             after_hold = released_at is not None and 0 <= now - released_at <= cfg.latency_window_s + p95
-            if full or room or recent_full or after_hold:
+            if ages is not None:  # admission refuses nothing here, and one full class does not excuse another
+                explained = slow_from_full(cfg, status, ages, cfg.latency_window_s + p95)
+            else:
+                explained = full or room or recent_full
+            if explained or after_hold:
                 slow = reason
             else:
                 immediate.append(reason)

@@ -403,6 +403,7 @@ class Ec2SpotFleet:
         self.confirming = set()  # job ids read back from GitHub for a warm instance (start_confirm), not answered yet
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
         self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
+        self.full_at = {}  # class -> when plan() last held a launch back only because a limit was reached (full_age_s)
         self.counters = collections.Counter()
         self.tasks = set()
         self.next_sweep = 0.0
@@ -771,6 +772,8 @@ class Ec2SpotFleet:
             if need <= 0 or room <= 0 or now < self.backoff_until[class_]:
                 if need > 0 and room <= 0:
                     self.counters["at_max_instances"] += 1
+                    if self.live(class_):
+                        self.full_at[class_] = now
                 continue
             if jobs is None:
                 for _ in range(min(need, room)):
@@ -859,6 +862,12 @@ class Ec2SpotFleet:
             return 0
         return max(0, self.settings["classes"][kind]["max_instances"] - len(self.active(kind)) - self.inflight(kind)
                    + len(self.idle(kind)) + self.inflight(kind, warm=True))
+
+    def full_age_s(self, kind):
+        """Seconds since demand for the class last had to wait only because a limit was reached (max_instances); None:
+        never. Unlike a headroom of 0, a launch backoff, an unhealthy fleet or a class with no demand is not full."""
+        at = self.full_at.get(kind)
+        return None if at is None else round(max(0.0, self.clock() - at), 1)
 
     def remaining_headroom(self, kind, reserved, oldest):
         return max(0, self.headroom(kind) - sum(reserved.values()))

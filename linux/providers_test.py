@@ -279,7 +279,9 @@ class PluginTests(PluginCase):
         health = self.sched.health()
         self.assertEqual(health["fake_fleet"], {"machines": 1})
         self.assertEqual(health["v"], 1)
-        self.assertEqual(self.sched.status()["remote"]["classes"][EDGE]["headroom"], 2)
+        row = self.sched.status()["remote"]["classes"][EDGE]
+        self.assertEqual(row["headroom"], 2)
+        self.assertNotIn("full_age_s", row)  # a fleet that does not say when a class is full
 
     async def test_the_scheduler_plans_the_plugin_class_through_the_fleet(self):
         await self.hello(free={EDGE: 2}, tools=[EDGE])

@@ -5282,7 +5282,9 @@ class Scheduler:
 
     def remote_view(self):
         """Remote hosts for /status.json: the fleet's counters and, per remote class, the queued jobs that
-        are not known trusted (a class with any is held: no runner starts) and the live hosts' room."""
+        are not known trusted (a class with any is held: no runner starts), the live hosts' room and, from a fleet
+        that says it, how long ago the class was last full (a limit held a start back)."""
+        full_age_s = getattr(self.remote, "full_age_s", None)
         view = {**self.remote.health(), "fork_pr_workflows": self.fork_runs,
                 "starts_allowed": self.remote_starts_allowed(), "classes": {}}
         for kind in self.remote_classes:
@@ -5290,6 +5292,7 @@ class Scheduler:
             view["classes"][kind] = {
                 "live": self.remote.live(kind),
                 "headroom": self.remote.headroom(kind),
+                **({"full_age_s": full_age_s(kind)} if full_age_s is not None else {}),
                 "untrusted_queued": sum(job.trusted is False for job in queued),
                 "untrusted_runs": sorted({job.run_id for job in queued if job.trusted is False and job.run_id}),
                 "unverified_queued": sum(job.trusted is None for job in queued),

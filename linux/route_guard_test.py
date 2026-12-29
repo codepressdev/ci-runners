@@ -483,6 +483,193 @@ class ControllerOnlyTests(GuardCase):
                 self.assertNotEqual(want["RUNNER_LINUX_ARM_SMALL"], SPOT_VALUE)  # the registry labels differ
 
 
+class FullPluginClassTests(GuardCase):
+    """A controller-only host whose plugin class is at a limit of its fleet (status `remote.classes.<c>.full_age_s`)."""
+
+    OTHER = "spot-y"
+
+    def setUp(self):
+        self.fleet = {"healthy": True}
+        self.rows = {kind: {"live": True, "headroom": 0, "full_age_s": None} for kind in (SPOT, self.OTHER)}
+        self.bound = {SPOT: 4, self.OTHER: 4}  # jobs bound in the never-online window
+        self.never_online = {}  # class -> its runners that never came online in that window
+        self.held_classes = {}  # class -> the scheduler's runner_failure_hold
+        self.waits = {}  # class -> (count, p90) in the latency window
+        super().setUp()
+
+    def make(self, **overrides):
+        kinds = (SPOT, self.OTHER)
+        return super().make(**{"controller": True, "classes": kinds, "known_classes": kinds,
+                               "routes": {"RUNNER_LINUX_X64_SMALL": SPOT, "RUNNER_LINUX_X64_MEDIUM": self.OTHER},
+                               "labels": {kind: [kind] for kind in kinds}, **overrides})
+
+    def probe_scheduler(self):
+        status, reason = super().probe_scheduler()
+        kinds = tuple(self.rows)
+        status["queue"] = {kind: {"oldest_unserved_s": self.unserved.get(kind)} for kind in kinds}
+        status["runner_health_windows"] = {
+            "300": {kind: {"runner_never_online": self.never_online.get(kind, 0),
+                           "job_bound": self.bound[kind]} for kind in kinds}}
+        status["latency_windows_by_class"] = {"600": {
+            kind: dict(zip(("count", "p90"), self.waits.get(kind, (0, None)))) for kind in kinds}}
+        status["admission"] = {  # a controller's admission never refuses: it has no local class
+            "last_refusal": None, "last_capacity_refusal": None, "failure_streak": {},
+            "blocked_until": dict.fromkeys(kinds, 0.0), "no_create_until": dict.fromkeys(kinds, 0.0),
+            "runner_failure_hold": {kind: self.held_classes.get(kind, False) for kind in kinds}}
+        status["remote"] = {**self.fleet, "classes": {kind: dict(row) for kind, row in self.rows.items()}}
+        return status, reason
+
+    def arm(self):
+        self.tick(0)
+        self.run_for(self.guard.cfg.restore_after_s)
+        self.assertOn()
+
+    def assertOn(self):
+        self.assertEqual(self.routes_on(), ["RUNNER_LINUX_X64_MEDIUM", "RUNNER_LINUX_X64_SMALL"])
+
+    def fill(self, age=0.0, wait=780.0):
+        self.rows[SPOT]["full_age_s"] = age
+        self.unserved = {SPOT: wait}
+
+    def test_a_full_class_that_still_binds_jobs_keeps_every_route(self):
+        self.arm()
+        self.fill()
+        self.run_for(3600)
+        self.assertOn()
+        self.assertEqual(self.state()["full"], {SPOT: f"queued_unserved:{SPOT}:780s:class_full"})
+        self.assertEqual(self.state()["reasons"], [])
+        self.assertEqual(len(self.flips()), 1)
+
+    def test_a_machine_leaving_or_the_last_one_booting_is_no_gap_but_a_longer_one_is(self):
+        self.arm()
+        self.fill(age=120.0)  # capacity_restore_s
+        self.tick()
+        self.assertOn()
+        self.fill(age=121.0)
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_some_machines_that_never_come_online_leave_a_binding_class_full_until_the_scheduler_holds_it(self):
+        self.arm()
+        self.fill()
+        self.never_online = {SPOT: 6}  # as on a full local host: the others still take jobs
+        self.tick()
+        self.assertOn()
+        self.held_classes = {SPOT: True}  # never_online_threshold of them in a row
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_a_restarted_guard_judges_a_full_class_the_same(self):
+        self.arm()
+        self.fill()
+        self.guard = self.make()  # no state file: nothing remembered
+        self.tick()
+        self.assertEqual((self.state()["reasons"], list(self.state()["full"])), ([], [SPOT]))
+
+    def test_a_slow_p95_the_full_class_caused_keeps_every_route_and_outlasts_the_backlog(self):
+        self.arm()
+        self.fill()
+        self.p95, self.waits = 780.0, {SPOT: (8, 780.0), self.OTHER: (2, 5.0)}
+        self.tick()
+        self.assertOn()
+        self.unserved, self.bound[SPOT] = {}, 0  # drained; its slow starts stay in the window
+        self.rows[SPOT]["full_age_s"] = 600.0 + 780.0
+        self.tick()
+        self.assertOn()
+        self.assertEqual(self.state()["capacity"], ["slow_start:p95=780.0s:n=10"])
+        self.rows[SPOT]["full_age_s"] += 1
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_what_is_not_a_full_class_unsets_every_route(self):
+        cases = {
+            "no job bound in the never-online window": lambda: self.bound.update({SPOT: 0}),
+            "launch backoff": lambda: self.rows[SPOT].update(live=False),
+            "held for failures": lambda: self.held_classes.update({SPOT: True}),
+            "never full: no headroom alone": lambda: self.rows[SPOT].update(full_age_s=None),
+            "an unreadable age": lambda: self.rows[SPOT].update(full_age_s=True),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.arm()
+                self.fill()
+                self.tick()
+                self.assertOn()
+                change()
+                self.tick()
+                self.assertEqual(self.routes_on(), [])
+                self.assertEqual(self.flips()[-1]["reasons"], [f"queued_unserved:{SPOT}:780s"])
+
+    def test_an_unhealthy_fleet_unsets_every_route_while_a_class_is_full(self):
+        for reason in ("launch_failures", "capacity_miss", "aws_api_error"):
+            for waiting in (True, False):  # at once with a job waiting; after unhealthy_s without one
+                with self.subTest(reason=reason, waiting=waiting):
+                    self.setUp()
+                    self.arm()
+                    self.fill()
+                    self.tick()
+                    self.assertOn()
+                    self.unserved = self.unserved if waiting else {}
+                    self.fleet = {"healthy": False, "reason": reason}
+                    for row in self.rows.values():
+                        row["live"] = False  # as the provider's live() answers then
+                    self.run_for(15 if waiting else 75)
+                    self.assertEqual(self.routes_on(), [])
+                    self.assertIn(f"plugin_fleet_unhealthy:{reason}", self.flips()[-1]["reasons"])
+
+    def test_a_full_class_does_not_excuse_another_class(self):
+        cases = {
+            "its job waits": (lambda: self.unserved.update({self.OTHER: 91.0}), f"queued_unserved:{self.OTHER}:91s"),
+            "its starts are slow": (lambda: self.waits.update({self.OTHER: (3, 45.0)}), "slow_start:p95=780.0s:n=10"),
+        }
+        for name, (change, reason) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.arm()
+                self.fill()
+                self.p95, self.waits = 780.0, {SPOT: (7, 780.0), self.OTHER: (3, 5.0)}
+                self.tick()
+                self.assertOn()
+                change()
+                self.tick()
+                self.assertEqual(self.routes_on(), [])
+                self.assertEqual(self.flips()[-1]["reasons"], [reason])
+
+    def test_a_slow_p95_with_nothing_waiting_needs_a_healthy_class_that_explains_it(self):
+        reason = "slow_start:p95=780.0s:n=10"
+        cases = {
+            "the full class": (lambda: None, True),
+            "held for failures": (lambda: self.held_classes.update({SPOT: True}), False),
+            "launch backoff": (lambda: self.rows[SPOT].update(live=False), False),
+            "no class started slowly": (lambda: self.waits.update({SPOT: (8, 5.0)}), False),
+            "too few starts to say": (lambda: self.waits.update({SPOT: (2, 780.0)}), False),
+        }
+        for name, (change, capacity) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.fill()
+                self.unserved, self.p95, self.waits = {}, 780.0, {SPOT: (8, 780.0)}
+                change()
+                explained = {}
+                result = route_guard.judge(self.guard.cfg, self.probe_scheduler()[0], explained)
+                self.assertEqual((result, explained["slow"]), (([], []), reason) if capacity else (([], [reason]), None))
+
+    def test_a_status_without_the_field_and_a_pool_host_are_judged_as_before(self):
+        self.fill()
+        self.p95, self.waits = 780.0, {SPOT: (8, 780.0)}
+        health = ([], [f"queued_unserved:{SPOT}:780s", "slow_start:p95=780.0s:n=10"])
+        status, _ = self.probe_scheduler()
+        self.assertEqual(route_guard.judge(self.guard.cfg, status, {}), ([], []))
+        self.assertEqual(route_guard.judge(self.guard.cfg, status), health)  # capacity not asked for
+        self.assertEqual(route_guard.judge(self.make(controller=False).cfg, status, {}), health)
+        for row in status["remote"]["classes"].values():
+            del row["full_age_s"]
+        self.assertEqual(route_guard.judge(self.guard.cfg, status, {}), health)
+        # The older rules still decide there: a class already known full excuses the p95.
+        self.assertEqual(route_guard.judge(self.guard.cfg, status, {}, full={SPOT: "x"}), ([], health[1][:1]))
+
+
 class FlipOffTests(GuardCase):
     def test_a_stopped_fcd_unsets_every_route_within_two_minutes_and_returns_after_ten_healthy(self):
         self.arm()

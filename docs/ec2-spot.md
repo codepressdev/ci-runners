@@ -510,6 +510,21 @@ def create(ctx):
 
 It also reports per-class instance counts, strays, adopted instances, interrupts, the last AWS error and counters (`launched_spot`, `launched_on-demand`, `capacity_misses`, `confirm_refused`, `confirm_rechecks`, `job_instance_moved`, `surplus_launches`, `surplus_capped`, `adopted`, `launched_warm`, `warm_handed`, `reaped_<reason>`, ...). While unhealthy, `live()` is false and headroom is 0, so `/place` routes the classes to hosted runners.
 
+### A full class
+
+A class at `max_instances` is full, not unhealthy: its jobs wait for a machine to finish, and on a controller-only host the route guard keeps the routes. `/status.json` says so in `remote.classes.<class>.full_age_s`: the seconds since demand for the class last had to wait only because the limit was reached (`null`: never). `headroom` cannot say it, because it is also 0 during `launch_backoff_s` and while the fleet is unhealthy; neither of those counts as full.
+
+The guard counts a waiting job as a wait for room, not ill health, while all of these hold for its class:
+
+- it was full within `route_guard.capacity_restore_s` (120 s), so a machine that just left, or the last job's machine still booting, does not end it;
+- it is `live`: outside its launch backoff, in a healthy fleet;
+- the scheduler does not hold it for failures;
+- a job was bound to one of its runners within `route_guard.never_online_window_s` (300 s).
+
+Otherwise a job without a runner for `queued_unserved_s` unsets every route, as for any class. So machines that fill the limit and take no job still send CI to hosted runners. So does a full class whose jobs all run longer than `never_online_window_s`; set that to 600 or 900 if yours do. When only some of them never come online and the others keep taking jobs, the class still counts as full and the routes stay on, until `never_online_threshold` (5) runners in a row fail and the scheduler holds the class. The guard's `state.json` lists full classes under `full`, with a reason ending in `:class_full`.
+
+A slow p95 (`slow_start`) is a wait for room when every class with slow starts is live, is not held for failures and was full within `latency_window_s` (600 s) plus the p95. A class has slow starts when its own p90 is over `latency_p95_max_s` across at least `latency_min_slow` (3) starts. On a controller-only host this rule has almost nothing to judge today: the p95 in `/status.json` `latency_windows` leaves plugin classes out, so there a slow class shows only as jobs that wait past `queued_unserved_s`.
+
 ### Stall check
 
 A controller can stay healthy and still stop launching: its heartbeat ticks and `/health` answers 200 while jobs wait. The stall check catches that. A class is stalled when, for `stall_after_s` (default 300 seconds):

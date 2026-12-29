@@ -42,6 +42,11 @@ What the scheduler calls on the fleet:
   only, never /health). The scheduler logs it once (`scheduler_stall`), answers /health 503 and exits non-zero so
   that systemd restarts it with fresh state; a second stall soon after such a restart keeps it up at 503
   (scheduler.py's watch_stall).
+- optional `full_age_s(class)` -> seconds or None: how long ago demand for the class last had to wait only because a
+  limit was reached (None: never), whichever limit the fleet has: never because of a backoff or an unhealthy fleet.
+  /status.json carries it, and on a controller-only host the route guard reads such a class as full, not unhealthy
+  (route_guard.py). It is an age and not a flag because a full class has room for a moment whenever a machine leaves.
+  Without it a full class is judged like any other class whose jobs wait.
 - optional `request_timeout_s`: the listener's client socket timeout (default cfg.host_request_timeout_s).
 
 An out-of-package remote-host fleet adapts like this. Its token settings (key set URL, issuer, environment,

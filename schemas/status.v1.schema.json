@@ -1488,6 +1488,11 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "full_age_s": {
+                "type": ["number", "null"],
+                "minimum": 0,
+                "description": "seconds since the class was last full: demand for it had to wait only because a limit was reached (ec2_spot: max_instances); null: never. headroom is 0 then, but also during a backoff or while the fleet is unhealthy, which this does not count. Absent from a scheduler before it, or a plugin that does not say"
+              },
               "untrusted_queued": {
                 "type": "integer",
                 "minimum": 0

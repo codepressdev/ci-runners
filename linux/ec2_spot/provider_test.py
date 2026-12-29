@@ -20,6 +20,7 @@ import urllib.request
 
 import ci_classes
 import importlib
+import json_schema
 import providers
 import providers_test
 import scheduler
@@ -990,6 +991,38 @@ class HealthTests(FleetCase):
         self.assertEqual(self.fleet.health()["healthy"], True)
 
 
+    async def test_a_class_is_full_only_while_a_limit_holds_demand_back(self):
+        self.queue(1, 2, 3)
+        self.assertIsNone(self.fleet.full_age_s(KIND))
+        await self.plan({KIND: 3})  # max_instances 2: two launches
+        await self.plan({KIND: 3})  # both handed over; job 3 waits for room
+        self.assertEqual(self.fleet.full_age_s(KIND), 0.0)
+        self.assertIsNone(self.fleet.full_age_s(OTHER))
+        self.clock.advance(30)
+        await self.plan({})  # at the limit still, but no demand waits on it
+        self.assertEqual(self.fleet.full_age_s(KIND), 30.0)
+        self.fleet.backoff_until[KIND] = self.clock() + 10
+        await self.plan({KIND: 1})  # at the limit and backing off: not only the limit
+        self.assertEqual(self.fleet.full_age_s(KIND), 30.0)
+        self.clock.advance(10)
+        self.fleet.failure_streak = 3
+        await self.plan({KIND: 1})  # an unhealthy fleet
+        self.assertEqual(self.fleet.full_age_s(KIND), 40.0)
+        self.fleet.failure_streak = 0
+        await self.plan({KIND: 1})
+        self.assertEqual(self.fleet.full_age_s(KIND), 0.0)
+
+    async def test_a_class_with_no_headroom_for_a_backoff_or_a_failing_fleet_is_not_full(self):
+        self.queue(1)
+        for _ in range(3):
+            self.ec2.fail = [(400, "InvalidLaunchTemplateId.NotFound")]
+            await self.plan({KIND: 1})
+            await self.plan({KIND: 1})
+            self.assertEqual((self.fleet.headroom(KIND), self.fleet.full_age_s(KIND)), (0, None))
+            self.clock.advance(61)
+        self.assertEqual(self.fleet.health()["reason"], "launch_failures")
+
+
 class SettingsTests(FleetCase):
     async def test_settings_are_checked_with_named_codes(self):
         base = settings(self.ec2.url)
@@ -1770,6 +1803,18 @@ class SchedulerTests(providers_test.PluginCase):
             await self.settle(passes=1)
         self.assertEqual(self.fleet.counters["confirm_refused"], 1)
         self.assertEqual(len(self.ec2.params("CreateFleet")), 1)
+
+    async def test_the_status_says_a_class_is_full_in_the_published_shape(self):
+        for job_id in (1, 2, 3):
+            self.gh.jobs[job_id] = {"id": job_id, "status": "queued", "labels": LABELS}
+            self.sched.on_webhook("workflow_job", payload(job_id, "queued", labels=LABELS, run_id=job_id))
+        self.assertIsNone(self.sched.status()["remote"]["classes"][KIND]["full_age_s"])
+        await self.settle()
+        remote = json.loads(json.dumps(self.sched.status()["remote"]))
+        self.assertEqual((remote["classes"][KIND]["live"], remote["classes"][KIND]["headroom"],
+                          remote["classes"][KIND]["full_age_s"]), (True, 0, 0.0))
+        published = json.loads((Path(__file__).parents[2] / "schemas/status.v1.schema.json").read_text())
+        self.assertEqual(json_schema.errors({"$ref": "#/$defs/remote", "$defs": published["$defs"]}, remote), [])
 
     async def test_a_webhook_job_runs_on_a_warm_instance_launched_before_it(self):
         self.raw["providers"]["plugins"][0]["settings"]["classes"][KIND]["min_idle"] = 1
