@@ -8,6 +8,7 @@ Config.group):
   {"op":"create","class":"small"}                      -> vm id once the guest agent answers
   {"op":"assign","vm":ID,"jit_config":"..."}           -> hand the VM its single-use runner config
   {"op":"destroy","vm":ID}  {"op":"list"}  {"op":"metrics"}  {"op":"health"}
+  {"op":"memory_nodes","vm":ID}                        -> which NUMA nodes hold an ended job's VM memory
 
 Every request may carry an opaque "id" that its reply echoes, so one connection
 can pipeline requests. Closing the connection cancels that connection's
@@ -40,6 +41,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import random
 import re
 import shutil
 import signal
@@ -1302,6 +1304,125 @@ def validated_runner_phases(raw, age):
     return phases
 
 
+# ---------------------------------------------------------------- NUMA placement
+# A test of whether VMs cost less CPU when each stays on one half (NUMA node) of the host. Every VMM launch draws a
+# policy: `none` (the kernel places it, as always) or `node` (its threads may run on one node's CPUs only, and its new
+# memory comes from that node while there is any). The share of launches that draw `node` is in one file, read at
+# every launch, so an operator changes it without a restart. No file: 0, and every launch is what it was before.
+
+PLACEMENT_SHARE_FILE = "node-placement-share"  # in fcd's root, which only root may write
+PLACEMENT_SHARE = re.compile(rb"(0(\.[0-9]{1,6})?|1(\.0{1,6})?)\n?\Z")
+CPU_LIST = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*\Z")
+# A VM touches its memory over its first minutes, so what a node reports free is less than free for this long after
+# a launch: until then the VM's whole guest size counts as taken.
+PLACEMENT_SETTLE_S = 60.0
+PLACEMENT_SPARE = 8 * GIB  # a node has room for a VM when this much stays free beside it
+PLACEMENT_MAX_GAP = 16  # placed vCPUs a node may get ahead of the other because that one is short of memory
+PLACEMENT_NEAR = 4  # nodes fewer placed vCPUs apart than this count as equal
+# How long the one read of a VMM's numa_maps may take, the most it can hold up a job's end. The kernel walks every page
+# of the guest for it: measured 1.5 ms per GiB, so some 50 ms for the largest VM.
+MEMORY_NODES_TIMEOUT_S = 0.25
+
+NumaNode = collections.namedtuple("NumaNode", "number cpus free")
+# One placed VM, as SystemHost.placed counts it: its node, vCPUs, guest bytes, and when it was launched.
+Placed = collections.namedtuple("Placed", "node vcpus memory at")
+
+
+def placement_share(root):
+    """The share of launches to keep on one node, from <root>/PLACEMENT_SHARE_FILE. 0 without a file. None, which
+    also means 0, unless the file is a plain number from 0 to 1 in a regular file, reached without following a link,
+    that this user owns and no one else may write, in a root of which the same holds."""
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(root_fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return None
+            fd = os.open(PLACEMENT_SHARE_FILE, READ_FLAGS, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return None
+            text = os.pread(fd, 64, 0)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return 0.0
+    except OSError:
+        return None
+    return float(text) if PLACEMENT_SHARE.match(text) else None
+
+
+def numa_nodes(base):
+    """The host's NUMA nodes that have CPUs, from /sys/devices/system/node. `free` leaves file cache out: under
+    `preferred` the kernel takes memory from the other node before it drops this one's cache. OSError or ValueError
+    when a node cannot be read."""
+    nodes = []
+    for path in sorted(Path(base).glob("node[0-9]*")):
+        cpus = (path / "cpulist").read_text().strip()
+        if not cpus:
+            continue  # memory only
+        if not CPU_LIST.match(cpus):
+            raise ValueError("cpulist")
+        free = re.search(r"^Node [0-9]+ MemFree:\s+([0-9]+) kB", (path / "meminfo").read_text(), re.M)
+        if not free:
+            raise ValueError("meminfo")
+        nodes.append(NumaNode(int(path.name[4:]), cpus, int(free[1]) * 1024))
+    return nodes
+
+
+def choose_node(nodes, placed, need, vcpus, now):
+    """The node for a VM of `need` bytes and `vcpus`. Placed vCPUs decide; between nearly equal nodes, the one with
+    more room. A node without room for the VM and PLACEMENT_SPARE is passed over, but only while the others get no
+    more than PLACEMENT_MAX_GAP vCPUs ahead of it by that: file cache can keep a node's free memory low for hours, and
+    crowding every VM onto the other node's CPUs would be worse than some memory on the far side."""
+    count = {node.number: sum(p.vcpus for p in placed if p.node == node.number) for node in nodes}
+    room = {
+        node.number: node.free
+        - sum(p.memory for p in placed if p.node == node.number and now - p.at < PLACEMENT_SETTLE_S)
+        for node in nodes
+    }
+    fewest = min(count.values())
+    allowed = [
+        n for n in nodes if count[n.number] == fewest or count[n.number] + vcpus - fewest <= PLACEMENT_MAX_GAP
+    ]
+    allowed = [n for n in allowed if room[n.number] >= need + PLACEMENT_SPARE] or allowed
+    fewest = min(count[n.number] for n in allowed)
+    near = [n for n in allowed if count[n.number] - fewest < PLACEMENT_NEAR]
+    return max(near, key=lambda n: (room[n.number], -count[n.number]))
+
+
+def numa_bytes(text):
+    """{node number: bytes} a process has in memory, from its /proc/<pid>/numa_maps; None when it says nothing."""
+    out = collections.Counter()
+    for line in text.splitlines():
+        fields = line.split()
+        size = next((int(f[18:]) for f in fields if f.startswith("kernelpagesize_kB=")), 0)
+        for field in fields[2:]:
+            match = re.fullmatch(r"N([0-9]+)=([0-9]+)", field)
+            if match:
+                out[match[1]] += int(match[2]) * size * 1024
+    return dict(out) or None
+
+
+async def numa_read(read, timeout):
+    """read() in a new thread, awaited for at most `timeout` s (TimeoutError past it). Never in a pool: a read stuck in
+    the kernel must not take a thread other work needs. The thread is not joined, so nothing waits for a stuck one."""
+    done = concurrent.futures.Future()
+    done.set_running_or_notify_cancel()  # the wait may be given up, the read may not: it still sets its result
+
+    def work():
+        try:
+            done.set_result(read())
+        except BaseException as e:  # noqa: BLE001 - handed to the waiter
+            done.set_exception(e)
+
+    threading.Thread(target=work, name="fcd-capture", daemon=True).start()
+    return await asyncio.wait_for(asyncio.wrap_future(done), timeout)
+
+
 class VM:
     def __init__(self, cfg, klass, slot, now, snapshot=None, vm_id=None):
         self.id = vm_id or uuid.uuid4().hex
@@ -1360,6 +1481,12 @@ class VM:
         self.scratch_released = False  # its file was removed: it holds no RAM and can write none (until re-attached)
         self.scratch_state = None
         self.scratch_done = False
+        # NUMA placement, drawn at the VMM's first launch and kept for the VM's life: what the draw said, as fcd
+        # reports it, and the node it is kept on (None: not kept on one).
+        self.placement = None
+        self.node = None
+        self.memory_read = None  # the one read of where its memory is (Fcd._memory_nodes)
+        self.memory_by_node = None
         self.use_snapshot(snapshot)
 
     def use_snapshot(self, snapshot):
@@ -1830,9 +1957,16 @@ class SystemHost:
         run=run_command,
         cgroup_root=Path("/sys/fs/cgroup"),
         proc=Path("/proc"),
+        nodes=Path("/sys/devices/system/node"),
     ):
         self.cfg, self.run = cfg, run
         self.cgroup_root, self.proc = Path(cgroup_root), Path(proc)
+        self.nodes = Path(nodes)
+        self.rng = random.Random()  # draws each launch's placement; nothing else uses it
+        # Every live VMM kept on a node, standbys included: VM id -> Placed. From its launch until it is proved gone.
+        self.placed = {}
+        self.share_read = 0.0  # what the switch said at the last launch (placement_share), to log only a change
+        self.memory_reading = threading.Lock()  # held by the one thread that reads a VMM's numa_maps, to its end
         # The image new cold boots use (image_dir, its shards and its spare pool, swapped together under
         # image_switch_lock by an activation) and the one before it; every image fcd has shards for is in
         # image_sets, and image_refs counts the VMs cloned from each.
@@ -2145,6 +2279,7 @@ class SystemHost:
         with self.scratch_lock:
             self.scratch_owned.clear()
         self.scratch_sweep()
+        self.placed.clear()  # every VMM was just stopped
         self.spare.clear()
         for pool in (*self.restore_spare.values(), *self.standby.values()):
             pool.clear()  # their units and directories are what was just swept
@@ -4237,6 +4372,7 @@ class SystemHost:
             self._vm_host_files(vm, config)
         except OSError as e:
             raise HostError(f"vm_host_files:{e.strerror or e.errno}") from None
+        self._place(vm)
         step = asyncio.ensure_future(self.run(self.systemd_run_argv(vm), timeout=60))
         self._track(vm, step)
         await asyncio.shield(step)
@@ -4299,6 +4435,58 @@ class SystemHost:
         finally:
             os.close(dir_fd)
 
+    def _place(self, vm):
+        """Draw the VM's placement at its first launch and count it on its node. No await between reading the
+        counts and adding to them, so launches at the same moment see each other. Never fails a launch: a host with
+        one node, or whose nodes cannot be read, launches as if the draw had said `none`."""
+        now = time.monotonic()
+        if vm.placement is None:
+            read = placement_share(self.cfg.root)
+            share = read or 0.0
+            if read != self.share_read:
+                self.share_read = read
+                log("placement_share", share=share, refused=read is None)
+            if self.rng.random() < share:
+                try:
+                    nodes = numa_nodes(self.nodes)
+                    if len(nodes) > 1:
+                        vm.node = choose_node(nodes, self.placed.values(), vm.memory_gib * GIB, vm.vcpu, now)
+                except Exception as e:  # noqa: BLE001 - an unread node is no reason to refuse a VM
+                    log("placement_unreadable", vm=vm.id, error=repr(e)[:200])
+            vm.placement = {
+                "policy": "none" if vm.node is None else "node",
+                "node": None if vm.node is None else vm.node.number,
+                "share": share,
+            }
+        if vm.node is not None:
+            self.placed[vm.id] = Placed(vm.node.number, vm.vcpu, vm.memory_gib * GIB, now)
+
+    async def memory_nodes(self, vm):
+        """{node number: bytes}: where the VMM's memory is now. None when it cannot be read in time. The read waits
+        for the VMM's memory lock, which a thread stuck in the kernel can hold for a minute. So it has a thread of its own
+        (numa_read) and there is one at a time: a VM whose job ends meanwhile is not read."""
+        if not self.memory_reading.acquire(blocking=False):
+            return None
+        started = False
+
+        def read():
+            nonlocal started
+            started = True
+            try:
+                text = (self.proc / str(vm.pid) / "numa_maps").read_text()
+                return numa_bytes(text) if self._main_pid_alive(vm) else None  # a dying process lists only a part
+            finally:
+                self.memory_reading.release()
+
+        try:
+            return await numa_read(read, timeout=MEMORY_NODES_TIMEOUT_S)
+        except TimeoutError:
+            log("memory_read_stuck", vm=vm.id)
+        except Exception:  # noqa: BLE001 - an observation, never a reason to fail or hold up a job
+            if not started:  # no thread could be started, so none will release it
+                self.memory_reading.release()
+        return None
+
     def systemd_run_argv(self, vm):
         c = self.cfg
         weight = 50 * vm.vcpu  # relative share only; there is no hard CPU quota
@@ -4340,6 +4528,14 @@ class SystemHost:
             f"StandardOutput=append:{vm.console}",
             f"StandardError=append:{vm.console}",
         ]
+        if vm.node is not None:
+            # All of the node's CPUs, never chosen cores. `preferred`, never `bind`: a bound VM is OOM-killed when
+            # its node is full, although the other node has room.
+            props += [
+                f"CPUAffinity={vm.node.cpus}",
+                "NUMAPolicy=preferred",
+                f"NUMAMask={vm.node.number}",
+            ]
         return [
             self._bin("systemd-run"),
             "--quiet",
@@ -4699,6 +4895,7 @@ class SystemHost:
             and self._main_pid_alive(vm)
         ):
             raise HostError("vmm_still_present")
+        self.placed.pop(vm.id, None)  # its vCPUs are free, however long its files take to delete
         if vm.scratch_tmpfs:
             # Its RAM goes back before anything slow below (the disk's extents take a while to free).
             await asyncio.get_running_loop().run_in_executor(
@@ -4876,6 +5073,7 @@ class Fcd:
             "create": (self.op_create, {"class", "scratch"}),
             "assign": (self.op_assign, {"vm", "jit_config", "runner_name"}),
             "destroy": (self.op_destroy, {"vm"}),
+            "memory_nodes": (self.op_memory_nodes, {"vm"}),
             "list": (self.op_list, set()),
             "metrics": (self.op_metrics, set()),
             "health": (self.op_health, set()),
@@ -5184,6 +5382,7 @@ class Fcd:
                 "boot": "restore" if vm.snapshot is not None else "cold",
                 "warm": vm.warm_hit,
                 "runner": vm.runner,
+                "memory_by_node": vm.memory_by_node,
                 "phases_ms": self._ms(vm),
             }
         )
@@ -5294,6 +5493,7 @@ class Fcd:
             "runner_name": vm.runner_name,
             "boot": "restore" if vm.snapshot is not None else "cold",
             "warm": vm.warm_hit,
+            "placement": vm.placement,
             **({"restore_error": vm.restore_error} if vm.restore_error else {}),
             "phases_ms": self._ms(vm),
         }
@@ -5854,8 +6054,27 @@ class Fcd:
                 vm.cache_stats = (result.get("cache_giveback") or {}).get("stats")
             if vm.runner["state"] == "terminal":
                 self.log("runner_exited", vm=vm.id, **vm.runner)
+                await self._memory_nodes(vm)  # bounded; a destroy that comes meanwhile does not wait for it
                 self._start_destroy(vm, "runner_exited")
                 return
+
+    async def _memory_nodes(self, vm):
+        """Where the memory of a VM whose job has just ended is, read at most once. None when the host cannot say, and
+        for a VM launched with the switch at 0: it is no part of the test, and its end is what it always was."""
+        drawn = (vm.placement or {}).get("share")
+        if drawn and vm.memory_read is None and vm.state == "assigned" and hasattr(self.host, "memory_nodes"):
+            vm.memory_read = self.loop.create_task(self.host.memory_nodes(vm))
+        if vm.memory_read is not None:
+            vm.memory_by_node = await asyncio.shield(vm.memory_read)
+        return vm.memory_by_node
+
+    async def op_memory_nodes(self, req, conn):
+        """For the scheduler, which hears of a job's end from GitHub, often before the runner is seen to exit."""
+        vm = self._get(req)
+        if vm is not None:
+            return {"vm": vm.id, "memory_by_node": await self._memory_nodes(vm)}
+        last = next((r for r in reversed(self.recent) if r["vm"] == req["vm"]), {})
+        return {"vm": req["vm"], "memory_by_node": last.get("memory_by_node")}
 
     async def op_destroy(self, req, conn):
         vm = self._get(req)
@@ -5913,6 +6132,7 @@ class Fcd:
                     "boot": "restore" if v.snapshot is not None else "cold",
                     "warm": v.warm,
                     "from_warm_pool": v.warm_hit,
+                    "placement": v.placement,
                     "identity": v.identity,
                     "restore_error": v.restore_error,
                     "age_s": round(now - v.created, 1),

@@ -82,6 +82,40 @@
           },
           "required": ["reason", "runner"]
         },
+        "boot": {
+          "enum": ["cold", "restore"],
+          "description": "how fcd started the VM: a cold boot, or a restore of its class's snapshot; absent from an fcd that does not say"
+        },
+        "placement": {
+          "type": "object",
+          "description": "the VM's NUMA placement (fcd.py, node-placement-share); absent from an fcd that has none",
+          "properties": {
+            "policy": {
+              "enum": ["none", "node"],
+              "description": "none: the kernel places the VM; node: its threads are kept on one node's CPUs and its new memory comes from that node first"
+            },
+            "node": {
+              "type": ["integer", "null"],
+              "description": "the node a `node` VM is kept on"
+            },
+            "share": {
+              "type": "number",
+              "description": "the share of launches that drew `node` when this VM was launched"
+            },
+            "memory_by_node": {
+              "type": ["object", "null"],
+              "description": "NUMA node -> bytes of the VM's memory there as its job ended; null when it was not read",
+              "additionalProperties": {
+                "type": "integer"
+              }
+            }
+          },
+          "required": ["policy", "node", "share", "memory_by_node"]
+        },
+        "host_busy_threads": {
+          "type": ["number", "null"],
+          "description": "the host's average busy CPU threads over the job, from the scheduler's host samples; null when too few samples cover it"
+        },
         "resources": {
           "$ref": "#/$defs/timeline_resources"
         },

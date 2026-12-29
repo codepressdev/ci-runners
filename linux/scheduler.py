@@ -1588,6 +1588,10 @@ class Vm:
     guest_anon_peak: int | None = None
     guest_cache_peak: int | None = None
     guest_available_min: int | None = None
+    # fcd's NUMA placement of the VM ({policy, node, share}) and how it booted; None from an fcd that does not say.
+    placement: dict | None = None
+    boot: str | None = None
+    memory_by_node: dict | None = None  # {node: bytes} as the job ended; None: not read
     guest_at: float | None = None  # when fcd last brought a guest report; not saved (the next sample refills it)
     # RAM scratch: bytes in use at the last sample (None: the VM has none, or has not been sampled), the most it
     # has held (None: it never had any), and that this VM was created without it because the host could not spare it.
@@ -1611,7 +1615,7 @@ class Vm:
         "claimed_t", "assigned_t", "runner_id", "job_id", "phases_ms", "pid",
         "peak_rss", "cpu_usec", "disk_written", "peak_scratch",
         "guest_anon_peak", "guest_cache_peak", "guest_available_min", "shape", "admission_reservation",
-        "online_t", "never_online_counted", "tools_ready", "guest_ip", "repository",
+        "placement", "boot", "memory_by_node", "online_t", "never_online_counted", "tools_ready", "guest_ip", "repository",
     )  # fmt: skip
 
     def dump(self):
@@ -1927,6 +1931,8 @@ class Scheduler:
         self.pressure_record = {**NO_GROUP_PRESSURE, "pressure_rules": None, "uncovered_jobs": None}
         self.resource_reader = live_resources.LiveResources()
         self.host_sample = {}
+        # (from, to, busy CPU threads between) of the host samples: 6 h of jobs and more, at 15 s each.
+        self.busy_threads = collections.deque(maxlen=2048)
         self.host_pipeline = []
         self.host_active_vcpus = 0
         self.shadow_view = {}
@@ -3005,7 +3011,11 @@ class Scheduler:
                 for vm in self.vms if vm.state in PIPELINE and vm.provider == "local"
             ]
             self.host_active_vcpus = self.active_vcpus()
+            before = self.host_sample.get("sample_at")
             self.host_sample = {**self.local.snapshot(), **self.resource_reader.read(now), "sample_at": now}
+            cores, idle = self.host_sample.get("cpu_cores"), self.host_sample.get("cpu_idle_cores")
+            if before is not None and cores is not None and idle is not None:
+                self.busy_threads.append((before, now, cores - idle))
             self.shadow_policy.observe(self.host_sample, now)
             self.dynamic_policy.observe(self.host_sample, now)
             self.pool_speed_tracker.observe_host(self.host_sample, active_vcpus=self.host_active_vcpus)
@@ -3016,6 +3026,19 @@ class Scheduler:
             self.counters["host_probe_failed"] += 1
             log("host_probe_failed", error=str(error)[:300])
         self.sample_pressure(now)
+
+    def host_busy_threads(self, start, end):
+        """The host's average busy CPU threads from `start` to `end`: the host samples, each weighted by how much of
+        the time it is about lies in there. None when they cover less than half of it: a restart in the middle, or
+        a job so short that no sample after its start had been taken when it ended."""
+        if start is None or end is None or end <= start:
+            return None
+        parts = [(min(to, end) - max(since, start), busy) for since, to, busy in self.busy_threads
+                 if to > start and since < end]
+        covered = sum(seconds for seconds, _ in parts)
+        if covered < (end - start) / 2:
+            return None
+        return round(sum(seconds * busy for seconds, busy in parts) / covered, 1)
 
     def sample_pressure(self, now):
         """CI's own and the agents' pressure, what each pressure rule would decide on this sample
@@ -3729,6 +3752,7 @@ class Scheduler:
                 vm.guest_ip = reply["guest_ip"]  # remote hosts' guests do not use this host's services
             vm.tools_ready = reply.get("tools_ready", False)
             vm.shape = reply.get("shape")
+            vm.placement, vm.boot = reply.get("placement"), reply.get("boot")
             if vm.admission_reservation is not None and vm.shape != vm.admission_reservation.get("shape"):
                 vm.admission_reservation = None
         except (capacity.ProviderError, KeyError, ValueError) as error:
@@ -3971,13 +3995,25 @@ class Scheduler:
         self.publish_callers()  # the address stops naming this job before fcd can hand the slot to another VM
         if vm.id is not None:
             if reason == "job_completed":
-                await self.sample(max_age=1.0)  # last counters while the VMM exists
+                # last readings while the VMM exists
+                await asyncio.gather(self.sample(max_age=1.0), self.read_memory_nodes(vm))
                 job = self.jobs.get(vm.job_id)
                 if job and job.status == "completed":
                     self.record(job)  # do not make the record wait for the teardown
             await self.destroy(vm)
         await self.drop_registration(vm)
         self.forget(vm)
+
+    async def read_memory_nodes(self, vm):
+        """Which NUMA nodes hold the VM's memory, asked of fcd once, for its job's record. fcd bounds the read; a
+        failure leaves None. Not asked while the switch was at 0, or of an fcd that reports no placement: then a
+        job's end is what it always was."""
+        if not (vm.placement or {}).get("share") or vm.provider != "local":
+            return
+        try:
+            vm.memory_by_node = await self.local.memory_nodes(vm)
+        except Exception as error:  # noqa: BLE001 - an observation
+            log("memory_nodes_failed", vm=vm.id, error=repr(error)[:200])
 
     async def destroy(self, vm):
         while True:
@@ -4082,6 +4118,7 @@ class Scheduler:
                 # Destroyed by fcd: its runner exited, or the VMM or fcd itself died.
                 last = gone.get(vm.id) or {}
                 vm.exit = last.get("runner")
+                vm.memory_by_node = last.get("memory_by_node")
                 vm.state = "destroying"
                 self.spawn(self.retire(vm, last.get("reason") or "vm_lost"))
 
@@ -4251,6 +4288,10 @@ class Scheduler:
             "span_s": spans,
             "fcd_phases_ms": vm.phases_ms,
             "vm_end": {"reason": vm.reason, "runner": vm.exit},
+            **({"boot": vm.boot} if vm.boot else {}),
+            **({"placement": {**vm.placement, "memory_by_node": vm.memory_by_node}} if vm.placement else {}),
+            **({"host_busy_threads": self.host_busy_threads(job.first_step_at or online, job.completed_at)}
+               if vm.provider == "local" else {}),
             **retry,
             "resources": {
                 "peak_rss_bytes": vm.peak_rss or None,

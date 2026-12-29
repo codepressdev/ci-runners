@@ -1378,9 +1378,10 @@ class StateCompatibilityTests(RepositoriesCase):
         saved = json.loads(self.sched.state_path.read_text())
         self.assertLessEqual(set(MAIN_STATE), set(saved))  # nothing main reads is missing
         for row in saved["vms"]:
-            # main's reader is Vm(**{k: row[k] for k in Vm.PERSISTED if k in row}): the same keys, the same types.
-            self.assertEqual(set(row), self.MAIN_ROW_KEYS)
-            self.assertEqual(set(row), set(MAIN_PERSISTED))  # every key main reads, and nothing main would drop
+            # main's reader is Vm(**{k: row[k] for k in Vm.PERSISTED if k in row}): the same keys, the same types. It
+            # drops the NUMA placement's, which only a job's record uses.
+            self.assertEqual(set(row), self.MAIN_ROW_KEYS | {"placement", "boot", "memory_by_node"})
+            self.assertEqual(self.MAIN_ROW_KEYS, set(MAIN_PERSISTED))  # every key main reads
             main_read = {key: row[key] for key in MAIN_PERSISTED if key in row}
             scheduler.Vm(**main_read)  # main's Vm takes these fields (its dataclass is this one's, field for field)
             for key, value in MAIN_STATE["vms"][0].items():

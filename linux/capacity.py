@@ -121,6 +121,11 @@ class LocalFcdProvider(CapacityProvider):
     async def destroy(self, vm):
         return await self.call("destroy", 60, vm=vm.id)
 
+    async def memory_nodes(self, vm):
+        """{NUMA node: bytes} of the VM's memory, or None. An observation: its failure is not the provider's
+        (`last_error`), so it does not go through `call`."""
+        return (await self.fcd.call("memory_nodes", 1, vm=vm.id)).get("memory_by_node")
+
     async def list(self):
         return {v["vm"] for v in (await self.call("list", 15))["vms"]}
 

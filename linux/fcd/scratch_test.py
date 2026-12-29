@@ -707,7 +707,8 @@ class ScratchOffTest(base.DaemonCase):
         self.assertTrue(created["ok"])
         self.assertEqual(
             set(created),
-            {"ok", "id", "vm", "class", "shape", "slot", "guest_ip", "runner_name", "boot", "warm", "phases_ms"},
+            {"ok", "id", "vm", "class", "shape", "slot", "guest_ip", "runner_name", "boot", "warm", "placement",
+             "phases_ms"},
         )
         metrics = await client.call(op="metrics")
         self.assertNotIn("scratch", metrics)
