@@ -476,6 +476,39 @@ class StallLineTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;", status_page.guard_section(guard(stall=self.stall(
             active=True, since=NOW, reason="<b>")), NOW))
 
+    def page(self, admission, stall, public=False, **state):
+        return status_page.render(status(admission=admission), [], guard(stall=stall, **state), public=public)
+
+    def test_a_stall_says_whether_the_server_refuses_new_machines_and_why(self):
+        none = "· the server has not refused a new machine for lack of resources in the last 2 minutes</div>"
+        for refusal, expected in (
+            (["io_pressure", NOW - 9], "· the server last refused a new machine 9 s ago (<code>io_pressure</code>)</div>"),
+            (("memory_pressure", NOW - 120), "· the server last refused a new machine 120 s ago (<code>memory_pressure</code>)</div>"),
+            (["<b>", NOW], "· the server last refused a new machine 0 s ago (<code>&lt;b&gt;</code>)</div>"),
+            (["io_pressure", NOW - 121], none),
+            (None, none),
+        ):
+            for mode, public in (("report", False), ("act", False), ("act", True)):
+                stalled = self.stall(mode=mode, verdict="stalled", active=True, since=NOW - 60, reason=self.REASON, window_s=600.0)
+                for over in ({}, {"verdict": "ok"}, {"active": False}):  # a stall outlasts its verdict until the routes return
+                    with self.subTest(refusal=refusal, mode=mode, public=public, over=over):
+                        self.assertIn(expected, self.page({"last_capacity_refusal": refusal}, {**stalled, **over}, public))
+
+    def test_a_refusal_adds_nothing_without_a_stall_or_when_it_cannot_be_read(self):
+        stalled = self.stall(verdict="stalled", active=True, since=NOW - 60, reason=self.REASON, window_s=600.0)
+        fresh = {"last_capacity_refusal": ["io_pressure", NOW - 9]}
+        for stall, state in ((self.stall(), {}), (self.stall(verdict="unknown", why="observing"), {}), (None, {}),
+                             (stalled, {"enabled": False})):
+            with self.subTest(stall=stall, state=state):
+                self.assertEqual(self.page(fresh, stall, **state), self.page({}, stall, **state))
+        for refusal in ("io_pressure", [], 7, {}, ["io_pressure"], ["io_pressure", "x"], ["io_pressure", None], ["io_pressure", True],
+                        [None, NOW], ["io_pressure", NOW + 1], ["io_pressure", float("nan")], ["io_pressure", float("-inf")],
+                        ["io_pressure", 10**400]):
+            with self.subTest(refusal=refusal):
+                self.assertEqual(self.page({"last_capacity_refusal": refusal}, stalled), self.page({}, stalled))
+        self.assertNotIn("new machine", self.page({}, stalled))
+        self.assertNotIn("new machine", self.page(None, stalled))
+
 
 class ReadGuardTests(unittest.TestCase):
     def test_nothing_there_is_nothing_to_show(self):

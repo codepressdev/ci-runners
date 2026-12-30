@@ -26,6 +26,7 @@ PHASES = ("creating", "ready", "minting", "assigning", "assigned", "destroying")
 REFRESH_S = 10
 GUARD_STALE_S = 120  # a guard that has not ticked for this long is not running
 FLIPS_SHOWN = 10
+REFUSAL_RECENT_S = 120  # a refusal for lack of resources older than this no longer explains a stall
 IMAGE_REFRESH_DIR = "/var/lib/ci-image-refresh"  # image-rebuild/image_refresh.py (ci-image-refresh.service) writes status.json and history.jsonl here
 REFRESH_TIERS = {
     "toolchain": "toolchain or builder inputs (rebuilds the next night)",
@@ -563,7 +564,23 @@ def error_class(state):
     return permission if permission not in ("ok", None) else "write_incomplete"
 
 
-def stall_line(state):
+def refusal_text(status, now):
+    """Whether admission refused a new VM for lack of resources just now, and why. Empty when the status cannot say."""
+    try:
+        refusal = status["admission"]["last_capacity_refusal"]
+        if refusal is not None:
+            reason, at = refusal
+            age = now - at
+            if not isinstance(reason, str) or isinstance(at, bool) or not 0 <= age < float("inf"):
+                return ""
+            if age <= REFUSAL_RECENT_S:
+                return f" · the server last refused a new machine {age:.0f} s ago (<code>{esc(reason)}</code>)"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    return " · the server has not refused a new machine for lack of resources in the last 2 minutes"
+
+
+def stall_line(state, status=None, now=None):
     """What the guard makes of whether the server still starts jobs, or None when it does not watch for that."""
     stall = state.get("stall")
     if not isinstance(stall, dict) or not state.get("enabled"):
@@ -584,10 +601,12 @@ def stall_line(state):
         text += f" · last stall {stamp(begun.get('t'))} to {stamp(ended.get('t'))}"
     for kind, since in sorted((stall.get("stuck") or {}).items()):
         text += f" · only {esc(kind)} starts no jobs, seen {stamp(since)}"
+    if stall.get("active") or stall.get("verdict") == "stalled":
+        text += refusal_text(status, now)
     return f"{label}: {text}"
 
 
-def guard_section(guard, now, public=False):
+def guard_section(guard, now, public=False, status=None):
     state = (guard or {}).get("state")
     flips = (guard or {}).get("flips") or []
     if state is None:
@@ -656,7 +675,7 @@ def guard_section(guard, now, public=False):
         banner = (
             f'<div class="banner {level}"><strong>Route guard</strong>: {text}'
             + ("<br>" + " · ".join(detail) if detail else "")
-            + (f"<br>{stalled}" if (stalled := stall_line(state)) else "")
+            + (f"<br>{stalled}" if (stalled := stall_line(state, status, now)) else "")
             + "</div>"
         )
         routes = state.get("routes") or {}
@@ -960,7 +979,7 @@ def render(status, timelines, guard, public=False, now=None, scorecard=None, ref
         f" · refreshes every {REFRESH_S}s</p>",
         registry_notice(status, public),
         size_fallback_notice(status),
-        guard_section(guard, now, public),
+        guard_section(guard, now, public, status),
         hostcache_section(status.get("hostcache")),
         router_section(status, now),
         queue_section(status),
