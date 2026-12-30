@@ -5,7 +5,7 @@
 # placement.py, router_oidc.py, ci_classes.py, ci_runtime_config.py, ci_names.py, capacity.py,
 # providers.py, reclaim_retry.py, maintenance_hold.py, host_settings.py, scheduler_recover.py and route_guard.py (its
 # stall rule, for /health; the guard itself runs from <root>/guard/bin, install-route-guard.sh), and the ec2_spot
-# provider plugin's runtime modules (ec2_spot/__init__.py, provider.py and aws.py; not its tests, fake_ec2.py, the
+# provider plugin's runtime modules (ec2_spot/__init__.py, provider.py, vcpu_pool.py and aws.py; not its tests, fake_ec2.py, the
 # image builder or the instance agent), under <root>/sched/bin, and writes the unit and its recovery timer
 # (ci-server-scheduler-recover.timer, which starts a scheduler its start limit left failed again after a cool-down);
 # it starts or enables the two only on request.
@@ -42,7 +42,7 @@ recover_timer=$(python3 -I "$here/ci_names.py" render "$here/ci-server-scheduler
 # CI user cannot write to (root's /opt/ci-runners) refuses.
 python3 -B -I -c 'import sys; [compile(open(path, "rb").read(), path, "exec") for path in sys.argv[1:]]' \
   "$here/scheduler.py" "$here/github_app.py" "$here/status_page.py" "$here/host_samples.py" "$here/live_resources.py" "$here/dynamic_admission.py" "$here/placement.py" "$here/router_oidc.py" "$here/ci_classes.py" "$here/ci_runtime_config.py" "$here/ci_names.py" "$here/capacity.py" "$here/providers.py" "$here/reclaim_retry.py" "$here/maintenance_hold.py" "$here/host_settings.py" "$here/scheduler_recover.py" "$here/route_guard.py" \
-  "$here/ec2_spot/__init__.py" "$here/ec2_spot/provider.py" "$here/ec2_spot/aws.py"
+  "$here/ec2_spot/__init__.py" "$here/ec2_spot/provider.py" "$here/ec2_spot/vcpu_pool.py" "$here/ec2_spot/aws.py"
 install -d -m 0700 "$root/sched" "$root/sched/bin" "$root/sched/bin/ec2_spot"
 # New modules first: a restart mid-install must never load a module whose import is not there yet.
 install -m 0644 "$here/ci_names.py" "$root/sched/bin/ci_names.py"
@@ -55,6 +55,7 @@ install -m 0644 "$here/reclaim_retry.py" "$root/sched/bin/reclaim_retry.py"
 # The ec2_spot plugin (docs/ec2-spot.md), importable from beside the scheduler by its own `module` entry and by a
 # deployment's override module (`from ec2_spot.provider import Ec2SpotFleet`). Its package file last.
 install -m 0644 "$here/ec2_spot/aws.py" "$root/sched/bin/ec2_spot/aws.py"
+install -m 0644 "$here/ec2_spot/vcpu_pool.py" "$root/sched/bin/ec2_spot/vcpu_pool.py"
 install -m 0644 "$here/ec2_spot/provider.py" "$root/sched/bin/ec2_spot/provider.py"
 install -m 0644 "$here/ec2_spot/__init__.py" "$root/sched/bin/ec2_spot/__init__.py"
 install -m 0644 "$here/github_app.py" "$root/sched/bin/github_app.py"

@@ -158,7 +158,8 @@ class InstallFromReadOnlyPackageTest(InstallSchedulerCase):
         for module in ("reclaim_retry.py", "route_guard.py"):
             self.assertEqual((bin_dir / module).read_bytes(), (HERE / module).read_bytes())
         # The plugin's runtime modules only: no tests, fake EC2, image builder or instance agent on the controller.
-        self.assertEqual(sorted(path.name for path in (bin_dir / "ec2_spot").iterdir()), ["__init__.py", "aws.py", "provider.py"])
+        self.assertEqual(sorted(path.name for path in (bin_dir / "ec2_spot").iterdir()),
+                         ["__init__.py", "aws.py", "provider.py", "vcpu_pool.py"])
 
 
 if __name__ == "__main__":

@@ -244,6 +244,44 @@ class NoPluginTests(PluginCase):
             self.load(raw)
 
 
+class SharedRoomFleet(FakeFleet):
+    """Two classes, of 4 and 16 units, that draw on one room of 48."""
+
+    shared_room = True
+    sizes = {EDGE: 4, "edge-y": 16}
+
+    def live(self, kind):
+        return True
+
+    def remaining_headroom(self, kind, reserved, oldest):
+        return max(0, 48 - sum(self.sizes[each] * count for each, count in reserved.items())) // self.sizes[kind]
+
+    def headroom(self, kind, tools=False):
+        return self.remaining_headroom(kind, {}, {})
+
+
+class SharedRoomTests(PluginCase):
+    raw = {**PLUGIN, "classes": [{"name": "small"}, {"name": "medium", "spill": EDGE}, {"name": "large", "spill": "edge-y"},
+                                 {"name": "fast"}, PLUGIN["classes"][-1],
+                                 {"name": "edge-y", "provider": PROVIDER, "placement_class": "edge-y",
+                                  "labels": ["self-hosted", "edge-pool-y"]}]}
+
+    def load(self, raw=None, **kwargs):
+        module = types.SimpleNamespace(create=SharedRoomFleet)
+        return super().load(raw, importer=lambda name: importer(name, {"fake_fleet": module}))
+
+    async def test_one_answer_never_promises_two_classes_the_same_room(self):
+        self.host.snap["mem_psi"] = 99  # the local pool has no room
+        for run, large, spilled in (("100", 2, {"medium"}), ("101", 1, {"medium", "large"})):
+            with self.subTest(large=large):
+                self.sched = self.make()
+                counts = {"medium": 8, "large": large}
+                body = {"run_id": run, "run_attempt": "1", "workflow": "CI", "counts": counts, "spill_counts": counts}
+                (code, answer), _ = self.sched._place_authenticated(body, trusted=True)
+                self.assertEqual((code, set(answer["spills"])), (200, spilled))
+                self.assertLessEqual(4 * self.sched.router.promised(EDGE) + 16 * self.sched.router.promised("edge-y"), 48)
+
+
 class PluginTests(PluginCase):
     raw = PLUGIN
 

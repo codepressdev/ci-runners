@@ -18,7 +18,8 @@ id: serial console text} and `parameters` {SSM parameter name: value}. A stopped
 and a new image through `pending`, each for one describe; `image_outcome` is the state a pending image then takes.
 CreateImage needs a stopped instance and a new name, CreateSecurityGroup a new name, and RunInstances answers a
 repeated ClientToken with the instance it already launched. `drop_reply` {action: n} runs the next n requests of an
-action and then closes the connection without an answer (a reply lost on the way back). `hide_tagged` n makes the
+action and then closes the connection without an answer (a reply lost on the way back). `gates` {action: (arrived,
+answer)}, two threading.Events, runs the action, sets the first and answers once the second is set. `hide_tagged` n makes the
 next n tag-filtered DescribeInstances, DescribeSecurityGroups and DescribeImages answer nothing (EC2's eventual
 consistency), and `slow_terminate` n keeps a terminated instance `shutting-down` for n describes.
 DescribeSnapshots honours `hide_tagged` too. DeleteSnapshot refuses (InvalidSnapshot.InUse) a snapshot a registered
@@ -28,6 +29,11 @@ RunInstances and CreateFleet refuse an image the fake knows whose `architecture`
 (aws.instance_arch), as EC2 does; an instance records its `type` and `image_id`, and CreateImage gives the new image
 its builder's architecture. SSM calls
 (JSON, with X-Amz-Target) are answered on the same endpoint.
+
+For the shared vCPU pool, `quotas` {"spot": vCPUs, "on-demand": vCPUs} (None: no such limit) makes CreateFleet and
+RunInstances refuse as AWS does when a launch would pass the market's quota (MaxSpotInstanceCountExceeded,
+VcpuLimitExceeded), counting every Standard instance that is pending, running or shutting down, whoever launched it.
+GetServiceQuota (signed for `servicequotas`) answers with them; `published_quotas` overrides what it answers.
 """
 
 import base64
@@ -78,9 +84,13 @@ class FakeEc2:
         self.parameters = {}  # SSM parameter name -> value
         self.image_outcome = "available"
         self.drop_reply = {}  # action -> how many of its next replies are lost after the action ran
+        self.gates = {}  # action -> (set once it has run, waited for before it answers)
         self.hide_tagged = 0  # how many of the next tag-filtered describes show nothing (lag)
         self.slow_terminate = 0  # how many describes a terminated instance stays shutting-down
         self.client_tokens = {}  # RunInstances ClientToken -> instance id
+        self.quotas = {}  # market -> vCPUs
+        self.published_quotas = {}  # market -> what GetServiceQuota answers, when that is not the quota enforced
+        self.refused = []  # the quota error of each launch refused for its quota
         self.ids = itertools.count(1)
         self.version_numbers = itertools.count(2)
         self.lock = threading.Lock()
@@ -103,7 +113,10 @@ class FakeEc2:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            request_queue_size = 128  # a pass may launch many at once; the default backlog (5) resets some of them
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/"
@@ -118,9 +131,10 @@ class FakeEc2:
     def params(self, name):
         return [params for action, params in self.calls if action == name]
 
-    def add_instance(self, tags, state="running", launch_time=None, lifecycle="spot", instance_id=None):
+    def add_instance(self, tags, state="running", launch_time=None, lifecycle="spot", instance_id=None,
+                     kind="m7i.large"):
         instance_id = instance_id or f"i-{next(self.ids):017x}"
-        self.instances[instance_id] = {"state": state, "tags": dict(tags), "type": "m7i.large", "lifecycle": lifecycle,
+        self.instances[instance_id] = {"state": state, "tags": dict(tags), "type": kind, "lifecycle": lifecycle,
                                        "launch_time": self.clock() if launch_time is None else launch_time}
         return instance_id
 
@@ -134,7 +148,7 @@ class FakeEc2:
 
     def handle(self, headers, body, path):
         if headers.get("X-Amz-Target"):
-            return self.handle_ssm(headers, body)
+            return self.handle_json(headers, body)
         params = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
         expected = aws.sign("POST", self.url, {"Content-Type": headers["Content-Type"],
                                                "Host": headers["Host"]}, body, CREDENTIALS, self.region, "ec2",
@@ -154,24 +168,53 @@ class FakeEc2:
             if self.drop_reply.get(action, 0) > 0:
                 self.drop_reply[action] -= 1
                 return None, None
-            return answer
+        if action in self.gates:  # outside the lock: other calls go on meanwhile
+            arrived, may_answer = self.gates[action]
+            arrived.set()
+            may_answer.wait(10)
+        return answer
 
-    def handle_ssm(self, headers, body):
+    def over_quota(self, market, kind):
+        """The error code AWS refuses one more `kind` in `market` with, or None when the quota has room for it."""
+        limit = self.quotas.get(market)
+        if limit is None or not aws.standard_family(kind):
+            return None
+        used = sum(aws.instance_vcpus(item["type"]) or 0 for item in self.instances.values()
+                   if item["lifecycle"] == market and item["state"] in ("pending", "running", "shutting-down")
+                   and aws.standard_family(item["type"]))
+        if used + (aws.instance_vcpus(kind) or 0) <= limit:
+            return None
+        self.refused.append("MaxSpotInstanceCountExceeded" if market == "spot" else "VcpuLimitExceeded")
+        return self.refused[-1]
+
+    def get_service_quota(self, payload):
+        markets = {"L-34B43A08": "spot", "L-1216C47A": "on-demand"}
+        market = markets.get(payload.get("QuotaCode")) if payload.get("ServiceCode") == "ec2" else None
+        value = {**self.quotas, **self.published_quotas}.get(market)
+        if value is None:
+            return 400, json.dumps({"__type": "NoSuchResourceException", "Message": "no such quota"})
+        return 200, json.dumps({"Quota": {"ServiceCode": "ec2", "QuotaCode": payload["QuotaCode"],
+                                          "Value": float(value), "Unit": "None", "Adjustable": True}})
+
+    def handle_json(self, headers, body):
         signed = {"Content-Type": headers["Content-Type"], "Host": headers["Host"],
                   "X-Amz-Target": headers["X-Amz-Target"]}
-        expected = aws.sign("POST", self.url, signed, body, CREDENTIALS, self.region, "ssm",
+        prefix, _, action = headers["X-Amz-Target"].partition(".")
+        service = {"AmazonSSM": "ssm", "ServiceQuotasV20190624": "servicequotas"}[prefix]
+        expected = aws.sign("POST", self.url, signed, body, CREDENTIALS, self.region, service,
                             aws.datetime.datetime.strptime(headers["X-Amz-Date"], "%Y%m%dT%H%M%SZ").replace(
                                 tzinfo=aws.datetime.timezone.utc))
         if headers.get("Authorization") != expected["Authorization"]:
             return 403, json.dumps({"__type": "SignatureDoesNotMatch", "message": "bad signature"})
-        action = headers["X-Amz-Target"].removeprefix("AmazonSSM.")
         payload = json.loads(body or b"{}")
         with self.lock:
-            self.calls.append(("ssm:" + action, payload))
-            queued = self.fail_actions.get("ssm:" + action)
+            self.calls.append((f"{service}:{action}", payload))
+            queued = self.fail_actions.get(f"{service}:{action}")
             if queued:
                 status, code = queued.pop(0)
-                return status, json.dumps({"__type": "com.amazonaws.ssm#" + code, "message": "injected"})
+                return status, json.dumps({"__type": f"com.amazonaws.{service}#{code}", "message": "injected"})
+            if service == "servicequotas" and action == "GetServiceQuota":
+                return self.get_service_quota(payload)
             if action != "GetParameter":
                 return 400, json.dumps({"__type": "InvalidAction", "message": action})
             if payload.get("Name") not in self.parameters:
@@ -281,12 +324,23 @@ class FakeEc2:
                       f"architecture of {kind}</errorMessage></item>")
             return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet>{errors}</errorSet>"
                          f"<fleetInstanceSet/></CreateFleetResponse>")
-        instance_id = self.add_instance(tags, state="pending", lifecycle=market)
-        self.instances[instance_id].update({"type": kind, "image_id": first.get("ImageId"),
+        code = self.over_quota(market, kind)
+        if code is not None:
+            return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet><item><lifecycle>{market}"
+                         f"</lifecycle><errorCode>{code}</errorCode><errorMessage>quota</errorMessage></item></errorSet>"
+                         f"<fleetInstanceSet/></CreateFleetResponse>")
+        instance_id = self.add_instance(tags, state="pending", lifecycle=market, kind=kind)
+        self.instances[instance_id].update({"image_id": first.get("ImageId"),
                                             "subnet": first.get("SubnetId")})
         return 200, (f"<CreateFleetResponse {NS}><fleetId>fleet-1</fleetId><errorSet/><fleetInstanceSet><item>"
                      f"<lifecycle>{market}</lifecycle><instanceIds><item>{instance_id}</item></instanceIds>"
                      f"<instanceType>{kind}</instanceType></item></fleetInstanceSet></CreateFleetResponse>")
+
+    @staticmethod
+    def cpu_options(item):
+        vcpus = item.get("vcpus", aws.instance_vcpus(item["type"]))
+        return (f"<cpuOptions><coreCount>{vcpus}</coreCount><threadsPerCore>1</threadsPerCore></cpuOptions>"
+                if vcpus else "")
 
     def DescribeInstances(self, params):
         filters = {f["Name"]: {v for k, v in f.items() if k.startswith("Value.")} for f in indexed(params, "Filter")}
@@ -305,7 +359,7 @@ class FakeEc2:
             launched = aws.datetime.datetime.fromtimestamp(item["launch_time"], aws.datetime.timezone.utc)
             items.append(f"<item><instanceId>{instance_id}</instanceId><instanceState><name>{item['state']}</name>"
                          f"</instanceState><launchTime>{launched.strftime('%Y-%m-%dT%H:%M:%S.000Z')}</launchTime>"
-                         f"<instanceType>{item['type']}</instanceType><privateIpAddress>192.0.2.10</privateIpAddress>"
+                         f"<instanceType>{item['type']}</instanceType>{self.cpu_options(item)}<privateIpAddress>192.0.2.10</privateIpAddress>"
                          f"{'<instanceLifecycle>spot</instanceLifecycle>' if item['lifecycle'] == 'spot' else ''}"
                          f"<tagSet>{tags}</tagSet></item>")
         for item in self.instances.values():
@@ -396,6 +450,9 @@ class FakeEc2:
         if image["architecture"] != aws.instance_arch(kind):
             return 400, self.error("InvalidParameterValue", f"The architecture '{kind}' of the specified instance type "
                                    f"does not match the architecture '{image['architecture']}' of the specified AMI")
+        code = self.over_quota("on-demand", kind)
+        if code is not None:
+            return 400, self.error(code, "quota")
         instance_id = self.add_instance(self.tag_specs(params).get("instance", {}), state="running",
                                         lifecycle="on-demand")
         self.instances[instance_id].update({"type": kind,

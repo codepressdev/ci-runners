@@ -114,7 +114,7 @@
       "type": "number",
       "minimum": 0,
       "default": 300,
-      "description": "The stall check: a class that for this long has had queued demand the scheduler asked for, room (max_instances above its live instances), no launch backoff and no launch attempt (one started, or a launch or a confirm answered, a refusal included) is stalled. The scheduler then logs one scheduler_stall line with a state snapshot, answers /health 503 with {\"stalled\": true} and exits non-zero, so systemd restarts it with fresh state. A second stall within 900 seconds of a stall restart keeps /health at 503 and the scheduler up, for an off-host check to act on. 0 turns the check off."
+      "description": "The stall check: a class that for this long has had queued demand the scheduler asked for, room (max_instances above its live instances and, with vcpu_pool, vCPUs for one more), no launch backoff and no launch attempt (one started, or a launch or a confirm answered, a refusal included) is stalled. The scheduler then logs one scheduler_stall line with a state snapshot, answers /health 503 with {\"stalled\": true} and exits non-zero, so systemd restarts it with fresh state. A second stall within 900 seconds of a stall restart keeps /health at 503 and the scheduler up, for an off-host check to act on. 0 turns the check off."
     },
     "failure_threshold": {
       "type": "integer",
@@ -161,6 +161,41 @@
       "default": {},
       "description": "Extra keys for the agent's user data: job_user (default runner), runner_dir (default /opt/actions-runner), hello_deadline_s (default 900), poll_s (default 5). See agent/agent.py."
     },
+    "vcpu_pool": {
+      "type": ["object", "null"],
+      "default": null,
+      "additionalProperties": false,
+      "description": "The shared vCPU pool: every class draws on the account's own spot and on-demand Standard vCPU quotas, read from Service Quotas, and max_instances becomes an optional cap (docs/ec2-spot.md, Shared vCPU pool). {} turns it on with the defaults; it needs the servicequotas:GetServiceQuota permission. Null: off. Every instance type must be of a Standard family (A, C, D, H, I, M, R, T, Z).",
+      "properties": {
+        "on_demand_reserve_vcpus": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 8,
+          "description": "On-demand vCPUs of the quota the provider never uses, so that a replacement controller, an image build or another server in the account can still start."
+        },
+        "quota_refresh_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 180,
+          "description": "How often both quotas are read. A failed read keeps the last good value and is tried again after at most 60 seconds."
+        },
+        "spot_quota_code": {
+          "type": "string",
+          "default": "L-34B43A08",
+          "description": "The Service Quotas code of the spot quota: All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests."
+        },
+        "on_demand_quota_code": {
+          "type": "string",
+          "default": "L-1216C47A",
+          "description": "The Service Quotas code of the on-demand quota: Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances."
+        },
+        "endpoint_url": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "The Service Quotas endpoint. Null: https://servicequotas.<region>.amazonaws.com/. Set it for a VPC interface endpoint."
+        }
+      }
+    },
     "classes": {
       "type": "object",
       "description": "One entry per class of this provider in config.json's classes, and no other.",
@@ -172,7 +207,7 @@
             "type": "integer",
             "minimum": 0,
             "default": 10,
-            "description": "The most instances of the class at once, launching ones included. 0 stops the class."
+            "description": "The most instances of the class at once, launching ones included. 0 stops the class. With vcpu_pool set, absent means no cap: only the pool limits the class."
           },
           "instance_types": {
             "type": "array",
@@ -184,7 +219,7 @@
             "type": ["integer", "null"],
             "minimum": 1,
             "default": null,
-            "description": "With no instance_types: exactly this many vCPUs."
+            "description": "With no instance_types: exactly this many vCPUs. With them and vcpu_pool: what the pool counts for a type whose name does not give its size (metal); such a type counts for 192 without it."
           },
           "memory_mib": {
             "type": ["integer", "null"],

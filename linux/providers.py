@@ -47,6 +47,11 @@ What the scheduler calls on the fleet:
   /status.json carries it, and on a controller-only host the route guard reads such a class as full, not unhealthy
   (route_guard.py). It is an age and not a flag because a full class has room for a moment whenever a machine leaves.
   Without it a full class is judged like any other class whose jobs wait.
+- optional `shared_limit(class)` -> [class, ...] or None: the classes, this one included, whose machines count towards
+  the limit it was last full by; None when that limit is its own. Such a class may bind no job for a long time while
+  the others hold the room, so the route guard takes a job any of them bound as the sign that the fleet works.
+- optional `shared_room` -> bool: whether its classes draw on one room, so that what a placement answer gives one class
+  is no longer there for the others (default False: each class's room is taken as its own within one answer).
 - optional `request_timeout_s`: the listener's client socket timeout (default cfg.host_request_timeout_s).
 
 An out-of-package remote-host fleet adapts like this. Its token settings (key set URL, issuer, environment,

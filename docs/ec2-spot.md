@@ -3,7 +3,8 @@
 The `ec2_spot` provider runs each GitHub Actions job of its classes on its own single-use EC2 instance. It launches spot capacity and falls back to on-demand. It is ordinary ci-runners software: it needs no third-party runner service and no license. It is an optional capacity provider plugin (`linux/providers.py`), and nothing uses it until config names it.
 
 - `linux/ec2_spot/provider.py`: the provider, its override hooks and the `/host/*` routes.
-- `linux/ec2_spot/aws.py`: a stdlib AWS client (Signature Version 4 and the EC2 Query API).
+- `linux/ec2_spot/aws.py`: a stdlib AWS client (Signature Version 4, the EC2 Query API and Service Quotas).
+- `linux/ec2_spot/vcpu_pool.py`: the numbers behind the shared vCPU pool (see Shared vCPU pool).
 - `linux/ec2_spot/settings.schema.json`: every setting, its default and its meaning.
 - `linux/ec2_spot/agent/agent.py` and `ci-spot-agent.service`: the agent that runs on each instance.
 - `linux/ec2_spot/build_ami.py` and `ami-setup.sh`: the image builder, which bakes the image from a toolchain profile (see Building the image).
@@ -140,6 +141,41 @@ With `"strict"`:
 
 A warm launch (`min_idle`) goes through the same launch and follows the same order. `"strict"` needs `instance_types`: a class sized by `vcpus` and `memory_mib` with `"strict"`, or any other value than `"any"` or `"strict"`, is refused when the settings load (`ec2_invalid_setting`). AWS's own `capacity-optimized-prioritized` spot strategy does not do this: it treats the priorities as best effort and still favours capacity, so the provider runs the fallback itself.
 
+### Shared vCPU pool
+
+By default each class has a machine count of its own, `max_instances`. AWS limits something else: the vCPUs an account runs in a Region, with one quota for spot and one for on-demand instances of the Standard families. With `vcpu_pool` set, every class draws on those two quotas instead, and the launcher follows them as AWS changes them:
+
+```json
+"vcpu_pool": {"on_demand_reserve_vcpus": 32},
+"classes": {
+  "spot-4": {"type_order": "strict", "instance_types": ["m8a.xlarge", "m7a.xlarge"]},
+  "spot-16": {"type_order": "strict", "instance_types": ["m8a.4xlarge", "m7a.4xlarge"]}
+}
+```
+
+`vcpu_pool` goes beside `classes` in the plugin's `settings`. `{}` turns it on with the defaults, and `null` (the default) leaves it off. The controller's role needs one more action, `servicequotas:GetServiceQuota` (see IAM); without it the pool still works, but learns the limits only from AWS's refusals.
+
+| Setting                   | Default      | Meaning                                                                                                                       |
+| ------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `on_demand_reserve_vcpus` | 8            | on-demand vCPUs never used, so that a replacement controller, an image build or another server in the account can still start |
+| `quota_refresh_s`         | 180          | how often both quotas are read                                                                                                |
+| `spot_quota_code`         | `L-34B43A08` | All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests                                                               |
+| `on_demand_quota_code`    | `L-1216C47A` | Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances                                                              |
+| `endpoint_url`            | null         | the Service Quotas endpoint, for a VPC interface endpoint                                                                     |
+
+- **`max_instances` is optional.** A class without it is limited only by the pool. One that sets it keeps it as a cap of its own.
+- **Limits.** Both applied quotas are read with `GetServiceQuota`. A raised quota is used within `quota_refresh_s`, with no restart. A lowered one stops no running job. A failed read keeps the last good value and is tried again within 60 s. Before any read has worked, the launcher launches and lets AWS refuse.
+- **Usage.** The sweep's `DescribeInstances` lists the whole account and Region instead of this deployment's instances only, in the same call, so there is no extra request. It counts the vCPUs of every Standard instance that is pending, running or shutting down, by market, whoever launched it, plus the launches not answered yet and those that may have run although no answer came. Such a launch keeps its vCPUs until a listing shows its instance, or for `describe_grace_s`, because EC2's listings can lag. Instances of other deployments are only counted, never touched. An instance whose vCPUs neither EC2 nor its type's name gives counts for 192. While a job waits for the vCPUs of machines that have ended, or after a refusal, the listing is read up to every 10 s instead of every `sweep_s`. A controller that has just started launches nothing until the first listing has answered or failed.
+- **Which market.** Spot while it has room, then on-demand without asking spot first. A spot launch that finds no capacity falls back only if on-demand has room at that moment, the reserve left out. A reclaim retry goes straight to on-demand. When neither has room, the job waits: no launch, no backoff, no failure.
+- **AWS has the last word.** `MaxSpotInstanceCountExceeded` skips the class's other spot types, because they share the quota, and goes to on-demand. `VcpuLimitExceeded` means full, not failed. Either one closes that market until usage has been read again. From then on the launcher uses no more there than that listing counted, and raises this ceiling every 30 s without a refusal (by 16 vCPUs, then 32, and so on), or at once when a higher quota is read. Any other error is a launch failure, as without the pool.
+- **Which job.** The oldest waiting job goes first, whatever its class. If it does not fit, the vCPUs that become free are held for it, so smaller jobs cannot starve it. A held job is read back from GitHub first, so one that is no longer queued does not hold room. A job that would not fit even if none of the deployment's own machines ran holds nothing. A class larger than both limits themselves can never start: it logs `ec2_pool_too_small` and is not reported as full.
+- **Warm pool.** `min_idle` machines launch only with vCPUs that no waiting job needs. They hold their vCPUs while they are idle. One that launched on-demand because spot was full also serves a job that would have started on spot.
+- **Standard families only.** A class with an instance type of another family (`g5`, `p5`, `x2idn`, ...) is refused at load (`ec2_pool_family`), because those have quotas of their own.
+
+`/status.json` shows the pool under `remote.vcpu_pool`. `markets.spot` and `markets.on-demand` each give `limit_vcpus`, `used_vcpus` (`launching_vcpus` of them not answered yet), `reserve_vcpus`, `room_vcpus`, `quota_read_age_s` and `refused_age_s`; `held_for` is the oldest waiting job. `headroom` counts how many machines of a class fit in the room, and is 0 while room is held for another job. When one `/place` answer sends jobs to several classes, what it gives one class is taken from the room of the others. The counters are `pool_full`, `quota_refused_spot` and `quota_refused_on-demand`, and the journal logs `ec2_quota` when a quota changes and `ec2_quota_refused` for each refusal.
+
+`python3 linux/ec2_spot/busy_hour.py` runs a simulated busy hour through the provider against a fake EC2 that enforces both quotas, with the pool and with fixed counts.
+
 ### Warm pool
 
 By default every job waits for its own instance to boot. A class's `min_idle` keeps that many of its instances launched ahead of demand, booted and waiting for a job, so a job starts without waiting for a boot:
@@ -155,7 +191,7 @@ By default every job waits for its own instance to boot. A class's `min_idle` ke
 - **Its class's own image and types.** A warm instance is launched like any other of its class, through the same hooks (`launch_request` with `job` None), so an arm64 class's warm instances run its arm64 image on its Graviton types, and an x86_64 class's run its own. It carries the tag `ci-runners:warm` (`true`) and `ci-runners:job` `demand`.
 - **Waiting.** Its agent boots and polls `/host/hello`, which answers 202 until a job takes it. For a class with `min_idle`, the user data raises the agent's `hello_deadline_s` to at least `max_idle_s + hello_timeout_s`, so the agent does not give up while it waits.
 - **Taken by a confirmed job.** When a trusted job of the class is queued, the provider hands it a warm instance in place of a launch of its own: those that have said hello first, then the oldest. In webhook mode the job is read back from GitHub first, as for a launch (`confirm_webhook_jobs`). A job GitHub does not confirm never gets one, and while the read is on its way no instance is launched for the job either. The warm instance then serves that job as an instance launched for it would (it may take another job of the same labels; see How a job runs). Its `hello_timeout_s` counts from when it was handed over.
-- **Refilled.** On every tick the provider launches warm instances until the class has `min_idle` idle or on the way, within `max_instances` and outside the class's launch backoff. Warm instances count towards `max_instances`. `min_idle` may not exceed it. Spot or on-demand is chosen as for any launch (`market_for(None)`: spot, falling back to on-demand).
+- **Refilled.** On every tick the provider launches warm instances until the class has `min_idle` idle or on the way, within `max_instances` (and the shared vCPU pool, when it is on) and outside the class's launch backoff. Warm instances count towards `max_instances`. `min_idle` may not exceed it. Spot or on-demand is chosen as for any launch (`market_for(None)`: spot, falling back to on-demand).
 - **Recycled.** An idle warm instance is terminated `max_idle_s` (1800) after its launch (`reaped_warm_expired`) and replaced, so the pool never runs an image for long after you change it, and a lost agent costs no more than that. One that has not said hello `hello_timeout_s` after its launch is a hung boot (`reaped_hello_timeout`). On a spot notice an idle one is terminated at once (`reaped_warm_interrupted`); no job ran on it, so the scheduler's reclaim retry is not told.
 - **Headroom.** `headroom()`, which `/place` and `/status.json` read, counts idle warm instances and warm launches on the way as starts the class can make now.
 - **Cost.** Warm instances cost while they wait, whatever the demand: `min_idle` × the instance price, around the clock, while the controller runs. They get a runner only when the scheduler plans for a trusted job, so while the repository may run fork pull request workflows they wait unused. Set `min_idle` back to 0 to stop launching them; those already up are recycled within `max_idle_s`.
@@ -197,7 +233,7 @@ What it needs:
 
 ### The controller
 
-The controller's instance role needs exactly these EC2 actions:
+The controller's instance role needs exactly these actions:
 
 | Action                                | Why                                                                                       | Scope                                       |
 | ------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------- |
@@ -208,6 +244,7 @@ The controller's instance role needs exactly these EC2 actions:
 | `ec2:CreateTags`                      | tags at launch, then the configured, interrupted and notice-job marks                     | at launch, or on the deployment's instances |
 | `ec2:TerminateInstances`              | single use, and the reaper                                                                | instances tagged for the deployment         |
 | `ec2:DescribeInstances`               | the sweep, the restart re-adoption and the reaper                                         | `*` (no resource-level permissions)         |
+| `servicequotas:GetServiceQuota`       | only with `vcpu_pool`: the account's two Standard vCPU quotas                             | the two quotas                              |
 | `iam:PassRole`                        | only when the launch template names an instance profile (it should have no policies)      | the runner role                             |
 | `iam:CreateServiceLinkedRole`         | once per account, for spot                                                                | `spot.amazonaws.com`                        |
 
@@ -227,6 +264,15 @@ Reading images and subnets (`ec2:DescribeImages`, `ec2:DescribeSubnets`) is not 
         "ec2:DescribeSubnets"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "ReadVcpuQuotas",
+      "Effect": "Allow",
+      "Action": "servicequotas:GetServiceQuota",
+      "Resource": [
+        "arn:aws:servicequotas:us-east-1:111122223333:ec2/L-34B43A08",
+        "arn:aws:servicequotas:us-east-1:111122223333:ec2/L-1216C47A"
+      ]
     },
     {
       "Sid": "LaunchTemplateVersions",
@@ -512,16 +558,16 @@ It also reports per-class instance counts, strays, adopted instances, interrupts
 
 ### A full class
 
-A class at `max_instances` is full, not unhealthy: its jobs wait for a machine to finish, and on a controller-only host the route guard keeps the routes. `/status.json` says so in `remote.classes.<class>.full_age_s`: the seconds since demand for the class last had to wait only because the limit was reached (`null`: never). `headroom` cannot say it, because it is also 0 during `launch_backoff_s` and while the fleet is unhealthy; neither of those counts as full.
+A class at `max_instances`, or one that waits for vCPUs of the shared pool, is full, not unhealthy: its jobs wait for a machine to finish, and on a controller-only host the route guard keeps the routes. `/status.json` says so in `remote.classes.<class>.full_age_s`: the seconds since demand for the class last had to wait only because the limit was reached (`null`: never). `headroom` cannot say it, because it is also 0 during `launch_backoff_s` and while the fleet is unhealthy; neither of those counts as full.
 
 The guard counts a waiting job as a wait for room, not ill health, while all of these hold for its class:
 
 - it was full within `route_guard.capacity_restore_s` (120 s), so a machine that just left, or the last job's machine still booting, does not end it;
 - it is `live`: outside its launch backoff, in a healthy fleet;
 - the scheduler does not hold it for failures;
-- a job was bound to one of its runners within `route_guard.never_online_window_s` (300 s).
+- a job was bound to one of its runners within `route_guard.never_online_window_s` (300 s). When the shared vCPU pool is what it waits for, a job bound by any class of the pool counts, because the others may hold all the vCPUs for longer than that. `/status.json` names those classes in `remote.classes.<class>.shared_limit`. Runners of the waiting class that never come online still unset the routes.
 
-Otherwise a job without a runner for `queued_unserved_s` unsets every route, as for any class. So machines that fill the limit and take no job still send CI to hosted runners. So does a full class whose jobs all run longer than `never_online_window_s`; set that to 600 or 900 if yours do. When only some of them never come online and the others keep taking jobs, the class still counts as full and the routes stay on, until `never_online_threshold` (5) runners in a row fail and the scheduler holds the class. The guard's `state.json` lists full classes under `full`, with a reason ending in `:class_full`.
+Otherwise a job without a runner for `queued_unserved_s` unsets every route, as for any class. So machines that fill the limit and take no job still send CI to hosted runners. So does a class full by its own `max_instances`, or a whole pool, whose jobs all run longer than `never_online_window_s`; set that to 600 or 900 if yours do. When only some of them never come online and the others keep taking jobs, the class still counts as full and the routes stay on, until `never_online_threshold` (5) runners in a row fail and the scheduler holds the class. The guard's `state.json` lists full classes under `full`, with a reason ending in `:class_full`.
 
 A slow p95 (`slow_start`) is a wait for room when every class with slow starts is live, is not held for failures and was full within `latency_window_s` (600 s) plus the p95. A class has slow starts when its own p90 is over `latency_p95_max_s` across at least `latency_min_slow` (3) starts. On a controller-only host this rule has almost nothing to judge today: the p95 in `/status.json` `latency_windows` leaves plugin classes out, so there a slow class shows only as jobs that wait past `queued_unserved_s`.
 
@@ -530,7 +576,7 @@ A slow p95 (`slow_start`) is a wait for room when every class with slow starts i
 A controller can stay healthy and still stop launching: its heartbeat ticks and `/health` answers 200 while jobs wait. The stall check catches that. A class is stalled when, for `stall_after_s` (default 300 seconds):
 
 - the scheduler has asked the provider for runners of it (queued demand it has no runner for);
-- it has room: `max_instances` is above its live instances (launches still on the way are not subtracted, so a launch whose answer never comes cannot hide a stall);
+- it has room: `max_instances` is above its live instances (launches still on the way are not subtracted, so a launch whose answer never comes cannot hide a stall) and, with the shared vCPU pool, the pool would start one of its waiting jobs now (there, launches on the way take room for their first `stall_after_s`). A job that waits for a market it may use, or behind an older job, is no stall. A job whose warm machine waits for GitHub to confirm it counts however full the pool is, because it needs no vCPUs;
 - it is outside its `launch_backoff_s`;
 - and the provider has made no launch attempt for it: none started, and no launch or job read-back answered, a refusal or a capacity miss included. Handing a booted instance to the scheduler counts too.
 

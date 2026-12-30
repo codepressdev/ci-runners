@@ -4614,6 +4614,7 @@ class Scheduler:
         spill_headroom = {}
         spill_tools_headroom = {}
         spill_local_headroom = {}
+        spill_room_after = None
         if fresh and self.remote is not None and self.remote_starts_allowed():
             reserved = {kind: unserved.get(kind, 0) + self.router.promised(kind) + request["counts"].get(kind, 0)
                         for kind in self.remote_classes}
@@ -4635,6 +4636,10 @@ class Scheduler:
                     # Reserve every earlier cohort against qualified room as well:
                     # generic jobs can consume a tools runner's shared label.
                     spill_tools_headroom[kind] = max(0, self.remote.headroom(kind, tools=True) - sum(reserved.values()))
+            if getattr(self.remote, "shared_room", False):
+                def spill_room_after(target, spilled):
+                    taken = {kind: count + spilled.get(kind, 0) for kind, count in reserved.items()}
+                    return self.remote.remaining_headroom(target, taken, oldest)
         if trusted and request["run_attempt"] == "1":
             for kind in spill:
                 if (request.get("spill_counts", {}).get(kind, 0)
@@ -4648,7 +4653,8 @@ class Scheduler:
                                    observed_job_ids=observed, headroom=headroom, remote=remote,
                                    spill=spill, trusted=trusted, spill_headroom=spill_headroom,
                                    spill_local_headroom=spill_local_headroom,
-                                   spill_tools_headroom=spill_tools_headroom, capacity=capacity,
+                                   spill_tools_headroom=spill_tools_headroom, spill_room_after=spill_room_after,
+                                   capacity=capacity,
                                    running={kind: sum(vm.kind == kind and vm.job_id in self.jobs
                                                      and self.jobs[vm.job_id].status == "in_progress"
                                                      for vm in self.vms if vm.state in PIPELINE)
@@ -5283,8 +5289,10 @@ class Scheduler:
     def remote_view(self):
         """Remote hosts for /status.json: the fleet's counters and, per remote class, the queued jobs that
         are not known trusted (a class with any is held: no runner starts), the live hosts' room and, from a fleet
-        that says it, how long ago the class was last full (a limit held a start back)."""
+        that says it, how long ago the class was last full (a limit held a start back) and which classes share that
+        limit."""
         full_age_s = getattr(self.remote, "full_age_s", None)
+        shared_limit = getattr(self.remote, "shared_limit", None)
         view = {**self.remote.health(), "fork_pr_workflows": self.fork_runs,
                 "starts_allowed": self.remote_starts_allowed(), "classes": {}}
         for kind in self.remote_classes:
@@ -5293,6 +5301,7 @@ class Scheduler:
                 "live": self.remote.live(kind),
                 "headroom": self.remote.headroom(kind),
                 **({"full_age_s": full_age_s(kind)} if full_age_s is not None else {}),
+                **({"shared_limit": shared} if shared_limit is not None and (shared := shared_limit(kind)) else {}),
                 "untrusted_queued": sum(job.trusted is False for job in queued),
                 "untrusted_runs": sorted({job.run_id for job in queued if job.trusted is False and job.run_id}),
                 "unverified_queued": sum(job.trusted is None for job in queued),

@@ -587,7 +587,8 @@ class PlacementRouter:
 
     def place(self, request, unserved, health_off=False, persist=None, observed_job_ids=(),
               headroom=None, running=None, remote=None, spill=None, trusted=False, spill_headroom=None,
-              spill_local_headroom=None, spill_tools_headroom=None, capacity=None, hosted_off=False):
+              spill_local_headroom=None, spill_tools_headroom=None, capacity=None, hosted_off=False,
+              spill_room_after=None):
         """Make and persist one serialized decision; repeats never change the ledger.
 
         `capacity`: local class -> VMs admission's memory/CPU view has room for without its pacing
@@ -600,6 +601,9 @@ class PlacementRouter:
         `hosted_off`: the run's repository never uses hosted runners (config.json `"hosted": false`): every
         local class answers `server` (`repository_hosted_off`), whatever the wait and with health off too. A remote
         class keeps its answer, since no runner here would take that job.
+
+        `spill_room_after`: for targets that share one room, fn(target, {target: jobs this answer spilled already}) ->
+        the room left for the target. None: each target's `spill_headroom` is its own.
 
         persist() runs under lock after inserting the new decision, so a caller can
         include dump() in its atomic scheduler-state write before answering HTTP.
@@ -685,6 +689,7 @@ class PlacementRouter:
             spills = {}
             tool_spills = {}
             spill_tools = {}
+            spilled = {}
             local_capacity = spill_local_headroom if spill_local_headroom is not None else headroom or {}
             local_room = {kind: max(0, local_capacity.get(kind, 0) - unserved.get(kind, 0) - promised[kind])
                           for kind in self.classes}
@@ -699,6 +704,8 @@ class PlacementRouter:
                     if routes[kind]["route"] != "hosted" and local_room[kind] >= eligible:
                         local_room[kind] -= eligible
                         continue
+                    if spilled and spill_room_after is not None:
+                        spill_room[target] = min(spill_room.get(target, 0), spill_room_after(target, spilled))
                     if spill_room.get(target, 0) < eligible or (tools and tools_room.get(target, 0) < eligible):
                         continue
                     admitted[kind] = "remote"
@@ -706,6 +713,7 @@ class PlacementRouter:
                         spill_tools[kind] = tools
                     spill_room[target] -= eligible
                     tools_room[target] = max(0, tools_room.get(target, 0) - eligible)
+                    spilled[target] = spilled.get(target, 0) + eligible
                     remaining[target] += eligible
                     if routes[kind]["route"] == "server":
                         remaining[kind] -= eligible

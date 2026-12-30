@@ -4,7 +4,9 @@ endpoint (fake_ec2.py), and IMDSv2 credentials against a fake metadata service. 
 import datetime
 import io
 import json
+import http.client
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 
@@ -89,6 +91,65 @@ class Ec2ClientTests(unittest.TestCase):
     def test_terminating_an_instance_that_is_already_gone_succeeds(self):
         self.client.terminate_instances(["i-gone"])
         self.assertEqual(self.ec2.actions(), ["TerminateInstances"])
+
+    def test_a_reply_cut_short_is_a_network_error(self):
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"<Create", 100)
+        client = {"opener": lambda request, timeout: reply, "attempts": 1}
+        credentials = aws.EnvCredentials(fake_ec2.ENV)
+        for call in (lambda: aws.Ec2("us-east-1", credentials, **client).describe_instances({}),
+                     lambda: aws.ServiceQuotas("us-east-1", credentials, **client).get_service_quota("ec2", "L-1")):
+            with self.assertRaises(aws.AwsError) as caught:
+                call()
+            self.assertEqual((caught.exception.code, caught.exception.retryable), ("network", True))
+        body = mock.MagicMock()
+        body.read.side_effect = http.client.IncompleteRead(b"<Resp", 100)
+
+        def refuse(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, body)
+
+        client["opener"] = refuse
+        for call in (lambda: aws.Ec2("us-east-1", credentials, **client).describe_instances({}),
+                     lambda: aws.ServiceQuotas("us-east-1", credentials, **client).get_service_quota("ec2", "L-1")):
+            with self.assertRaises(aws.AwsError) as caught:
+                call()
+            self.assertEqual((caught.exception.code, caught.exception.retryable), ("http_503", True))
+
+    def test_an_error_says_whether_any_try_may_have_run(self):
+        lost, throttled = ("network", None), ("RequestLimitExceeded", 503)
+        for tries, may_have_run in (([throttled] * 2, False), ([lost, throttled], True), ([throttled, lost], True),
+                                    ([("InternalError", 500)] * 2, True), ([("bad_reply", 200)], True),
+                                    ([("InvalidParameterValue", 400)], False),
+                                    ([lost, ("InvalidParameterValue", 400)], True)):
+            with self.subTest(tries=tries), self.assertRaises(aws.AwsError) as caught:
+                send = mock.Mock(side_effect=[aws.AwsError(code, status=status) for code, status in tries])
+                aws._retrying(send, len(tries), 0, self.sleeps.append)
+            self.assertIs(caught.exception.may_have_run, may_have_run)
+
+    def test_get_service_quota_reads_the_applied_value_and_names_aws_errors(self):
+        quotas = aws.ServiceQuotas("us-east-1", aws.EnvCredentials(fake_ec2.ENV), endpoint=self.ec2.url,
+                                   now=lambda: self.now, sleep=self.sleeps.append, attempts=2)
+        self.assertEqual(aws.ServiceQuotas("eu-west-1", None).endpoint, "https://servicequotas.eu-west-1.amazonaws.com/")
+        self.ec2.quotas = {"spot": 640, "on-demand": 32}
+        self.assertEqual(quotas.get_service_quota("ec2", "L-34B43A08"), 640)
+        self.assertEqual(self.ec2.params("servicequotas:GetServiceQuota"),
+                         [{"ServiceCode": "ec2", "QuotaCode": "L-34B43A08"}])
+        with self.assertRaises(aws.AwsError) as caught:
+            quotas.get_service_quota("ec2", "L-0000")
+        self.assertEqual(caught.exception.code, "NoSuchResourceException")
+        for value in ("640", True, -1, None, float("nan")):
+            with self.subTest(value=value), self.assertRaises(aws.AwsError):
+                with mock.patch.object(quotas, "call", return_value={"Quota": {"Value": value}}):
+                    quotas.get_service_quota("ec2", "L-34B43A08")
+
+    def test_a_type_name_gives_its_vcpus_and_whether_the_standard_quotas_count_it(self):
+        sizes = {"m8a.xlarge": 4, "m7i.2xlarge": 8, "m8g.4xlarge": 16, "c6a.large": 2, "t3.small": 2, "m8g.medium": 1,
+                 "t3.medium": 2, "m7i.metal-24xl": 96, "c5.metal": None, "nonsense": None, None: None}
+        self.assertEqual({kind: aws.instance_vcpus(kind) for kind in sizes}, sizes)
+        counted = {"m8a.xlarge": True, "im4gn.large": True, "is4gen.large": True, "t3.small": True, "new9.large": True,
+                   None: True, "g5.xlarge": False, "gr6.4xlarge": False, "p5.48xlarge": False, "u-6tb1.metal": False,
+                   "x2idn.16xlarge": False, "hpc7a.12xlarge": False, "mac2.metal": False, "trn1.2xlarge": False}
+        self.assertEqual({kind: aws.standard_family(kind) for kind in counted}, counted)
 
     def test_ssm_get_parameter_reads_the_value_and_names_aws_errors(self):
         ssm = aws.Ssm("us-east-1", aws.EnvCredentials(fake_ec2.ENV), endpoint=self.ec2.url, now=lambda: self.now,

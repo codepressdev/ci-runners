@@ -42,6 +42,14 @@ GitHub lists as busy, is running a job: it is adopted (counter `adopted`, log ec
 reaped exit_grace_s after its job ends, or once GitHub has listed its runner idle for hello_timeout_s. The rest
 (booting, or never configured) are strays and are terminated.
 
+The shared vCPU pool (the `vcpu_pool` setting, null by default: off; vcpu_pool.py keeps its numbers). Every class draws
+on the account's own spot and on-demand Standard vCPU quotas instead of a max_instances of its own, which becomes an
+optional cap. plan_pool() then gives room to the oldest waiting job first, whatever its class: on spot while that has
+room, else on-demand, less the reserve. A job that fits neither waits, and the markets it could use are held for it
+(`held`), so that younger, smaller jobs cannot keep it waiting. AWS refusing a launch for its quota is no failure: the
+job waits, and the market is not asked again until usage has been read. The sweep lists the whole account, not only this
+deployment, because the quotas count it.
+
 The stall check (stalled(), stall_after_s, 300 by default, 0: off). A class that for stall_after_s has had demand
 the scheduler asked plan() for, room under max_instances, no launch backoff and no launch attempt is stalled: the
 scheduler logs the snapshot (scheduler_stall), answers /health 503 and exits so that systemd restarts it with fresh
@@ -64,12 +72,14 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import threading
 
 import capacity
-from ec2_spot import aws
+from ec2_spot import aws, vcpu_pool
+from ec2_spot.vcpu_pool import ON_DEMAND, SPOT
 
 TAG = "ci-runners:"
 TAG_DEPLOYMENT = TAG + "deployment"  # every instance this provider launches; the reaper's scope
@@ -81,7 +91,6 @@ TAG_CONFIGURED = TAG + "configured"  # set (to the epoch second) once the instan
 TAG_INTERRUPTED = TAG + "interrupted"  # set once the instance posted a spot interruption notice
 TAG_NOTICE_JOB = TAG + "notice-job"  # the job a spot notice was handed to the scheduler for (late binding included)
 TAG_WARM = TAG + "warm"  # "true" on a warm pool instance, launched for no job (a class's min_idle)
-SPOT, ON_DEMAND = "spot", "on-demand"
 # CreateFleet error codes that mean "no capacity in this pool", which falls back to on-demand.
 CAPACITY_ERRORS = frozenset({
     "InsufficientInstanceCapacity", "InsufficientCapacity", "InsufficientHostCapacity", "UnfulfillableCapacity",
@@ -120,6 +129,7 @@ DEFAULTS = {
     "aws_timeout_s": 30,
     "tags": {},
     "agent": {},
+    "vcpu_pool": None,
     "classes": {},
 }
 CLASS_DEFAULTS = {
@@ -164,6 +174,36 @@ class SettingsError(ValueError):
         self.code = code
 
 
+def parse_pool(raw):
+    """The `vcpu_pool` setting with its defaults filled in, checked. None: no pool."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SettingsError("ec2_invalid_setting", "vcpu_pool must be an object or null")
+    unknown = sorted(set(raw) - set(vcpu_pool.DEFAULTS))
+    if unknown:
+        raise SettingsError("ec2_unknown_setting", f"vcpu_pool: unknown settings {unknown}")
+    parsed = {**vcpu_pool.DEFAULTS, **raw}
+    reserve, refresh = parsed["on_demand_reserve_vcpus"], parsed["quota_refresh_s"]
+    if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0:
+        raise SettingsError("ec2_invalid_setting", "vcpu_pool.on_demand_reserve_vcpus must be an integer >= 0")
+    if isinstance(refresh, bool) or not isinstance(refresh, (int, float)) or refresh <= 0:
+        raise SettingsError("ec2_invalid_setting", "vcpu_pool.quota_refresh_s must be a number > 0")
+    for key in ("spot_quota_code", "on_demand_quota_code"):
+        if not isinstance(parsed[key], str) or not parsed[key]:
+            raise SettingsError("ec2_invalid_setting", f"vcpu_pool.{key} must be a quota code")
+    if parsed["endpoint_url"] is not None and not isinstance(parsed["endpoint_url"], str):
+        raise SettingsError("ec2_invalid_setting", "vcpu_pool.endpoint_url must be a URL or null")
+    return parsed
+
+
+def class_vcpus(entry):
+    """The vCPUs one instance of a class may take: its largest instance type's, else its `vcpus`. A type whose name
+    does not say counts for the class's `vcpus`, or vcpu_pool.UNKNOWN_VCPUS."""
+    unknown = entry["vcpus"] or vcpu_pool.UNKNOWN_VCPUS
+    return max((aws.instance_vcpus(kind) or unknown for kind in entry["instance_types"]), default=unknown)
+
+
 def launch_window_s(settings):
     """Twice the longest one CreateFleet can take with its retries: a per-launch template version younger than
     this may still be in use, so the sweep must not delete it (the factor covers clock skew with EC2)."""
@@ -203,6 +243,7 @@ def parse_settings(raw, class_names):
             raise SettingsError("ec2_invalid_setting", f"{key} must be an object")
     if settings["arch"] is not None and settings["arch"] not in aws.ARCHES:
         raise SettingsError("ec2_invalid_setting", f"arch must be one of {list(aws.ARCHES)} or null")
+    settings["vcpu_pool"] = parse_pool(settings["vcpu_pool"])
     classes = settings["classes"]
     if not isinstance(classes, dict):
         raise SettingsError("ec2_invalid_setting", "classes must be an object")
@@ -217,7 +258,8 @@ def parse_settings(raw, class_names):
         unknown = sorted(set(entry) - set(CLASS_DEFAULTS))
         if unknown:
             raise SettingsError("ec2_unknown_setting", f"classes.{name}: unknown settings {unknown}")
-        entry = {**copy.deepcopy(CLASS_DEFAULTS), **entry}
+        uncapped = settings["vcpu_pool"] is not None and "max_instances" not in entry  # None: the pool alone limits it
+        entry = {**copy.deepcopy(CLASS_DEFAULTS), **entry, **({"max_instances": None} if uncapped else {})}
         own_image = entry["image_id"] is not None
         for key in ("launch_template_id", "launch_template_version", "image_id"):
             if entry[key] is None:
@@ -228,14 +270,14 @@ def parse_settings(raw, class_names):
             raise SettingsError("ec2_missing_setting", f"classes.{name}: no launch_template_id")
         if not entry["subnets"]:
             raise SettingsError("ec2_missing_setting", f"classes.{name}: no subnets")
-        if not isinstance(entry["max_instances"], int) or isinstance(entry["max_instances"], bool) \
-                or entry["max_instances"] < 0:
+        if not uncapped and (not isinstance(entry["max_instances"], int) or isinstance(entry["max_instances"], bool)
+                             or entry["max_instances"] < 0):
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.max_instances must be an integer >= 0")
         if not entry["instance_types"] and not entry["vcpus"]:
             raise SettingsError("ec2_missing_setting", f"classes.{name}: name instance_types or vcpus (and memory_mib)")
         if not isinstance(entry["min_idle"], int) or isinstance(entry["min_idle"], bool) or entry["min_idle"] < 0:
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.min_idle must be an integer >= 0")
-        if entry["min_idle"] > entry["max_instances"]:
+        if not uncapped and entry["min_idle"] > entry["max_instances"]:
             raise SettingsError("ec2_invalid_setting", f"classes.{name}.min_idle ({entry['min_idle']}) must be at "
                                                        f"most its max_instances ({entry['max_instances']})")
         if (isinstance(entry["max_idle_s"], bool) or not isinstance(entry["max_idle_s"], (int, float))
@@ -247,6 +289,10 @@ def parse_settings(raw, class_names):
             raise SettingsError("ec2_invalid_setting", f"classes.{name}: type_order strict needs instance_types (an "
                                                        "order to follow), not vcpus and memory_mib")
         entry["arch"] = class_arch(name, entry, settings, own_image)
+        other = [kind for kind in entry["instance_types"] if not aws.standard_family(kind)]
+        if settings["vcpu_pool"] is not None and other:
+            raise SettingsError("ec2_pool_family", f"classes.{name}: vcpu_pool counts the Standard vCPU quotas, and "
+                                                   f"{other} have a quota of their own")
         parsed[name] = entry
     settings["classes"] = parsed
     return settings
@@ -386,24 +432,38 @@ class Ec2SpotFleet:
     confirm_recheck_s = CONFIRM_RECHECK_S  # a subclass may set its own schedule
     surplus_cap_per_job = SURPLUS_CAP_PER_JOB
 
-    def __init__(self, ctx, ec2=None, env=None):
+    def __init__(self, ctx, ec2=None, env=None, quotas=None):
         self.ctx = ctx
         self.clock = ctx.clock
         self.settings = parse_settings(ctx.settings, ctx.classes.of_provider(ctx.provider))
         self.ec2 = ec2 if ec2 is not None else self.make_client(os.environ if env is None else env)
+        # The shared vCPU pool, or None. held: what plan() last kept room for, {"key", "class", "job_id", "vcpus",
+        # "markets"}, or None. spot_dry: class -> no spot request before (spot had no capacity, on-demand no room).
+        self.pool = vcpu_pool.VcpuPool(self.settings["vcpu_pool"]) if self.settings["vcpu_pool"] is not None else None
+        self.quotas = quotas
+        if self.pool is not None and quotas is None:
+            self.quotas = self.make_quotas_client(os.environ if env is None else env)
+        self.vcpus = {name: class_vcpus(entry) for name, entry in self.settings["classes"].items()}
+        self.held = None
+        self.lost = {}  # token hash -> {"market", "vcpus", "at"}: launches that failed and may have run all the same
+        self.spot_dry = collections.defaultdict(float)
+        self.too_large = set()  # classes whose instances the limits can never fit, as last logged
         self.executor = concurrent.futures.ThreadPoolExecutor(8, thread_name_prefix="ec2")
         self.instances = {}  # instance id -> Instance this provider launched or restored
         self.strays = {}  # instance id -> Instance tagged for this deployment and unknown to it
-        self.pending = {}  # token hash -> {"class_", "job_id", "at"}: launches not answered yet
+        self.pending = {}  # token hash -> {"class_", "job_id", "at"}: launches not answered yet (with the pool on,
+        # also the "market" and "vcpus" each one claims)
         self.by_job = {}  # job id -> instance id of the one instance that serves it
         self.confirmed = set()  # job ids the GitHub API confirmed
         self.refused = {}  # job id -> when it may be confirmed again
         self.not_found = collections.Counter()  # job id -> GitHub reads in a row that found no such job
         self.surplus_by_job = collections.Counter()  # job id -> surplus launches while it is queued
+        self.confirming_held = set()  # job ids read back because the pool holds room for them (confirm_held)
         self.confirming = set()  # job ids read back from GitHub for a warm instance (start_confirm), not answered yet
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
         self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
         self.full_at = {}  # class -> when plan() last held a launch back only because a limit was reached (full_age_s)
+        self.full_by_pool = {}  # class -> whether that limit was the shared pool's, not its own max_instances
         self.counters = collections.Counter()
         self.tasks = set()
         self.next_sweep = 0.0
@@ -423,16 +483,23 @@ class Ec2SpotFleet:
         # launch or a refusal answered) or hand-over. quiet_since: class -> since when it has had demand, room, no
         # backoff and no attempt.
         self.wanted = {}
+        self.oldest = {}  # class -> since when it waits, as the last plan() was told
         self.last_attempt = {}
         self.quiet_since = {}
         self.class_errors = {}  # class -> {"code", "detail", "at"}: its last failed launch, capacity miss or confirm
         self.started_at = self.clock()
 
     def make_client(self, env):
+        return self.aws_client(aws.Ec2, env, self.settings["endpoint_url"])
+
+    def make_quotas_client(self, env):
+        return self.aws_client(aws.ServiceQuotas, env, self.settings["vcpu_pool"]["endpoint_url"])
+
+    def aws_client(self, client, env, endpoint):
         s = self.settings
         credentials = aws.EnvCredentials(env) if s["credentials"] == "env" else aws.ImdsCredentials()
-        return aws.Ec2(s["region"], credentials, endpoint=s["endpoint_url"], attempts=s["aws_attempts"],
-                       retry_s=s["aws_retry_s"], timeout=s["aws_timeout_s"])
+        return client(s["region"], credentials, endpoint=endpoint, attempts=s["aws_attempts"],
+                      retry_s=s["aws_retry_s"], timeout=s["aws_timeout_s"])
 
     # ------------------------------------------------------------ override hooks
 
@@ -636,6 +703,20 @@ class Ec2SpotFleet:
         return sum(1 for launch in self.pending.values()
                    if launch["class_"] == class_ and (warm is None or launch["warm"] == warm))
 
+    def cap_room(self, class_, inflight=True):
+        """Instances the class's own max_instances still allows, launches on the way counted (`inflight`); math.inf for
+        a class without one, which only the shared pool allows."""
+        most = self.settings["classes"][class_]["max_instances"]
+        if most is None:
+            return math.inf
+        return most - len(self.active(class_)) - (self.inflight(class_) if inflight else 0)
+
+    def note_full(self, class_, now, by_pool):
+        """Demand for the class that would launch now if there were room waits only because a limit was reached: the
+        shared pool's, or its max_instances."""
+        if self.live(class_):
+            self.full_at[class_], self.full_by_pool[class_] = now, by_pool
+
     def idle(self, class_):
         """The class's warm instances that wait for a job: not handed, and no spot notice."""
         return [i for i in self.active(class_)
@@ -650,6 +731,7 @@ class Ec2SpotFleet:
 
     def tick(self, now):
         self.wanted = {}  # this pass's plan() says it again, if the scheduler still wants runners
+        waited, self.held = self.held is not None, None  # and this
         jobs = self.jobs()
         bound, named = self.bound(jobs), self.named(jobs)
         for instance in self.instances.values():
@@ -681,7 +763,15 @@ class Ec2SpotFleet:
         for job_id, until in list(self.refused.items()):
             if now >= until:
                 del self.refused[job_id]
-        if not self.sweeping and now >= self.next_sweep:
+        if self.pool is not None and self.pool.quota_due(now):
+            self.pool.reading_quota, self.pool.quota_tried_at = True, now
+            self.spawn(self.read_quotas())
+        for token_hash, claim in list(self.lost.items()):
+            if now >= claim["at"] + vcpu_pool.LOST_CLAIM_S:
+                del self.lost[token_hash]
+        if not self.sweeping and (now >= self.next_sweep or (self.pool is not None and self.pool.reread_due(
+                now, self.lost or (waited and any(
+                    i.gone for i in map(self.instances.get, self.pool.counted) if i is not None))))):
             self.sweeping = True
             self.spawn(self.sweep())
         if not self.template_sweeping and now >= self.next_template_sweep:
@@ -691,14 +781,30 @@ class Ec2SpotFleet:
 
     def top_up(self, now):
         """Launch warm instances (for no job) until each class with a min_idle has that many idle or on the way,
-        within max_instances and outside the class's launch backoff."""
+        within max_instances and outside the class's launch backoff. With the shared pool on, only with the vCPUs no
+        waiting job needs."""
+        rooms = None
+        if self.pool is not None and any(cls["min_idle"] for cls in self.settings["classes"].values()):
+            if not self.pool.ready:
+                return
+            waiting = [(self.job_order(job), job.kind, job) for job in self.unserved(
+                       [job for job in self.jobs() or () if job.status == "queued" and job.trusted
+                        and job.kind in self.settings["classes"]])]
+            rooms = self.pool_rooms(now)
+            _, held, _, _ = self.allot(waiting, rooms, now)
+            if held is not None:
+                return  # a job waits for room
         for class_, cls in self.settings["classes"].items():
             if cls["min_idle"] <= 0 or now < self.backoff_until[class_]:
                 continue
             short = cls["min_idle"] - len(self.idle(class_)) - self.inflight(class_, warm=True)
-            room = cls["max_instances"] - len(self.active(class_)) - self.inflight(class_)
-            for _ in range(min(short, room)):
-                self.start_launch(None, class_, warm=True)
+            for _ in range(min(short, self.cap_room(class_))):
+                market = None
+                if rooms is not None:
+                    market = self.take_room(None, class_, rooms, now)
+                    if market is None:
+                        break
+                self.start_launch(None, class_, warm=True, market=market)
 
     def late_bound(self, instance, job):
         """`instance`'s runner took `job` (its VM, or its runner's name, says so in the scheduler's view). When the
@@ -751,12 +857,14 @@ class Ec2SpotFleet:
         creates = []
         self.wanted = {class_: count for class_, count in wanted.items()
                        if class_ in self.settings["classes"] and count > 0}
+        self.oldest = oldest or {}
         jobs = self.jobs()
         self.release_moved(self.bound(jobs))
         queued = collections.defaultdict(list)
         for job in jobs or ():
             if job.status == "queued" and job.trusted and job.kind in self.settings["classes"]:
                 queued[job.kind].append(job)
+        needs = {}  # with the shared pool on: class -> launches it needs, for plan_pool
         for class_, count in wanted.items():
             if class_ not in self.settings["classes"] or count <= 0:
                 continue
@@ -768,22 +876,271 @@ class Ec2SpotFleet:
             remaining = count - min(count, len(ready))
             remaining -= self.hand_warm(class_, remaining, jobs, queued[class_], now, creates)
             need = remaining - self.inflight(class_)
-            room = self.settings["classes"][class_]["max_instances"] - len(self.active(class_)) - self.inflight(class_)
+            room = self.cap_room(class_)
             if need <= 0 or room <= 0 or now < self.backoff_until[class_]:
                 if need > 0 and room <= 0:
                     self.counters["at_max_instances"] += 1
-                    if self.live(class_):
-                        self.full_at[class_] = now
+                    # A job GitHub has not confirmed waits for that, not for room: only one that would launch counts.
+                    if jobs is None or self.launchable(queued[class_]):
+                        self.note_full(class_, now, by_pool=False)
+                continue
+            if self.pool is not None:
+                needs[class_] = need
                 continue
             if jobs is None:
                 for _ in range(min(need, room)):
                     self.start_launch(None, class_)
                 continue
-            candidates = [job for job in self.unserved(queued[class_])
-                          if job.id not in self.confirming and self.surplus_by_job[job.id] < self.surplus_cap_per_job]
-            for job in candidates[:min(need, room)]:
+            for job in self.launchable(queued[class_])[:min(need, room)]:
                 self.start_launch(job, class_)
+        if needs:
+            self.plan_pool(needs, queued, jobs, now)
         return creates
+
+    def launchable(self, queued):
+        """The unserved ones of `queued` that may have a launch now, oldest first."""
+        return [job for job in self.unserved(queued)
+                if job.id not in self.confirming and self.surplus_by_job[job.id] < self.surplus_cap_per_job]
+
+    # ------------------------------------------------------- the shared vCPU pool
+
+    @staticmethod
+    def job_order(job):
+        """The order jobs go in, across classes: oldest first. No job (a warm launch) is behind them all."""
+        return (math.inf, 0) if job is None else (job.queued_at or job.seen_at, job.id)
+
+    def instance_vcpus(self, instance):
+        return aws.instance_vcpus(instance.instance_type) or self.vcpus.get(instance.class_, vcpu_pool.UNKNOWN_VCPUS)
+
+    def pool_used(self, stuck_before=-math.inf):
+        """{market: vCPUs used or claimed}: what the last usage read counts in the whole account, this deployment's
+        instances that read says nothing about (launched since, or not read yet), and the launches not answered yet
+        (those started before `stuck_before` left out) or lost. An instance terminated since that read counts until the
+        next."""
+        used = {SPOT: 0, ON_DEMAND: 0}
+        for market, vcpus, _ in self.pool.counted.values():
+            used[market] += vcpus
+        read_at = math.inf if self.pool.read_at is None else self.pool.read_at
+        for instance in self.instances.values():
+            if (instance.id in self.pool.listed or (instance.gone and instance.gone_at < read_at)
+                    or not aws.standard_family(instance.instance_type)):
+                continue
+            # A restored instance whose tags are not read back yet may be in either market: it counts in both.
+            for market in [instance.market] if instance.market in used else list(used):
+                used[market] += self.instance_vcpus(instance)
+        for launch in self.pending.values():
+            if launch.get("vcpus") and launch["at"] >= stuck_before:
+                used[launch["market"]] += launch["vcpus"]
+        for claim in self.lost.values():
+            used[claim["market"]] += claim["vcpus"]
+        return used
+
+    def pool_rooms(self, now, stuck_before=-math.inf):
+        """{market: vCPUs free for launches now} (math.inf: no limit known)."""
+        used = self.pool_used(stuck_before)
+        return {market: state.room(used[market], now) for market, state in self.pool.markets.items()}
+
+    def pool_markets(self, market, class_, now):
+        """The markets a launch of `class_` that starts in `market` may use, in order."""
+        if market != SPOT or not self.settings["on_demand_fallback"]:
+            return [market]
+        return [ON_DEMAND] if now < self.spot_dry[class_] else [SPOT, ON_DEMAND]
+
+    def take_room(self, job, class_, rooms, now, held=()):
+        """The first market with room in `rooms` for a launch of `class_` for `job`, its vCPUs taken from `rooms`; None
+        when it fits none. `held`: markets kept for an older job."""
+        for market in self.pool_markets(self.market_for(job), class_, now):
+            if market not in held and rooms[market] >= self.vcpus[class_]:
+                rooms[market] -= self.vcpus[class_]
+                return market
+        return None
+
+    def allot(self, waiting, rooms, now, needs=None):
+        """Give `rooms` to the `waiting` launches [(order, class, job or None)] in order: ([(class, job, market)] that
+        fit, the hold or None, {classes that wait for room}, {classes too large for the limits}). The first that does
+        not fit holds the markets it could use against every later one. One that would not fit even with none of this
+        deployment's instances running holds nothing, and one larger than the limits themselves is not waiting for room
+        either.
+        `needs`: the most launches of each class (None: no such limit, nor max_instances)."""
+        left = None if needs is None else {class_: min(need, self.cap_room(class_)) for class_, need in needs.items()}
+        others = {market: self.pool.others(market) for market in self.pool.markets}
+        starts, held, full, too_large = [], None, set(), set()
+        for order, class_, job in sorted(waiting, key=lambda entry: entry[0]):
+            if left is not None:
+                if left[class_] <= 0:
+                    continue
+                left[class_] -= 1
+            size = self.vcpus[class_]
+            market = self.take_room(job, class_, rooms, now, held["markets"] if held else ())
+            if market is not None:
+                starts.append((class_, job, market))
+                continue
+            markets = self.pool_markets(self.market_for(job), class_, now)
+            if not any(self.pool.markets[market].attainable(0, now) >= size for market in markets):
+                too_large.add(class_)
+                continue
+            full.add(class_)
+            markets = {market for market in markets
+                       if self.pool.markets[market].attainable(others[market], now) >= size}
+            if not markets:
+                continue
+            if held is None:
+                held = {"key": order, "class": class_, "job": job, "vcpus": size, "markets": set()}
+            held["markets"] |= markets
+        return starts, held, full, too_large
+
+    def plan_pool(self, needs, queued, jobs, now):
+        """plan()'s launches with the shared pool on: `needs` {class: launches it needs}, oldest job first."""
+        if not self.pool.ready:
+            return  # a launcher that has just started: the first usage read is seconds away
+        waiting = []
+        for class_, need in needs.items():
+            if jobs is None:
+                at = self.oldest.get(class_, now)
+                waiting += [((at, index), class_, None) for index in range(need)]
+            else:
+                waiting += [(self.job_order(job), class_, job) for job in self.launchable(queued[class_])]
+        starts, self.held, full, too_large = self.allot(waiting, self.pool_rooms(now), now, needs)
+        for class_, job, market in starts:
+            self.start_launch(job, class_, market=market)
+        for class_ in full:
+            self.counters["pool_full"] += 1
+            self.note_full(class_, now, by_pool=True)
+        for class_ in too_large - self.too_large:
+            self.log("pool_too_small", kind=class_, vcpus=self.vcpus[class_], **self.pool_view(now))
+        self.too_large = too_large
+        if self.held is not None and self.held["job"] is not None and self.needs_confirm(self.held["job"]):
+            self.confirm_held(self.held["job"], self.held["class"])
+
+    def confirm_held(self, job, class_):
+        """Read the job room is held for back from GitHub, once, so that one that is not queued any more does not keep
+        the others waiting (confirm() holds a refused job back, and so ends its hold)."""
+        if job.id in self.confirming_held:
+            return
+        self.confirming_held.add(job.id)
+
+        async def run():
+            try:
+                await self.confirm(job, class_)
+            finally:
+                self.confirming_held.discard(job.id)
+
+        self.spawn(run())
+
+    def claim_fallback(self, claim, market, job):
+        """Move a launch's claim to `market` if its vCPUs fit there now and no older job's room is held there."""
+        if self.held is not None and market in self.held["markets"] and self.held["key"] < self.job_order(job):
+            return False
+        if self.pool_rooms(self.clock())[market] < claim["vcpus"]:
+            return False
+        claim["market"] = market
+        return True
+
+    def pool_headroom(self, kind, reserved=None):
+        """Starts of `kind` the pool has room for after the {class: count} `reserved` work, its warm instances
+        included. Vcpus held for a waiting job are no room, and reserved work that does not fit leaves none."""
+        now = self.clock()
+        rooms = {market: vcpu_pool.UNREAD_ROOM_VCPUS if room == math.inf else room
+                 for market, room in self.pool_rooms(now).items()}
+        for market in self.held["markets"] if self.held else ():
+            rooms[market] = 0
+        cap = self.cap_room(kind)
+
+        def warm(class_):
+            return len(self.idle(class_)) + self.inflight(class_, warm=True)
+
+        for class_, count in (reserved or {}).items():
+            if class_ not in self.vcpus:
+                continue
+            launches = min(max(0, count - warm(class_)), max(0, self.cap_room(class_)))
+            if class_ == kind:
+                cap -= launches
+            for _ in range(launches):
+                if self.take_room(None, class_, rooms, now) is None:
+                    rooms = dict.fromkeys(rooms, 0)
+                    break
+        starts = sum(rooms[market] // self.vcpus[kind]
+                     for market in self.pool_markets(self.market_for(None), kind, now))
+        return max(0, min(cap, starts)) + max(0, warm(kind) - (reserved or {}).get(kind, 0))
+
+    def pool_view(self, now):
+        """The pool in /status.json (`remote.vcpu_pool`): per market its limit, use, room and the quota read's age."""
+        used, view = self.pool_used(), {}
+        claimed = collections.Counter()
+        for launch in self.pending.values():
+            claimed[launch.get("market")] += launch.get("vcpus") or 0
+        for market, state in self.pool.markets.items():
+            room = state.room(used[market], now)
+            view[market] = {
+                "limit_vcpus": state.limit, "used_vcpus": used[market], "launching_vcpus": claimed[market],
+                "reserve_vcpus": state.reserve, "room_vcpus": None if room == math.inf else room,
+                "quota_read_age_s": None if state.read_at is None else round(now - state.read_at, 1),
+                "refused_age_s": None if state.refused_at is None else round(now - state.refused_at, 1)}
+        return {"markets": view,
+                "usage_read_age_s": None if self.pool.read_at is None else round(now - self.pool.read_at, 1),
+                "held_for": None if self.held is None else {
+                    "class": self.held["class"], "vcpus": self.held["vcpus"], "markets": sorted(self.held["markets"]),
+                    "job_id": None if self.held["job"] is None else self.held["job"].id}}
+
+    async def read_quotas(self):
+        """Read both markets' applied quotas. A failed read keeps the market's last good value."""
+        ok = True
+        try:
+            for market, code in self.pool.codes.items():
+                state = self.pool.markets[market]
+                try:
+                    limit = await self.blocking(self.quotas.get_service_quota, "ec2", code)
+                except Exception as error:  # noqa: BLE001 - any failure: the last value stands, or AWS's refusals
+                    ok = False
+                    self.note_error("quota", error)
+                    continue
+                if limit != state.limit:
+                    self.log("quota", market=market, limit_vcpus=limit, was=state.limit)
+                state.set_limit(limit, self.clock())
+        finally:
+            refresh = self.pool.settings["quota_refresh_s"]
+            self.pool.reading_quota = False
+            self.pool.next_quota = self.clock() + (refresh if ok else min(refresh, vcpu_pool.QUOTA_RETRY_S))
+
+    def quota_refused(self, class_, market, error, job):
+        """AWS refused a launch for the market's vCPU quota: full, not failed. The market is closed until usage is read
+        again, and the quota is read again soon in case it was lowered."""
+        now = self.clock()
+        self.pool.markets[market].refuse(now)
+        self.pool.quota_soon(now)
+        self.counters[f"quota_refused_{market}"] += 1
+        self.note_attempt(class_, "quota_refused")
+        self.log("quota_refused", kind=class_, market=market, code=error.code, job=self.job_key(job))
+
+    async def send_in_pool(self, requests, user_data, class_, token_hash, warm, misses, job):
+        """send_launch() with the shared pool on: one market's requests at a time, on-demand only once its vCPUs are
+        claimed. Raises vcpu_pool.QuotaRefused when the launch waits because the last market it could use is full."""
+        claim, tokens = self.pending[token_hash], self.client_tokens(requests, token_hash)
+        spot_missed = False
+        markets = list(dict.fromkeys(market for market, _ in requests))
+        for market in markets:
+            refused = None
+            if market != claim["market"] and not self.claim_fallback(claim, market, job):
+                refused = vcpu_pool.QuotaRefused("no_room")
+            else:
+                part = [index for index, (each, _) in enumerate(requests) if each == market]
+                missed = []
+                try:
+                    result = await self.blocking(self.send_launch, [requests[i] for i in part], user_data, class_,
+                                                 token_hash, warm, missed, [tokens[i] for i in part])
+                    if result is not None:
+                        return result
+                    spot_missed = spot_missed or market == SPOT
+                except vcpu_pool.QuotaRefused as error:
+                    refused = error
+                    self.quota_refused(class_, market, error, job)
+                finally:
+                    misses.extend(part[index] for index in missed)
+            if refused is not None and market == markets[-1]:
+                if spot_missed:  # do not ask every spot type again on each pass while on-demand is full
+                    self.spot_dry[class_] = self.clock() + self.settings["launch_backoff_s"]
+                raise refused
+        return None
 
     def hand(self, instance, creates, job=None):
         instance.handed, instance.handed_at = True, self.clock()
@@ -806,7 +1163,9 @@ class Ec2SpotFleet:
         would; a job not confirmed yet is read back first (start_confirm), and keeps a warm instance meanwhile. With
         no job view (jobs is None) they go to the demand as it is. A job only takes a warm instance launched in the
         market market_for(job) picks: a reclaim retry (on-demand by default) is skipped, stays unserved and gets
-        plan()'s launch in its own market. How many slots that covers."""
+        plan()'s launch in its own market. With the shared pool on, warm instances launch on-demand while spot is full,
+        so a job that may fall back to on-demand takes one there too, after the spot ones. How many slots that
+        covers."""
         warm = sorted(self.idle(class_), key=lambda i: (i.hello_at is None, i.launched_at))
         if not warm or wanted <= 0:
             return 0
@@ -821,6 +1180,8 @@ class Ec2SpotFleet:
                 break
             market = self.market_for(job)
             matching = [i for i in warm if i.market == market]
+            if self.pool is not None and market == SPOT and self.settings["on_demand_fallback"]:
+                matching += [i for i in warm if i.market == ON_DEMAND]
             if not matching:
                 continue
             if self.needs_confirm(job):
@@ -853,24 +1214,38 @@ class Ec2SpotFleet:
 
     def live(self, kind):
         return (kind in self.settings["classes"] and self.healthy(self.clock())[0]
-                and self.clock() >= self.backoff_until[kind] and self.settings["classes"][kind]["max_instances"] > 0)
+                and self.clock() >= self.backoff_until[kind] and self.settings["classes"][kind]["max_instances"] != 0)
 
     def headroom(self, kind, tools=False):
         """Starts the class can make now: room for launches, plus its warm instances, idle or on the way, which
         wait for a job rather than serve one."""
         if not self.live(kind) or (tools and not self.settings["classes"][kind]["tools"]):
             return 0
-        return max(0, self.settings["classes"][kind]["max_instances"] - len(self.active(kind)) - self.inflight(kind)
-                   + len(self.idle(kind)) + self.inflight(kind, warm=True))
+        if self.pool is not None:
+            return self.pool_headroom(kind)
+        return max(0, self.cap_room(kind) + len(self.idle(kind)) + self.inflight(kind, warm=True))
 
     def full_age_s(self, kind):
-        """Seconds since demand for the class last had to wait only because a limit was reached (max_instances); None:
-        never. Unlike a headroom of 0, a launch backoff, an unhealthy fleet or a class with no demand is not full."""
+        """Seconds since demand for the class last had to wait only because a limit was reached (max_instances, or the
+        shared pool's vCPUs); None: never. Unlike a headroom of 0, a launch backoff, an unhealthy fleet or a class with
+        no demand is not full."""
         at = self.full_at.get(kind)
         return None if at is None else round(max(0.0, self.clock() - at), 1)
 
+    def shared_limit(self, kind):
+        """The classes that share the limit the class was last full by: every one of them with the pool on, so that a
+        job any of them bound shows the fleet works. None: the limit was its own max_instances, or it never was full."""
+        return sorted(self.settings["classes"]) if self.full_by_pool.get(kind) else None
+
     def remaining_headroom(self, kind, reserved, oldest):
+        if self.pool is not None:
+            return self.pool_headroom(kind, reserved) if self.live(kind) else 0
         return max(0, self.headroom(kind) - sum(reserved.values()))
+
+    @property
+    def shared_room(self):
+        """Whether the classes draw on one room (providers.py): they do with the shared pool on."""
+        return self.pool is not None
 
     def restore(self, vm):
         """A VM row the scheduler saved before it restarted: the instance is re-adopted, its tags read back by
@@ -919,6 +1294,7 @@ class Ec2SpotFleet:
             "jobs_rechecking": len(self.not_found), "jobs_with_surplus": len(self.surplus_by_job),
             "last_sweep_age_s": None if self.last_sweep_ok is None else round(now - self.last_sweep_ok, 1),
             "last_error": self.last_error, "counters": dict(self.counters),
+            **({"vcpu_pool": self.pool_view(now)} if self.pool is not None else {}),
         }
 
     def stalled(self, now):
@@ -926,12 +1302,12 @@ class Ec2SpotFleet:
         None, or the state snapshot it logs as `scheduler_stall` before it restarts. A class is stalled once, for
         stall_after_s, it has had demand (the scheduler asked plan() for runners of it), room (max_instances above
         its live instances; launches on the way are not subtracted, so a launch that never answers cannot hide a
-        stall), no launch backoff, and no launch attempt (note_attempt). stall_after_s 0 turns the check off."""
+        stall), no launch backoff, and no launch attempt (note_attempt). stall_after_s 0 turns the check off. With the
+        shared pool on, room is what the pool would give the class's own waiting jobs (stall_rooms)."""
         after = self.settings["stall_after_s"]
-        stalled = []
-        for class_, cls in self.settings["classes"].items():
-            room = cls["max_instances"] - len(self.active(class_))
-            if after <= 0 or self.wanted.get(class_, 0) <= 0 or room <= 0 or now < self.backoff_until[class_]:
+        stalled, rooms = [], self.stall_rooms(now)
+        for class_ in self.settings["classes"]:
+            if after <= 0 or self.wanted.get(class_, 0) <= 0 or rooms[class_] <= 0 or now < self.backoff_until[class_]:
                 self.quiet_since.pop(class_, None)
                 continue
             if now - self.quiet_since.setdefault(class_, now) >= after:
@@ -940,16 +1316,44 @@ class Ec2SpotFleet:
             return None
         return {"stalled_classes": stalled, "stall_after_s": after, **self.stall_snapshot(now)}
 
+    def stall_rooms(self, now):
+        """{class: launches it has room for}, for the stall check. Without the pool, max_instances less its live
+        instances. With it, the launches allot() would start for its waiting jobs now, so a job that rightly waits,
+        whoever holds the room it needs, is no stall. A launch on the way takes its vCPUs, and its job is not waiting,
+        until it is stall_after_s old: then it is stuck, and its job waits as if it had none. A job being read back from
+        GitHub for a warm instance needs no vCPUs, so it counts however full the pool is: the read was an attempt, so
+        only one that never answers can become a stall."""
+        rooms = {class_: self.cap_room(class_, inflight=False) for class_ in self.settings["classes"]}
+        if self.pool is None:
+            return rooms
+        recent = now - self.settings["stall_after_s"] + 1
+        launching = {launch["job_id"] for launch in self.pending.values() if launch["at"] >= recent}
+        jobs, waiting = self.jobs(), []
+        reading = collections.Counter(job.kind for job in jobs or () if job.id in self.confirming)
+        needs = {class_: min(count - reading[class_], rooms[class_]) for class_, count in self.wanted.items()
+                 if count > reading[class_] and rooms[class_] > 0 and now >= self.backoff_until[class_]}
+        for class_, need in needs.items():
+            if jobs is None:
+                waiting += [((self.oldest.get(class_, now), index), class_, None) for index in range(need)]
+                continue
+            waiting += sorted((self.job_order(job), class_, job) for job in jobs
+                              if job.kind == class_ and job.status == "queued" and job.trusted
+                              and job.id not in launching and job.id not in self.refused
+                              and job.id not in self.confirming
+                              and self.serving(job.id) is None)[:need]
+        starts, _, _, _ = self.allot(waiting, self.pool_rooms(now, stuck_before=recent), now)
+        return {class_: reading[class_] + sum(1 for started, _, _ in starts if started == class_) for class_ in rooms}
+
     def stall_snapshot(self, now, limit=50):
         """What the scheduler_stall line carries, so a stall can be diagnosed from the journal alone: per class
         its demand, live instances, room, backoff, last attempt and last error; the pending-launch bookkeeping (the
         `limit` oldest launches not answered yet); the fleet's tasks and worker queue; the last AWS and GitHub
         errors. No token or token hash."""
-        classes = {}
+        classes, rooms = {}, self.stall_rooms(now)
         for class_, cls in self.settings["classes"].items():
             live = len(self.active(class_))
             classes[class_] = {
-                "demand": self.wanted.get(class_, 0), "live": live, "room": cls["max_instances"] - live,
+                "demand": self.wanted.get(class_, 0), "live": live, "room": rooms[class_],
                 "max_instances": cls["max_instances"], "launching": self.inflight(class_),
                 "idle_warm": len(self.idle(class_)),
                 "backoff_until": self.backoff_until[class_] or None,
@@ -973,6 +1377,7 @@ class Ec2SpotFleet:
             "healthy": self.healthy(now)[0],
             "last_aws_error": self.last_error, "last_github_error": self.last_github_error,
             "counters": dict(self.counters),
+            **({"vcpu_pool": self.pool_view(now)} if self.pool is not None else {}),
         }
 
     def routes(self):
@@ -981,12 +1386,14 @@ class Ec2SpotFleet:
 
     # ------------------------------------------------------------------ launch
 
-    def start_launch(self, job, class_, warm=False):
-        """Launch one instance for `job` (None: for the demand), or a warm one for no job (`warm`)."""
+    def start_launch(self, job, class_, warm=False, market=None):
+        """Launch one instance for `job` (None: for the demand), or a warm one for no job (`warm`). With the shared pool
+        on, `market` is where plan_pool or top_up found room: the launch claims its vCPUs there from now on."""
         token = secrets.token_urlsafe(32)
         token_hash = digest(token)
         self.pending[token_hash] = {"class_": class_, "job_id": None if job is None else job.id, "at": self.clock(),
-                                    "warm": warm}
+                                    "warm": warm,
+                                    **({"market": market, "vcpus": self.vcpus[class_]} if market else {})}
         self.note_attempt(class_, "launch_started")
         self.spawn(self.launch(job, class_, token, token_hash, warm=warm))
 
@@ -1043,7 +1450,7 @@ class Ec2SpotFleet:
         try:
             if not await self.confirm(job, class_):
                 return
-            market = self.market_for(job)
+            market = self.market_for(job) if self.pool is None else self.pending[token_hash]["market"]
             markets = [market] + ([ON_DEMAND] if market == SPOT and self.settings["on_demand_fallback"] else [])
             groups, requests = [], []
             for each in markets:
@@ -1054,8 +1461,18 @@ class Ec2SpotFleet:
             user_data = base64.b64encode(self.user_data(token, class_).encode()).decode()
             misses = []  # indexes into requests that answered only capacity errors, filled on the worker thread
             try:
-                result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash, warm, misses)
+                if self.pool is None:
+                    result = await self.blocking(self.send_launch, requests, user_data, class_, token_hash, warm,
+                                                 misses)
+                else:
+                    result = await self.send_in_pool(requests, user_data, class_, token_hash, warm, misses, job)
+            except vcpu_pool.QuotaRefused:
+                return  # the job waits for room: no backoff, no failure
             except aws.AwsError as error:
+                claim = self.pending[token_hash]
+                if claim.get("vcpus") and error.may_have_run:
+                    # EC2 may have launched it all the same: its vCPUs stay claimed until a listing would show it.
+                    self.lost[token_hash] = {"market": claim["market"], "vcpus": claim["vcpus"], "at": self.clock()}
                 self.launch_failed(class_, error)
                 return
             finally:
@@ -1102,20 +1519,31 @@ class Ec2SpotFleet:
             tokens.append(f"{token_hash[:48]}-{suffix}")
         return tokens
 
-    def send_launch(self, requests, user_data, class_, token_hash, warm=False, misses=None):
+    def send_launch(self, requests, user_data, class_, token_hash, warm=False, misses=None, tokens=None):
         """On the worker thread: each (market, request) in turn until one gives an instance. (instance id,
         market, instance type), or None when every request answered only capacity errors. Any other error raises
         at once, and no later request is sent. `misses`, a list, gets the index of each request that answered only
-        capacity errors."""
-        tokens = self.client_tokens(requests, token_hash)
+        capacity errors. With the shared pool on, a refusal for the vCPU quota raises vcpu_pool.QuotaRefused at once:
+        every type draws on the same quota, so no other one is asked for."""
+        tokens = tokens or self.client_tokens(requests, token_hash)
         for index, ((market, request), client_token) in enumerate(zip(requests, tokens, strict=True)):
-            result = self.create_fleet(request, user_data, class_, market, token_hash, warm, client_token=client_token)
+            try:
+                result = self.create_fleet(request, user_data, class_, market, token_hash, warm,
+                                           client_token=client_token)
+            except aws.AwsError as error:
+                if self.pool is not None and error.code in vcpu_pool.QUOTA_ERRORS:
+                    raise vcpu_pool.QuotaRefused(error.code) from None
+                raise
             if result["instances"]:
                 first, *extra = result["instances"]
                 if extra:  # one instance was asked for; never keep more
                     self.ec2.terminate_instances([item["id"] for item in extra])
                 return first["id"], market, first.get("type")
             codes = {error["code"] for error in result["errors"]}
+            if self.pool is not None and codes & vcpu_pool.QUOTA_ERRORS:
+                if codes <= CAPACITY_ERRORS | vcpu_pool.QUOTA_ERRORS:
+                    raise vcpu_pool.QuotaRefused(sorted(codes & vcpu_pool.QUOTA_ERRORS)[0])
+                codes -= CAPACITY_ERRORS | vcpu_pool.QUOTA_ERRORS  # name what failed
             if not codes or not codes <= CAPACITY_ERRORS:
                 raise aws.AwsError(sorted(codes)[0] if codes else "no_instance",
                                    "; ".join(error["message"] for error in result["errors"])[:300], 200)
@@ -1127,8 +1555,12 @@ class Ec2SpotFleet:
         template = request["template"]
         data = {**request.get("template_data", {}), "UserData": user_data}
         self.used_templates.add(template["LaunchTemplateId"])
-        version = self.ec2.create_launch_template_version(template["LaunchTemplateId"], template.get("SourceVersion"),
-                                                          data, self.version_description())
+        try:
+            version = self.ec2.create_launch_template_version(
+                template["LaunchTemplateId"], template.get("SourceVersion"), data, self.version_description())
+        except aws.AwsError as error:
+            error.may_have_run = False  # no launch was asked for yet
+            raise
         try:
             fleet = copy.deepcopy(request["fleet"])
             # A retried CreateFleet (a lost answer) must not launch a second instance.
@@ -1232,22 +1664,29 @@ class Ec2SpotFleet:
 
     async def sweep(self):
         """Read every instance tagged for this deployment: fill in restored instances, notice instances that are
-        gone, and take strays in for the reaper. One at a time, every sweep_s."""
+        gone, and take strays in for the reaper. One at a time, every sweep_s. With the shared pool on, the same call
+        lists the whole account, for its usage; everything but that count sees only this deployment's instances."""
         started = self.clock()
+        if self.pool is not None:
+            self.pool.tried_at = started
         try:
             described = await self.blocking(self.ec2.describe_instances, {
-                f"tag:{TAG_DEPLOYMENT}": [self.settings["deployment"]],
+                **({f"tag:{TAG_DEPLOYMENT}": [self.settings["deployment"]]} if self.pool is None else {}),
                 "instance-state-name": [*LIVE_STATES, "shutting-down", "stopping", "stopped"],
             })
         except Exception as error:  # noqa: BLE001 - any failure: health says so; the next sweep tries again
             self.last_sweep_error = (getattr(error, "code", type(error).__name__), self.clock())
             self.note_error("sweep", error)
+            if self.pool is not None:
+                self.pool.read_failed = True
             return
         finally:
             self.sweeping = False
             self.next_sweep = self.clock() + self.settings["sweep_s"]
         self.last_sweep_ok = started
         pending = set(self.pending)
+        if self.pool is not None:
+            described = self.note_usage(described, started, pending)
         # GitHub's runner listing is read only when it can change a decision: an unknown live instance with no
         # configured tag (adopted if its runner is busy), or an adopted instance (reaped once its runner is idle).
         runners, self.runner_list_failed = None, False
@@ -1294,6 +1733,23 @@ class Ec2SpotFleet:
             if (instance.id not in seen and not instance.gone and not instance.terminating
                     and instance.launched_at < started - self.settings["describe_grace_s"]):
                 self.gone(instance, "instance_missing")
+
+    def note_usage(self, described, started, pending):
+        """Count a listing of the whole account for the shared pool. This deployment's instances in it. One whose
+        launch is not answered yet is left out: the launch's own claim counts it. The claim of a launch whose answer was
+        lost ends once the listing shows its instance, or is late enough that it would (describe_grace_s: EC2's
+        listings lag)."""
+        ours = [item for item in described if item["tags"].get(TAG_DEPLOYMENT) == self.settings["deployment"]]
+        ids = {item["id"] for item in ours}
+        self.pool.note_usage([(item, item["id"] in ids) for item in described
+                              if item["id"] not in ids or item["tags"].get(TAG_TOKEN) not in pending], started)
+        shown = {item["tags"].get(TAG_TOKEN) for item in ours}
+        self.lost = {token: claim for token, claim in self.lost.items()
+                     if token not in shown and started < claim["at"] + self.settings["describe_grace_s"]}
+        used, now = self.pool_used(), self.clock()
+        for market, state in self.pool.markets.items():
+            state.usage_read(started, used[market], now)
+        return ours
 
     def sync(self, instance, item):
         """A restored instance's state, read back from its tags."""

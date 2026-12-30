@@ -157,7 +157,9 @@ last waited only because a limit was reached. Which limit is the plugin's busine
 a backoff and in an unhealthy fleet too. A job over `queued_unserved_s` is capacity (`class_full`) while the class was
 full within `capacity_restore_s` (one machine leaving, or the last job's machine booting, is no gap), is `live` (no
 launch backoff, a healthy fleet), is not held for failures, and bound a job in the last `never_online_window_s`:
-machines that fill the limit and take no job are a broken fleet, not a full one. A slow_start p95 is capacity only when
+machines that fill the limit and take no job are a broken fleet, not a full one. When the status names the classes that
+share that limit (`shared_limit`), a job any of them bound is that evidence, because the others may hold all the room for
+longer than the window. A slow_start p95 is capacity only when
 every class with slow starts (p90 over `latency_p95_max_s` in `latency_windows_by_class`, at least `latency_min_slow`
 starts) is live, is not held for failures and was full within `latency_window_s` plus p95: another class's slowness is
 still health. It need not have bound a job lately, because its slow starts stay in the window after its queue has
@@ -789,6 +791,14 @@ def full_ages(cfg, status, held):
             if row.get("live") is True and kind not in held and is_number(row["full_age_s"])}
 
 
+def bound_under_limit(status, health_window, kind):
+    """Whether the fleet still gives jobs to runners under the limit `kind` is full by: a job of the class was bound in
+    the last `never_online_window_s`, or one of a class the status says shares that limit (`shared_limit`)."""
+    shared = status["remote"]["classes"][kind].get("shared_limit")
+    kinds = {kind, *(each for each in shared if isinstance(each, str))} if isinstance(shared, list) else {kind}
+    return any(health_window[each]["job_bound"] > 0 for each in kinds if each in health_window)
+
+
 def slow_from_full(cfg, status, ages, within_s):
     """Whether classes full within `within_s` (`ages`: full_ages) are all there is to a slow p95: some class started
     slowly, and every class that did is one of them."""
@@ -867,7 +877,7 @@ def judge(cfg, status, capacity=None, full=(), last_full_at=None, released_at=No
                         reason += f":{resource}"
                     blocked[kind] = reason
                 elif (ages is not None and ages.get(kind, math.inf) <= cfg.capacity_restore_s
-                        and health_window is not None and health_window[kind]["job_bound"] > 0):
+                        and health_window is not None and bound_under_limit(status, health_window, kind)):
                     blocked[kind] = f"{reason}:class_full"
                 elif (why := unserved_explained(cfg, status, kind, age, view)) is not None:
                     paced[kind] = f"{reason}:{why}"

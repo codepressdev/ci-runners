@@ -1476,6 +1476,9 @@
         "starts_allowed": {
           "type": "boolean"
         },
+        "vcpu_pool": {
+          "$ref": "#/$defs/vcpu_pool"
+        },
         "classes": {
           "type": "object",
           "additionalProperties": {
@@ -1491,7 +1494,14 @@
               "full_age_s": {
                 "type": ["number", "null"],
                 "minimum": 0,
-                "description": "seconds since the class was last full: demand for it had to wait only because a limit was reached (ec2_spot: max_instances); null: never. headroom is 0 then, but also during a backoff or while the fleet is unhealthy, which this does not count. Absent from a scheduler before it, or a plugin that does not say"
+                "description": "seconds since the class was last full: demand for it had to wait only because a limit was reached (ec2_spot: max_instances, or the shared pool's vCPUs); null: never. headroom is 0 then, but also during a backoff or while the fleet is unhealthy, which this does not count. Absent from a scheduler before it, or a plugin that does not say"
+              },
+              "shared_limit": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "the classes, this one included, that share the limit the class was last full by (ec2_spot with vcpu_pool: every class of the provider). The route guard takes a job any of them bound as the sign that a full class's fleet works. Absent when that limit is the class's own, or it never was full"
               },
               "untrusted_queued": {
                 "type": "integer",
@@ -1519,6 +1529,90 @@
         }
       },
       "required": ["fork_pr_workflows", "starts_allowed", "classes"]
+    },
+    "vcpu_pool": {
+      "type": "object",
+      "description": "ec2_spot's shared vCPU pool, only with its vcpu_pool setting",
+      "properties": {
+        "markets": {
+          "type": "object",
+          "description": "spot and on-demand",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "limit_vcpus": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "the account's applied Standard vCPU quota in the Region; null: never read, so AWS's refusals are the only limit"
+              },
+              "used_vcpus": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "vCPUs of every Standard instance in the account and Region, whoever launched it, and of the launches AWS has not answered yet"
+              },
+              "launching_vcpus": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "the part of used_vcpus that is launches not answered yet"
+              },
+              "reserve_vcpus": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "vCPUs of the limit the launcher never uses"
+              },
+              "room_vcpus": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "vCPUs free for launches now, the reserve left out; 0 while AWS's last refusal stands; null: no limit known"
+              },
+              "quota_read_age_s": {
+                "type": ["number", "null"],
+                "description": "seconds since the quota was last read (a failed read does not count); null: never"
+              },
+              "refused_age_s": {
+                "type": ["number", "null"],
+                "description": "seconds since AWS last refused a launch for this quota; null: never"
+              }
+            },
+            "required": [
+              "limit_vcpus",
+              "used_vcpus",
+              "launching_vcpus",
+              "reserve_vcpus",
+              "room_vcpus",
+              "quota_read_age_s",
+              "refused_age_s"
+            ]
+          }
+        },
+        "usage_read_age_s": {
+          "type": ["number", "null"],
+          "description": "seconds since the account's instances were last listed; null: never"
+        },
+        "held_for": {
+          "type": ["object", "null"],
+          "description": "the oldest waiting job, which freed vCPUs are held for; null: none waits for room",
+          "properties": {
+            "class": {
+              "type": "string"
+            },
+            "vcpus": {
+              "type": "integer"
+            },
+            "markets": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "job_id": {
+              "type": ["integer", "null"]
+            }
+          },
+          "required": ["class", "vcpus", "markets", "job_id"]
+        }
+      },
+      "required": ["markets", "usage_read_age_s", "held_for"]
     },
     "repository": {
       "type": "object",

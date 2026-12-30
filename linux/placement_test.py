@@ -1049,6 +1049,23 @@ class SpillTests(unittest.TestCase):
         self.assertNotIn("spills", other)
         self.assertEqual(router.promised("other-pool"), 0)
 
+    def test_targets_that_share_one_room_do_not_each_get_all_of_it_in_one_answer(self):
+        spills, sizes = {"tiny": "edge-4", "huge": "edge-16"}, {"edge-4": 4, "edge-16": 16}
+
+        def room(target, taken):
+            return max(0, 48 - sum(sizes[kind] * count for kind, count in taken.items())) // sizes[target]
+
+        for tiny, huge, shared, admitted in ((8, 2, True, {"tiny"}), (8, 1, True, {"tiny", "huge"}),
+                                             (8, 2, False, {"tiny", "huge"})):
+            with self.subTest(tiny=tiny, huge=huge, shared=shared):
+                router = PlacementRouter(now=self.clock, classes=("tiny", "huge", "edge-4", "edge-16"), spills=spills)
+                answer = router.place(
+                    {**request(tiny=tiny, huge=huge), "spill_counts": {"tiny": tiny, "huge": huge}}, {},
+                    spill=spills, trusted=True, remote={"edge-4": True, "edge-16": True}, headroom={},
+                    spill_headroom={"edge-4": 12, "edge-16": 3}, spill_room_after=room if shared else None)
+                self.assertEqual(set(answer["spills"]), admitted)
+                self.assertEqual(router.promised("edge-16"), huge if "huge" in admitted else 0)
+
     def test_untrusted_reruns_health_off_and_no_eligibility_never_spill(self):
         for index, options in enumerate(({"trusted": False}, {"health_off": True},
                                          {"eligible": {}}, {"spill": {}},

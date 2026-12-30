@@ -601,6 +601,44 @@ class FullPluginClassTests(GuardCase):
                 self.assertEqual(self.routes_on(), [])
                 self.assertEqual(self.flips()[-1]["reasons"], [f"queued_unserved:{SPOT}:780s"])
 
+    def share(self, *kinds):
+        for kind in kinds:
+            self.rows[kind].update(full_age_s=0.0, shared_limit=[SPOT, self.OTHER])
+
+    def test_a_pool_full_of_another_classs_long_jobs_keeps_every_route(self):
+        self.arm()
+        self.fill()
+        self.share(SPOT)
+        self.bound[SPOT] = 0  # it has bound nothing for the whole window; the class that fills the pool has
+        self.run_for(600)
+        self.assertOn()
+        self.assertEqual(self.state()["full"], {SPOT: f"queued_unserved:{SPOT}:780s:class_full"})
+        del self.rows[SPOT]["shared_limit"]  # full by its own max_instances: only its own jobs count
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+
+    def test_a_full_pool_no_class_binds_a_job_in_unsets_every_route(self):
+        self.arm()
+        self.fill()
+        self.share(SPOT, self.OTHER)
+        self.bound = {SPOT: 0, self.OTHER: 0}
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"], [f"queued_unserved:{SPOT}:780s"])
+
+    def test_runners_that_never_come_online_unset_every_route_whatever_shares_the_pool(self):
+        self.arm()
+        self.fill()
+        self.share(SPOT)
+        self.bound[SPOT] = 0
+        self.tick()
+        self.assertOn()
+        self.never_online[SPOT] = self.guard.cfg.never_online_min_samples
+        self.tick()
+        self.assertEqual(self.routes_on(), [])
+        self.assertEqual(self.flips()[-1]["reasons"],
+                         [f"runners_never_online:{SPOT}:n={self.guard.cfg.never_online_min_samples}"])
+
     def test_an_unhealthy_fleet_unsets_every_route_while_a_class_is_full(self):
         for reason in ("launch_failures", "capacity_miss", "aws_api_error"):
             for waiting in (True, False):  # at once with a job waiting; after unhealthy_s without one

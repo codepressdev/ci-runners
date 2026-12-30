@@ -24,7 +24,7 @@ import json_schema
 import providers
 import providers_test
 import scheduler
-from ec2_spot import fake_ec2, provider
+from ec2_spot import busy_hour, fake_ec2, provider
 from scheduler_test import payload
 from ec2_spot.provider import TAG_CLASS, TAG_CONFIGURED, TAG_DEPLOYMENT, TAG_JOB, TAG_MARKET, TAG_TOKEN
 
@@ -56,10 +56,13 @@ class FakeGithub:
 
     def __init__(self):
         self.records, self.reads = {}, []
+        self.job_errors = {}  # job id -> what reading that job raises
         self.listed, self.runner_errors, self.runner_reads = [], [], 0
 
     def job(self, job_id):
         self.reads.append(job_id)
+        if job_id in self.job_errors:
+            raise self.job_errors[job_id]
         return self.records.get(job_id)
 
     def runners(self):
@@ -1023,6 +1026,667 @@ class HealthTests(FleetCase):
         self.assertEqual(self.fleet.health()["reason"], "launch_failures")
 
 
+SMALL, MEDIUM, BIG = "spot-4", "spot-8", "spot-16"
+POOL_KINDS = {SMALL: ("m8a.xlarge", 4), MEDIUM: ("m8a.2xlarge", 8), BIG: ("m8a.4xlarge", 16)}
+POOL_REGISTRY = ci_classes.parse([{"name": kind, "provider": PROVIDER, "labels": ["self-hosted", kind]}
+                                  for kind in POOL_KINDS], {PROVIDER})
+
+
+class PoolCase(FleetCase):
+    """The shared vCPU pool (`vcpu_pool`): three classes of 4, 8 and 16 vCPUs against a fake that enforces both of AWS's
+    vCPU quotas. Every pass is the scheduler's: tick, then plan for the queued jobs, and a machine handed over has taken
+    its job."""
+
+    quotas = {"spot": 64, "on-demand": 32}
+    reserve = 8
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ec2.quotas = dict(self.quotas)
+        self.fleet = self.remake()
+
+    def remake(self, cls=None, classes=None, pool=None, **over):
+        entries = {kind: {"instance_types": [name, name.replace("m8a", "m7a")], "type_order": "strict"}
+                   for kind, (name, _) in POOL_KINDS.items()}
+        for kind, entry in (classes or {}).items():
+            entries[kind].update(entry)
+        raw = settings(self.ec2.url, classes=entries, **over)
+        raw["vcpu_pool"] = {"on_demand_reserve_vcpus": self.reserve, "endpoint_url": self.ec2.url, **(pool or {})}
+        self.fleet = self.make(cls=cls, ctx=self.context(settings=raw, classes=POOL_REGISTRY))
+        return self.fleet
+
+    def queue(self, *job_ids, kind=SMALL):
+        super().queue(*job_ids, kind=kind, labels=["self-hosted", kind])
+
+    async def step(self, passes=1, advance=1):
+        """`passes` planning passes, `advance` seconds apart."""
+        for _ in range(passes):
+            self.clock.advance(advance)
+            await self.tick()
+            wanted = {}
+            for each in self.jobs.values():
+                if each.status == "queued":
+                    wanted[each.kind] = wanted.get(each.kind, 0) + 1
+            creates = self.fleet.plan(wanted, {}, {}) if wanted else []
+            await self.fleet.settle()
+            for _, name in creates:
+                instance = self.providers[name].instance
+                instance.configured_at = self.clock()
+                served = self.jobs.get(instance.job_id)
+                if served is not None and served.status == "queued":
+                    served.status, served.vm = "in_progress", types.SimpleNamespace(id=instance.id)
+
+    async def finish(self, *job_ids):
+        for job_id in job_ids:
+            self.jobs[job_id].status = "completed"
+            await self.fleet.terminate(self.fleet.instances[self.jobs[job_id].vm.id], "destroyed")
+
+    def running(self, kind=None):
+        return sorted(each.id for each in self.jobs.values()
+                      if each.status == "in_progress" and kind in (None, each.kind))
+
+    def markets(self):
+        return [params["TargetCapacitySpecification.DefaultTargetCapacityType"]
+                for params in self.ec2.params("CreateFleet")]
+
+    def used(self):
+        """The vCPUs live at the fake, by market."""
+        used = {"spot": 0, "on-demand": 0}
+        for item in self.ec2.instances.values():
+            if item["state"] in ("pending", "running"):
+                used[item["lifecycle"]] += provider.aws.instance_vcpus(item["type"])
+        return used
+
+    def view(self, market="spot"):
+        return self.fleet.health()["vcpu_pool"]["markets"][market]
+
+
+class PoolTests(PoolCase):
+    async def test_one_class_fills_the_whole_pool_while_the_others_are_idle(self):
+        self.queue(*range(1, 41))  # 160 vCPUs of demand; a class without max_instances once had 10
+        await self.step(3)
+        self.assertEqual(self.used(), {"spot": 64, "on-demand": 24})  # all of spot, all but the reserve of on-demand
+        self.assertEqual(self.running(), list(range(1, 23)))  # the oldest 22
+        self.assertEqual(self.ec2.refused, [])
+        self.assertEqual((self.view()["limit_vcpus"], self.view()["used_vcpus"], self.view()["room_vcpus"]), (64, 64, 0))
+        self.assertEqual((self.view("on-demand")["reserve_vcpus"], self.view("on-demand")["room_vcpus"]), (8, 0))
+
+    async def test_a_full_spot_market_is_not_asked_and_the_launch_goes_on_demand(self):
+        self.queue(1, 2, 3, 4, kind=BIG)
+        await self.step(2)
+        self.assertEqual(self.markets(), ["spot"] * 4)
+        self.queue(5)
+        await self.step(2)
+        self.assertEqual(self.markets(), ["spot"] * 4 + ["on-demand"])
+        self.assertEqual(self.running(), [1, 2, 3, 4, 5])
+
+    async def test_a_raised_quota_is_used_without_a_restart_and_a_lowered_one_stops_nothing(self):
+        self.queue(*range(1, 61))
+        await self.step(3)
+        self.assertEqual(len(self.running()), 22)
+        self.ec2.quotas["spot"] = 128
+        await self.step(advance=181)  # quota_refresh_s: the pass that reads it plans before the answer
+        await self.step(2)
+        self.assertEqual(self.used(), {"spot": 128, "on-demand": 24})
+        self.ec2.quotas["spot"] = 32
+        await self.step(advance=181)
+        await self.step(3)
+        self.assertEqual((self.view()["limit_vcpus"], self.view()["room_vcpus"], self.used()["spot"]), (32, 0, 128))
+        self.assertEqual(self.ec2.refused, [])
+        # It launches on spot again only once use is under the lower limit.
+        await self.finish(*[i for i in self.running() if self.fleet.instances[self.jobs[i].vm.id].market == "spot"][:20])
+        launches = len(self.ec2.params("CreateFleet"))
+        await self.step(12)
+        self.assertEqual((self.used()["spot"], len(self.ec2.params("CreateFleet"))), (48, launches))
+
+    async def test_with_both_markets_full_jobs_wait_and_the_fleet_stays_healthy(self):
+        self.queue(*range(1, 24))
+        await self.step(3)
+        calls = len(self.ec2.params("CreateFleet"))
+        for _ in range(20):
+            await self.step(advance=30)
+            self.assertIsNone(self.fleet.stalled(self.clock()))
+        self.assertEqual(len(self.ec2.params("CreateFleet")), calls)  # no launch is tried
+        self.assertEqual((self.fleet.full_age_s(SMALL), self.fleet.full_age_s(BIG)), (0.0, None))
+        self.assertEqual((self.fleet.live(SMALL), self.fleet.headroom(SMALL), self.fleet.headroom(BIG)), (True, 0, 0))
+        self.assertEqual(self.fleet.shared_limit(SMALL), sorted(POOL_KINDS))
+        health = self.fleet.health()
+        self.assertEqual((health["healthy"], health["launch_failure_streak"], health["capacity_miss_streak"]),
+                         (True, 0, 0))
+        await self.finish(1)
+        await self.step(12)  # the vCPUs are free once a usage read no longer lists the machine
+        self.assertIn(23, self.running())
+
+    async def test_vcpu_limit_exceeded_again_and_again_is_full_not_failed(self):
+        self.ec2.quotas["spot"] = 0
+        for form in ("fleet", "http"):  # an instant fleet's error, and a failed call
+            with self.subTest(form=form):
+                self.queue(1 if form == "fleet" else 2)
+                refused = self.fleet.counters["quota_refused_on-demand"]
+                for attempt in range(1, 4):
+                    if form == "fleet":
+                        self.ec2.fleet_errors = [["VcpuLimitExceeded"]]
+                    else:
+                        self.ec2.fail_actions["CreateFleet"] = [(400, "VcpuLimitExceeded")]
+                    while self.fleet.counters["quota_refused_on-demand"] < refused + attempt:
+                        self.assertLess(self.clock(), T0 + 1200)
+                        await self.step(advance=10)
+                    reads = len(self.ec2.params("DescribeInstances"))
+                    asked = len(self.ec2.params("CreateFleet"))
+                    await self.step()  # usage is not read again yet: the market is not asked
+                    self.assertEqual(len(self.ec2.params("CreateFleet")), asked)
+                    self.assertEqual(len(self.ec2.params("DescribeInstances")), reads)
+                    health = self.fleet.health()
+                    self.assertEqual((health["healthy"], health["launch_failure_streak"]), (True, 0))
+                    self.assertEqual((self.fleet.full_age_s(SMALL), self.fleet.live(SMALL)), (0.0, True))
+                await self.step(12, advance=10)
+                self.assertEqual(len(self.running()), 1 if form == "fleet" else 2)  # it starts once AWS lets it
+
+    async def test_real_launch_failures_while_the_pool_is_full_make_the_fleet_unhealthy(self):
+        self.queue(*range(1, 31))
+        await self.step(3)
+        self.assertEqual(self.fleet.full_age_s(SMALL), 0.0)
+        self.ec2.fail_actions["CreateFleet"] = [(403, "UnauthorizedOperation")] * 100
+        await self.finish(1)  # a machine that leaves makes room for a launch, which fails each time it is tried
+        for failures in (1, 2, 3):
+            self.assertIs(self.fleet.health()["healthy"], True)
+            await self.step(advance=61)
+            await self.step()
+            self.assertEqual(self.fleet.counters["launch_failures"], failures)
+        health = self.fleet.health()
+        self.assertEqual((health["healthy"], health["reason"]), (False, "launch_failures"))
+        self.clock.advance(30)
+        self.assertGreaterEqual(self.fleet.full_age_s(SMALL), 30)  # an unhealthy fleet is not full
+
+    async def test_a_quota_refusal_between_failures_does_not_clear_them(self):
+        self.queue(1)
+        self.remake(on_demand_fallback=False)
+        for errors in (["UnauthorizedOperation"], ["UnauthorizedOperation"], ["MaxSpotInstanceCountExceeded"],
+                       ["MaxSpotInstanceCountExceeded", "UnauthorizedOperation"]):  # the last one names a real failure
+            self.ec2.fleet_errors = [errors]
+            for _ in range(12):
+                if self.ec2.fleet_errors:
+                    await self.step(advance=10)
+            self.assertEqual(self.ec2.fleet_errors, [])
+        self.assertEqual(self.fleet.counters["quota_refused_spot"], 1)
+        health = self.fleet.health()
+        self.assertEqual((health["reason"], health["last_error"]["code"]), ("launch_failures", "UnauthorizedOperation"))
+
+    async def test_other_instances_in_the_account_take_room_and_the_reserve_is_never_used(self):
+        self.ec2.add_instance({}, lifecycle="on-demand", kind="c6a.large")
+        self.ec2.add_instance({TAG_DEPLOYMENT: "someone-else"}, lifecycle="on-demand", kind="m7i.xlarge")
+        other = self.ec2.add_instance({TAG_DEPLOYMENT: "someone-else"}, kind="m7i.4xlarge")
+        self.ec2.add_instance({}, lifecycle="on-demand", kind="g5.12xlarge")  # a quota of its own
+        self.ec2.add_instance({}, state="stopped", lifecycle="on-demand", kind="m7i.4xlarge")
+        self.queue(*range(1, 41))
+        await self.step(4, advance=31)
+        self.assertEqual(self.used()["spot"], 64)
+        self.assertEqual((self.view("on-demand")["used_vcpus"], self.view("on-demand")["room_vcpus"]), (22, 2))
+        self.assertEqual(self.ec2.refused, [])
+        self.assertEqual(self.ec2.instances[other]["state"], "running")  # counted, and never touched
+        self.assertEqual((self.fleet.strays, self.ec2.actions("TerminateInstances")), ({}, []))
+
+    async def test_an_instance_whose_size_nobody_says_counts_as_a_large_one(self):
+        self.ec2.quotas["spot"] = 256
+        self.ec2.add_instance({}, kind="m7i.metal")  # no vCPUs in its name, and the fake says none either
+        self.queue(*range(1, 41))
+        await self.step(3)
+        self.assertEqual(self.view()["used_vcpus"], 256)
+        self.assertEqual(self.fleet.counters["launched_spot"], 16)  # 256 less 192
+
+    async def test_the_oldest_job_needs_16_vcpus_so_a_younger_small_one_does_not_take_the_4_free(self):
+        self.remake(on_demand_fallback=False)
+        self.queue(*range(1, 16))  # 60 of spot's 64
+        await self.step(2)
+        self.queue(16, kind=BIG)
+        self.queue(17)
+        await self.step(3)
+        self.assertEqual((self.view()["room_vcpus"], self.running(BIG)), (4, []))
+        self.assertNotIn(17, self.running())
+        self.assertEqual(self.fleet.health()["vcpu_pool"]["held_for"],
+                         {"class": BIG, "vcpus": 16, "markets": ["spot"], "job_id": 16})
+        self.assertEqual((self.fleet.full_age_s(BIG), self.fleet.full_age_s(SMALL)), (0.0, 0.0))
+        self.assertEqual(self.fleet.headroom(SMALL), 0)  # held is not room
+        for job_id in (1, 2):  # 12 free: still held
+            await self.finish(job_id)
+            await self.step(12)
+        self.assertNotIn(17, self.running())
+        await self.finish(3)
+        await self.step(12)
+        self.assertIn(16, self.running())
+        await self.finish(4)
+        await self.step(12)
+        self.assertIn(17, self.running())
+
+    async def test_a_held_job_github_does_not_confirm_gives_its_room_back(self):
+        self.remake(on_demand_fallback=False)
+        self.queue(*range(1, 16))
+        await self.step(2)
+        self.queue(16, kind=BIG)
+        self.gh.records[16]["status"] = "completed"  # its webhook was lost
+        self.queue(17)
+        await self.step(3)
+        self.assertIn(17, self.running())
+
+    async def test_a_job_larger_than_the_limits_holds_no_room_and_is_not_full(self):
+        self.ec2.quotas.update({"spot": 12, "on-demand": 16})
+        self.queue(1, kind=BIG)
+        self.queue(2, 3)
+        await self.step(4)
+        self.assertEqual(self.running(), [2, 3])
+        self.assertIsNone(self.fleet.full_age_s(BIG))  # waiting will not help: the guard sees a job nobody serves
+        self.assertEqual([fields["kind"] for event, fields in self.logs if event == "ec2_pool_too_small"], [BIG])
+
+    async def test_launches_go_on_when_quota_reads_fail_from_the_start(self):
+        self.ec2.fail_actions["servicequotas:GetServiceQuota"] = [(400, "AccessDeniedException")] * 100
+        self.queue(*range(1, 41))
+        await self.step(8, advance=20)
+        self.assertIsNone(self.view()["limit_vcpus"])
+        self.assertIsNone(self.view()["quota_read_age_s"])
+        # AWS's refusals are the only limit then. It is asked about more than it takes, but not for every job each pass.
+        self.assertEqual(self.used()["spot"], 64)
+        self.assertGreaterEqual(self.used()["on-demand"], 24)
+        self.assertLess(len(self.ec2.refused), 60)
+        self.assertEqual((self.fleet.health()["healthy"], self.fleet.full_age_s(SMALL)), (True, 0.0))
+        launched = len(self.ec2.instances)
+        await self.finish(*self.running()[:4])
+        await self.step(12, advance=10)
+        self.assertGreater(len(self.ec2.instances), launched)
+
+    async def test_launches_go_on_when_the_account_cannot_be_listed(self):
+        self.ec2.fail_actions["DescribeInstances"] = [(403, "UnauthorizedOperation")] * 100
+        self.queue(*range(1, 41))
+        await self.step(3)
+        self.assertEqual(self.used(), {"spot": 64, "on-demand": 24})  # what it launched is counted all the same
+
+    async def test_the_busy_hour_simulation_uses_more_and_is_refused_nothing(self):
+        jobs = busy_hour.queue(1, {"spot-4": 16, "spot-8": 4, "spot-16": 2}, hour_s=1200)
+        figures = {name: await busy_hour.run(busy_hour.SETUPS["pool"] if name == "pool" else {"max": (4, 2, 1)}, jobs,
+                                             {"spot": 48, "on-demand": 64}, 600, {"spot": 64}) for name in ("pool", "fixed")}
+        pool, fixed = figures["pool"], figures["fixed"]
+        self.assertGreater(pool["vcpus_mean_first_hour"], fixed["vcpus_mean_first_hour"])
+        self.assertLess(pool["last_job_ended_min"], fixed["last_job_ended_min"])
+        self.assertEqual((pool["refused_for_quota"], pool["always_healthy"]), (0, True))
+        self.assertGreater(pool["spot_peak"], 48)  # the raised quota
+        self.assertLessEqual(pool["on_demand_peak"], 64 - 32)
+
+    async def test_a_failed_quota_read_keeps_the_last_good_value(self):
+        self.queue(1)
+        await self.step(2)
+        self.ec2.fail_actions["servicequotas:GetServiceQuota"] = [(400, "AccessDeniedException")] * 100
+        await self.step(3, advance=181)
+        self.queue(*range(2, 31))
+        await self.step(3)
+        self.assertEqual((self.view()["limit_vcpus"], self.used()), (64, {"spot": 64, "on-demand": 24}))
+        self.assertGreater(self.view()["quota_read_age_s"], 500)
+        self.assertEqual((self.ec2.refused, self.fleet.health()["healthy"]), ([], True))
+
+    async def test_a_spot_quota_refusal_skips_the_other_types_and_goes_on_demand(self):
+        self.ec2.published_quotas["spot"] = 640  # AWS has the last word, whatever it published
+        self.queue(1, 2, 3, 4, kind=BIG)
+        await self.step(2)
+        self.queue(5)
+        await self.step(2)
+        self.assertEqual(self.markets()[4:], ["spot", "on-demand"])  # one spot type of the two
+        self.assertEqual(self.ec2.refused, ["MaxSpotInstanceCountExceeded"])
+        self.queue(6)
+        await self.step(12)  # usage read again; what it counted is the most AWS has shown it allows
+        self.assertEqual(self.markets()[6:], ["on-demand"])
+        self.assertEqual(self.view()["room_vcpus"], 0)
+
+    async def test_spot_launches_that_fall_back_share_the_on_demand_room_and_keep_the_reserve(self):
+        self.ec2.spot_capacity = False
+        self.queue(*range(1, 13))
+        await self.step(2)
+        self.assertEqual(self.used(), {"spot": 0, "on-demand": 24})
+        self.assertEqual((self.ec2.refused, self.fleet.health()["healthy"], self.fleet.live(SMALL)), ([], True, True))
+        asked = len(self.ec2.params("CreateFleet"))
+        await self.step(20)  # spot has no capacity and on-demand no room: not asked again every pass
+        self.assertEqual(len(self.ec2.params("CreateFleet")), asked)
+        self.assertEqual(self.fleet.full_age_s(SMALL), 0.0)
+        self.ec2.spot_capacity = True
+        await self.step(3, advance=30)
+        self.assertEqual(self.used()["spot"], 24)
+
+    async def test_a_reclaim_retry_waits_for_on_demand_and_holds_only_that(self):
+        self.queue(1, 2, kind=BIG)
+        self.jobs[1].retry = self.jobs[2].retry = True
+        self.queue(3)
+        await self.step(3)
+        self.assertEqual((sorted(self.markets()), self.running()), (["on-demand", "spot"], [1, 3]))
+        self.assertEqual(self.fleet.health()["vcpu_pool"]["held_for"]["markets"], ["on-demand"])
+        for _ in range(12):  # spot has room all along, and job 2 may not use it: no stall, however long that lasts
+            await self.step(advance=30)
+            self.assertIsNone(self.fleet.stalled(self.clock()))
+
+    async def test_a_job_that_rightly_waits_behind_an_older_ones_hold_is_no_stall(self):
+        for younger in (SMALL, MEDIUM):
+            with self.subTest(younger=younger):
+                self.ec2.instances.clear()
+                self.jobs.clear()
+                self.remake()
+                self.queue(1, kind=BIG)
+                self.queue(2, kind=MEDIUM)
+                self.jobs[1].retry = self.jobs[2].retry = True  # all 24 on-demand vCPUs
+                self.queue(*range(3, 17))  # 56 of spot's 64
+                await self.step(3)
+                self.assertEqual(self.used(), {"spot": 56, "on-demand": 24})
+                self.queue(17)
+                self.jobs[17].retry = True  # waits for on-demand
+                self.queue(18, kind=BIG)  # waits for spot
+                self.queue(19, kind=younger)  # fits spot, which is held for job 18
+                for _ in range(12):
+                    await self.step(advance=30)
+                    self.assertIsNone(self.fleet.stalled(self.clock()))
+                self.assertEqual(self.running(), list(range(1, 17)))
+
+    async def test_a_waiting_job_the_pool_has_room_for_and_nobody_launches_is_a_stall(self):
+        self.queue(1)
+        self.jobs[1].retry = True
+        self.queue(2, kind=BIG)
+        with mock.patch.object(self.fleet, "plan_pool"):  # a launcher that stopped acting on demand
+            await self.step(9, advance=30)
+            self.assertIsNone(self.fleet.stalled(self.clock()))
+            for _ in range(11):
+                await self.step(advance=30)
+                stalled = self.fleet.stalled(self.clock())
+        self.assertEqual(stalled["stalled_classes"], [SMALL, BIG])
+        self.assertEqual([stalled["classes"][kind]["room"] for kind in POOL_KINDS], [1, 0, 1])
+
+    async def test_a_github_read_that_never_answers_for_a_warm_instance_is_a_stall(self):
+        self.remake(classes={SMALL: {"min_idle": 1}})
+        await self.step(2)
+        self.assertEqual(len(self.fleet.idle(SMALL)), 1)
+        self.queue(1)
+        never = asyncio.Event()
+
+        async def confirm(job, class_):
+            await never.wait()
+
+        with mock.patch.object(self.fleet, "confirm", confirm):
+            stalls = []
+            for _ in range(12):
+                self.clock.advance(30)
+                self.fleet.tick(self.clock())
+                self.fleet.plan({SMALL: 1}, {}, {})
+                stalls.append(self.fleet.stalled(self.clock()))
+                await asyncio.sleep(0)
+            never.set()
+            await self.fleet.settle()
+        self.assertEqual(stalls[:9], [None] * 9)
+        self.assertEqual(stalls[-1]["stalled_classes"], [SMALL])
+
+    async def test_a_github_read_that_never_answers_is_a_stall_in_a_full_pool_too(self):
+        self.ec2.quotas = {"spot": 4, "on-demand": 8}  # the warm instance holds the pool's last vCPUs
+        self.remake(classes={SMALL: {"min_idle": 1}})
+        await self.step(2)
+        self.queue(1)
+        self.queue(2, kind=BIG)  # rightly waits: never named
+        never = asyncio.Event()
+
+        async def confirm(job, class_):
+            await never.wait()
+
+        with mock.patch.object(self.fleet, "confirm", confirm):
+            stalls = []
+            for _ in range(12):
+                self.clock.advance(30)
+                self.fleet.plan({SMALL: 1, BIG: 1}, {}, {})
+                self.assertEqual(self.fleet.pool_rooms(self.clock()), {"spot": 0, "on-demand": 0})
+                stalls.append(self.fleet.stalled(self.clock()))
+                await asyncio.sleep(0)
+            never.set()
+            await self.fleet.settle()
+        self.assertEqual(stalls[:9], [None] * 9)
+        self.assertEqual(stalls[-1]["stalled_classes"], [SMALL])
+
+    async def test_a_listing_from_before_a_lost_launch_does_not_end_its_claim(self):
+        await self.step()
+        arrived, may_answer = self.ec2.gates["DescribeInstances"] = threading.Event(), threading.Event()
+        self.addCleanup(may_answer.set)
+        listing = asyncio.create_task(self.fleet.sweep())
+        self.assertTrue(await asyncio.to_thread(arrived.wait, 10))
+        self.clock.advance(1)
+        self.ec2.fail_actions["CreateFleet"] = [(500, "InternalError")] * 5
+        self.queue(1, kind=BIG)
+        self.fleet.plan({BIG: 1}, {}, {})
+        while self.fleet.pending:
+            await asyncio.wait(self.fleet.tasks, return_when=asyncio.FIRST_COMPLETED)
+        may_answer.set()
+        await listing
+        self.assertEqual((len(self.fleet.lost), self.view()["used_vcpus"]), (1, 16))
+        self.clock.advance(119)  # describe_grace_s is 120
+        await self.fleet.sweep()
+        self.assertEqual((len(self.fleet.lost), self.view()["used_vcpus"]), (1, 16))
+        self.clock.advance(1)
+        await self.fleet.sweep()
+        self.assertEqual((len(self.fleet.lost), self.view()["used_vcpus"]), (0, 0))
+
+    async def test_a_listing_that_lags_behind_a_lost_launch_does_not_end_its_claim(self):
+        self.ec2.quotas["spot"] = 16
+        self.remake(on_demand_fallback=False, aws_attempts=2)
+        await self.step(2)
+        self.ec2.drop_reply["CreateFleet"] = 2
+        self.queue(1, kind=BIG)
+        with mock.patch.object(self.fleet.ec2, "describe_instances", return_value=[]):
+            await self.step()
+            self.queue(2)  # another class, not in the first one's backoff
+            await self.step(3, advance=30)
+            self.assertEqual((self.used()["spot"], self.view()["used_vcpus"]), (16, 16))
+        self.assertEqual((self.ec2.refused, len(self.fleet.lost)), ([], 1))
+        await self.step(advance=30)  # the listing shows it: counted once, as an instance
+        self.assertEqual((self.fleet.lost, self.view()["used_vcpus"], self.ec2.refused), ({}, 16, []))
+
+    async def test_a_launch_aws_only_throttled_or_never_got_claims_no_vcpus(self):
+        for action, status, code in (("CreateFleet", 503, "RequestLimitExceeded"),
+                                     ("CreateLaunchTemplateVersion", 500, "InternalError")):
+            with self.subTest(action=action):
+                self.jobs.clear()
+                self.remake(aws_attempts=2)
+                await self.step(2)
+                self.ec2.fail_actions[action] = [(status, code)] * 2
+                self.queue(1)
+                await self.step()
+                self.assertEqual((self.fleet.counters["launch_failures"], self.fleet.lost), (1, {}))
+                self.assertEqual(self.view()["used_vcpus"], 0)
+
+    async def test_a_retry_larger_than_on_demand_allows_is_no_stall(self):
+        self.ec2.quotas["on-demand"] = 16  # 8 under the reserve
+        self.queue(1, kind=BIG)
+        self.jobs[1].retry = True
+        for _ in range(12):
+            await self.step(advance=30)
+            self.assertIsNone(self.fleet.stalled(self.clock()))
+        self.assertIsNone(self.fleet.full_age_s(BIG))  # waiting will not help: the guard may act on it
+
+    async def test_a_launch_whose_answer_is_lost_keeps_its_vcpus_until_a_listing_shows_it(self):
+        await self.step()
+        self.ec2.quotas["spot"] = 16
+        self.remake(on_demand_fallback=False, aws_attempts=2)
+        await self.step()
+        self.ec2.drop_reply["CreateFleet"] = 2
+        self.queue(1, kind=BIG)
+        await self.step()
+        self.assertEqual((self.used()["spot"], self.fleet.counters["launch_failures"]), (16, 1))
+        self.assertEqual((self.fleet.instances, self.fleet.pending), ({}, {}))
+        asked = len(self.ec2.params("CreateFleet"))
+        self.queue(2)  # another class, not in the first one's backoff
+        await self.step()
+        self.assertEqual((self.view()["used_vcpus"], len(self.ec2.params("CreateFleet"))), (16, asked))
+        await self.step(12)  # read again ahead of the sweep
+        self.assertEqual((self.fleet.lost, self.view()["used_vcpus"], self.ec2.refused), ({}, 16, []))
+
+    async def test_a_lost_answer_does_not_hold_vcpus_for_ever_when_the_account_cannot_be_listed(self):
+        await self.step(2)
+        self.ec2.fail_actions["DescribeInstances"] = [(403, "UnauthorizedOperation")] * 100
+        self.ec2.fail_actions["CreateFleet"] = [(500, "InternalError")] * 5  # nothing launched, every retry included
+        self.queue(1)
+        await self.step()
+        self.jobs.clear()
+        self.assertEqual(self.view()["used_vcpus"], 4)
+        await self.step(advance=301)
+        self.assertEqual(self.view()["used_vcpus"], 0)
+
+    async def test_a_launch_not_answered_yet_is_counted_once_across_a_listing(self):
+        await self.step()
+        arrived, may_answer = self.ec2.gates["CreateFleet"] = threading.Event(), threading.Event()
+        self.addCleanup(may_answer.set)
+        self.queue(1, kind=BIG)
+        self.clock.advance(1)
+        self.fleet.plan({BIG: 1}, {}, {})
+        self.assertEqual(self.view()["used_vcpus"], 16)  # claimed at once
+        self.assertTrue(await asyncio.to_thread(arrived.wait, 10))
+        self.assertEqual(self.used()["spot"], 16)
+        await self.fleet.sweep()  # lists the instance before its launch was answered
+        self.assertEqual((self.view()["used_vcpus"], self.view()["launching_vcpus"]), (16, 16))
+        may_answer.set()
+        await self.fleet.settle()
+        self.assertEqual((self.view()["used_vcpus"], self.view()["launching_vcpus"]), (16, 0))
+        await self.fleet.sweep()
+        self.assertEqual(self.view()["used_vcpus"], 16)
+
+    async def test_a_younger_jobs_fallback_leaves_the_on_demand_room_held_for_an_older_one(self):
+        self.queue(1, 2, kind=BIG)
+        self.jobs[1].retry = self.jobs[2].retry = True  # 24 vCPUs: job 1 runs, job 2 waits for on-demand
+        await self.step(2)
+        self.ec2.spot_capacity = False
+        self.queue(3)
+        await self.step(3)
+        self.assertEqual((self.used(), self.view("on-demand")["room_vcpus"]), ({"spot": 0, "on-demand": 16}, 8))
+        self.assertEqual(self.running(), [1])
+
+    async def test_a_warm_instance_launched_on_demand_while_spot_was_full_serves_a_waiting_job(self):
+        self.ec2.quotas["spot"] = 0
+        self.remake(classes={SMALL: {"min_idle": 1}})
+        await self.step(2)
+        self.assertEqual([i.market for i in self.fleet.idle(SMALL)], ["on-demand"])
+        [warm] = [i.id for i in self.fleet.idle(SMALL)]
+        self.queue(1)
+        await self.step(2)
+        self.assertEqual((self.running(), self.jobs[1].vm.id), ([1], warm))
+
+    async def test_a_job_only_other_servers_leave_no_room_for_waits_without_holding_the_rest(self):
+        self.remake(on_demand_fallback=False)
+        self.ec2.add_instance({}, kind="m7i.12xlarge")
+        self.ec2.add_instance({}, kind="m7i.xlarge")
+        self.queue(1, kind=BIG)  # 12 of 64 left, and nothing this launcher could free
+        self.queue(2, 3)
+        await self.step(3)
+        self.assertEqual((self.running(), self.fleet.full_age_s(BIG)), ([2, 3], 0.0))
+
+    async def test_a_restarted_launcher_counts_what_already_runs_before_it_launches(self):
+        self.queue(*range(1, 23))
+        await self.step(3)
+        launches = len(self.ec2.params("CreateFleet"))
+        self.providers.clear()
+        self.remake()  # no saved VM: every instance is unknown to it
+        self.queue(30)
+        await self.step()
+        self.assertEqual(len(self.ec2.params("CreateFleet")), launches)
+        self.assertEqual((self.view()["used_vcpus"], self.view()["room_vcpus"]), (64, 0))
+
+    async def test_max_instances_still_caps_a_class_that_sets_it(self):
+        self.remake(classes={SMALL: {"max_instances": 3}})
+        self.queue(1, 2, 3, 4, 5)
+        self.queue(6, kind=BIG)
+        await self.step(3)
+        self.assertEqual(self.running(), [1, 2, 3, 6])  # a capped class's jobs hold no room
+        self.assertEqual((self.fleet.full_age_s(SMALL), self.fleet.shared_limit(SMALL)), (0.0, None))
+        self.assertIsNone(self.fleet.settings["classes"][BIG]["max_instances"])
+
+    async def test_headroom_counts_vcpus_and_reserved_work_of_other_classes(self):
+        await self.step()
+        self.assertTrue(self.fleet.shared_room)  # a placement answer takes one class's jobs from the others' room
+        self.assertEqual([self.fleet.headroom(kind) for kind in POOL_KINDS], [16 + 6, 8 + 3, 4 + 1])
+        self.assertEqual(self.fleet.remaining_headroom(SMALL, {BIG: 3}, {}), 4 + 6)
+        self.assertEqual(self.fleet.remaining_headroom(BIG, {SMALL: 3, BIG: 1}, {}), 2 + 1)
+        self.assertEqual(self.fleet.remaining_headroom(SMALL, {BIG: 6}, {}), 0)  # the sixth waits: room is held for it
+
+    async def test_a_warm_pool_takes_only_vcpus_no_waiting_job_needs(self):
+        self.remake(classes={SMALL: {"min_idle": 2}}, on_demand_fallback=False)
+        await self.step()
+        self.assertEqual(self.fleet.idle(SMALL), [])  # usage was not read yet
+        await self.step()
+        self.assertEqual(len(self.fleet.idle(SMALL)), 2)
+        self.queue(1, 2, 3, 4, kind=BIG)
+        await self.step(3)
+        for instance in self.fleet.idle(SMALL):  # they leave; the job that waits gets their room, not a replacement
+            await self.fleet.terminate(instance, "test")
+        await self.step(40)
+        self.assertEqual(self.running(BIG), [1, 2, 3, 4])
+        self.assertEqual(self.fleet.idle(SMALL), [])
+
+    async def test_launches_that_never_answer_are_still_a_stall(self):
+        self.remake(on_demand_fallback=False)
+        self.queue(1)
+        await self.step()
+        self.jobs.clear()
+        for number in range(20):
+            self.fleet.pending[f"stuck-{number}"] = {"class_": BIG, "job_id": 100 + number, "at": self.clock(),
+                                                     "warm": False, "market": "spot", "vcpus": 16}
+        self.queue(2)
+        stalls = []
+        for _ in range(22):
+            await self.step(advance=30)
+            stalls.append(self.fleet.stalled(self.clock()))
+        # Taken for launches on the way for stall_after_s, then for stuck: stall_after_s later the class has stalled.
+        self.assertEqual(stalls[:18], [None] * 18)
+        self.assertEqual(stalls[-1]["stalled_classes"], [SMALL])
+        json.dumps(stalls[-1])
+
+    async def test_the_pool_adds_no_steady_ec2_call(self):
+        self.queue(1)
+        await self.step(2)
+        self.ec2.calls.clear()
+        await self.step(600)
+        counts = {name: len(self.ec2.params(name)) for name in set(self.ec2.actions())}
+        self.assertLessEqual(counts["DescribeInstances"], 600 // 30 + 1)  # the sweep's own, sweep_s apart
+        self.assertLessEqual(counts["servicequotas:GetServiceQuota"], 2 * (600 // 180 + 1))
+        self.assertEqual(set(counts), {"DescribeInstances", "DescribeLaunchTemplateVersions",
+                                       "servicequotas:GetServiceQuota"})
+
+    async def test_a_subclass_that_overrides_the_deployment_hooks_works_with_the_pool(self):
+        seen = []
+
+        class Team(provider.Ec2SpotFleet):
+            def instance_tags(self, job, class_):
+                return {**super().instance_tags(job, class_), "team": "build"}
+
+            def type_groups(self, class_, market):
+                return super().type_groups(class_, market)[::-1]
+
+            def launched(self, job, class_, token_hash, instance_id, market, instance_type, warm=False):
+                super().launched(job, class_, token_hash, instance_id, market, instance_type, warm=warm)
+                seen.append((job.id, market, instance_type))
+
+            def tick(self, now):
+                super().tick(now)
+
+        self.remake(cls=Team)
+        self.queue(1)
+        await self.step(2)
+        self.assertEqual(seen, [(1, "spot", "m7a.xlarge")])
+        self.assertEqual([item["tags"]["team"] for item in self.ec2.instances.values()], ["build"])
+
+    async def test_pool_settings_are_checked(self):
+        base = settings(self.ec2.url)
+        cases = [("ec2_invalid_setting", {"on_demand_reserve_vcpus": -1}), ("ec2_invalid_setting", {"quota_refresh_s": 0}),
+                 ("ec2_invalid_setting", {"spot_quota_code": ""}), ("ec2_invalid_setting", True),
+                 ("ec2_unknown_setting", {"spot_vcpus": 640})]
+        for code, raw in cases:
+            with self.subTest(raw=raw), self.assertRaises(provider.SettingsError) as caught:
+                provider.parse_settings({**base, "vcpu_pool": raw}, REGISTRY.of_provider(PROVIDER))
+            self.assertEqual(caught.exception.code, code)
+        gpu = {**base, "vcpu_pool": {}, "classes": {**base["classes"], KIND: {"instance_types": ["g5.xlarge"]}}}
+        with self.assertRaises(provider.SettingsError) as caught:
+            provider.parse_settings(gpu, REGISTRY.of_provider(PROVIDER))
+        self.assertEqual(caught.exception.code, "ec2_pool_family")
+        # Without a pool, a class that names no max_instances keeps the default.
+        plain = {**base, "classes": {**base["classes"], KIND: {"instance_types": ["m7i.large"]}}}
+        self.assertEqual(provider.parse_settings(plain, REGISTRY.of_provider(PROVIDER))["classes"][KIND]["max_instances"],
+                         10)
+
+
 class SettingsTests(FleetCase):
     async def test_settings_are_checked_with_named_codes(self):
         base = settings(self.ec2.url)
@@ -1048,6 +1712,9 @@ class SettingsTests(FleetCase):
                 self.assertTrue(schema["properties"][key].get("description"))
                 if value is not None and key not in ("classes",):
                     self.assertEqual(schema["properties"][key].get("default"), value)
+        pool = schema["properties"]["vcpu_pool"]["properties"]
+        self.assertEqual({key: entry["default"] for key, entry in pool.items()}, provider.vcpu_pool.DEFAULTS)
+        self.assertTrue(all(entry.get("description") for entry in pool.values()))
         per_class = schema["properties"]["classes"]["additionalProperties"]["properties"]
         self.assertEqual(set(per_class), set(provider.CLASS_DEFAULTS))
         for key, value in provider.CLASS_DEFAULTS.items():
@@ -1251,6 +1918,40 @@ class WarmPoolTests(FleetCase):
         [refill] = [i for i in self.ec2.instances if i != warm_id]
         self.assertTrue(self.fleet.instances[refill].warm)
         self.assertEqual(self.fleet.headroom(KIND), 1)
+
+    async def test_a_job_github_cannot_confirm_does_not_make_a_class_with_a_warm_instance_full(self):
+        for pool in (None, {"on_demand_reserve_vcpus": 0, "endpoint_url": self.ec2.url}):
+            with self.subTest(pool=pool is not None):
+                self.ec2.instances.clear()
+                self.jobs.clear()
+                self.gh.job_errors.clear()
+                raw = settings(self.ec2.url, vcpu_pool=pool)
+                raw["classes"][KIND]["min_idle"] = 1
+                if pool is not None:  # room for two m7i.large, and no max_instances
+                    self.ec2.quotas = {"spot": 4, "on-demand": 0}
+                    del raw["classes"][KIND]["max_instances"]
+                self.fleet = self.make(ctx=self.context(settings=raw))
+                await self.tick()
+                await self.tick()  # with the pool on, once usage has been read
+                self.queue(1)
+                self.fleet.confirmed.add(1)
+                await self.plan({KIND: 1})
+                await self.tick()  # job 1 took the warm instance; its replacement takes the last room
+                self.assertEqual((len(self.fleet.active(KIND)), len(self.fleet.idle(KIND))), (2, 1))
+                self.jobs[1].status = "in_progress"
+                self.queue(2)
+                self.gh.job_errors[2] = scheduler.GithubError(503, "unavailable", "/actions/jobs/2")
+                for _ in range(8):  # every read fails, launch_backoff_s (60 s) apart
+                    await self.plan({KIND: 1})
+                    self.assertIsNone(self.fleet.full_age_s(KIND))
+                    self.clock.advance(20)
+                    await self.tick()
+                self.assertGreaterEqual(self.fleet.counters["confirm_failed"], 2)
+                self.queue(3, 4)  # two GitHub confirms: one takes the warm instance, the other waits for room
+                self.fleet.confirmed.update((3, 4))
+                await self.plan({KIND: 3})
+                await self.plan({KIND: 2})
+                self.assertEqual(self.fleet.full_age_s(KIND), 0.0)
 
     async def test_a_handed_warm_instance_has_hello_timeout_s_from_when_it_was_handed(self):
         self.warm(**{KIND: {"min_idle": 1}})
@@ -1815,6 +2516,29 @@ class SchedulerTests(providers_test.PluginCase):
                           remote["classes"][KIND]["full_age_s"]), (True, 0, 0.0))
         published = json.loads((Path(__file__).parents[2] / "schemas/status.v1.schema.json").read_text())
         self.assertEqual(json_schema.errors({"$ref": "#/$defs/remote", "$defs": published["$defs"]}, remote), [])
+
+    async def test_the_status_publishes_the_shared_pool_in_the_published_shape(self):
+        spot = self.raw["providers"]["plugins"][0]["settings"]
+        spot["vcpu_pool"] = {"on_demand_reserve_vcpus": 4, "endpoint_url": self.ec2.url}
+        del spot["classes"][KIND]["max_instances"]
+        self.ec2.quotas = {"spot": 4, "on-demand": 4}  # m7i.large: two on spot, none on-demand under the reserve
+        self.sched = self.make()
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+        for job_id in (1, 2, 3):
+            self.gh.jobs[job_id] = {"id": job_id, "status": "queued", "labels": LABELS}
+            self.sched.on_webhook("workflow_job", payload(job_id, "queued", labels=LABELS, run_id=job_id))
+        published = json.loads((Path(__file__).parents[2] / "schemas/status.v1.schema.json").read_text())
+        for _ in range(2):  # before any quota was read, then with the pool full
+            remote = json.loads(json.dumps(self.sched.status()["remote"]))
+            self.assertEqual(json_schema.errors({"$ref": "#/$defs/remote", "$defs": published["$defs"]}, remote), [])
+            await self.settle()
+        self.assertEqual((remote["classes"][KIND]["live"], remote["classes"][KIND]["headroom"],
+                          remote["classes"][KIND]["shared_limit"]), (True, 0, [KIND]))
+        self.assertEqual(remote["vcpu_pool"]["markets"]["spot"], {
+            "limit_vcpus": 4, "used_vcpus": 4, "launching_vcpus": 0, "reserve_vcpus": 0, "room_vcpus": 0,
+            "quota_read_age_s": 0.0, "refused_age_s": None})
+        self.assertEqual(remote["vcpu_pool"]["held_for"]["job_id"], 3)
 
     async def test_a_webhook_job_runs_on_a_warm_instance_launched_before_it(self):
         self.raw["providers"]["plugins"][0]["settings"]["classes"][KIND]["min_idle"] = 1

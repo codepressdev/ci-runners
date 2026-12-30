@@ -12,8 +12,10 @@ call it.
   delete. For the image builder (build_ami.py) also RunInstances, StopInstances, GetConsoleOutput, CreateImage,
   DescribeImages, DeregisterImage, DescribeSubnets and a security group's create, describe and delete.
 - `Ssm`: GetParameter (the JSON protocol), for the public parameter that names Canonical's current Ubuntu image.
+- `ServiceQuotas`: GetServiceQuota (the JSON protocol), for the account's applied vCPU quotas (vcpu_pool.py).
 - `instance_arch(type)`: the CPU architecture an instance type runs, as EC2 names an image's (`x86_64`, `arm64`),
-  from the type's name alone (no call).
+  from the type's name alone (no call). `instance_vcpus(type)` and `standard_family(type)` read its size and whether
+  the Standard vCPU quotas count it the same way.
 
 A throttled answer, a 5xx or a broken connection is tried again with exponential backoff, up to `attempts` times; any
 other 4xx fails at once as AwsError with AWS's error code.
@@ -23,7 +25,9 @@ import base64
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
+import math
 import re
 import time
 import urllib.error
@@ -35,10 +39,10 @@ IMDS_URL = "http://169.254.169.254"  # leak-check: allow the EC2 instance metada
 EC2_VERSION = "2016-11-15"
 ALGORITHM = "AWS4-HMAC-SHA256"
 # Error codes AWS sends for "slow down" or "try again"; a 5xx is always tried again.
-RETRYABLE = frozenset({
+THROTTLED = frozenset({
     "RequestLimitExceeded", "Throttling", "ThrottlingException", "RequestThrottled", "TooManyRequestsException",
-    "ServiceUnavailable", "Unavailable", "InternalError", "InternalFailure",
 })
+RETRYABLE = THROTTLED | {"ServiceUnavailable", "Unavailable", "InternalError", "InternalFailure"}
 
 
 # The architectures an image and an instance type can have, by EC2's names for an image's (DescribeImages).
@@ -52,6 +56,10 @@ FAMILY = re.compile(r"([a-z]+)([0-9]+)([a-z]*)(-[a-z0-9]+)?")
 SERIES = frozenset({"a", "c", "d", "dl", "f", "g", "gr", "h", "hpc", "i", "im", "inf", "is", "m", "p", "r", "t", "trn",
                     "u", "vt", "x", "z"})
 ARM64_FAMILIES = frozenset({"a1"})  # the first Graviton, named before the `g` attribute
+# The known series the Standard vCPU quotas leave out ("Standard (A, C, D, H, I, M, R, T, Z)"): each has a quota of its
+# own. A Mac runs on a dedicated host, which no vCPU quota counts.
+OTHER_QUOTA_SERIES = frozenset({"dl", "f", "g", "gr", "hpc", "inf", "mac", "p", "trn", "u", "vt", "x"})
+SIZE = re.compile(r"(?:metal-)?([0-9]*)xlarge|metal-([0-9]+)xl")
 
 
 def instance_arch(instance_type):
@@ -66,17 +74,45 @@ def instance_arch(instance_type):
     return ARM64 if "g" in found[3] else X86_64
 
 
+def standard_family(instance_type):
+    """Whether the Standard vCPU quotas count `instance_type`. A series this does not know counts, to be safe."""
+    return re.match(r"[a-z]*", str(instance_type))[0] not in OTHER_QUOTA_SERIES
+
+
+def instance_vcpus(instance_type):
+    """The default vCPUs of an EC2 instance type, from its name, or None for a size this does not read (`metal`)."""
+    family, _, size = str(instance_type).partition(".")
+    found = SIZE.fullmatch(size)
+    if found:
+        return 4 * int(found[1] or found[2] or 1)
+    if size == "large":
+        return 2
+    if size == "medium":  # one vCPU, but two for the burstable families
+        return 2 if family.startswith("t") else 1
+    return 2 if size in ("nano", "micro", "small") else None
+
+
 class AwsError(Exception):
     """A failed AWS call. `code` is AWS's error code (or `network`, `bad_reply`, `credentials`); `status` the HTTP
-    status (None when no answer came)."""
+    status (None when no answer came). `may_have_run`: AWS may have done what was asked all the same, on this try or an
+    earlier one of the same call."""
 
     def __init__(self, code, message="", status=None):
         super().__init__(f"{code}: {message}" if message else code)
         self.code, self.message, self.status = code, str(message)[:500], status
+        self.may_have_run = code in ("network", "bad_reply") or ((status or 0) >= 500 and code not in THROTTLED)
 
     @property
     def retryable(self):
         return self.code in RETRYABLE or self.code == "network" or (self.status or 0) >= 500
+
+
+def _error_body(error):
+    """The body of an HTTP error, or nothing when it is cut short: the status alone still says what failed."""
+    try:
+        return error.read()
+    except (http.client.HTTPException, OSError):
+        return b""
 
 
 # ------------------------------------------------------------------ signing
@@ -266,10 +302,12 @@ def _items(element, path):
 
 def _retrying(send, attempts, retry_s, sleep):
     """send(), tried again with exponential backoff while it fails with a retryable AwsError."""
+    may_have_run = False
     for attempt in range(attempts):
         try:
             return send()
         except AwsError as error:
+            error.may_have_run = may_have_run = may_have_run or error.may_have_run
             if not error.retryable or attempt == attempts - 1:
                 raise
             sleep(retry_s * 2 ** attempt)
@@ -300,7 +338,7 @@ class Ec2:
             with self.opener(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            raw = error.read()
+            raw = _error_body(error)
             code, message = "http_" + str(error.code), ""
             try:
                 root = _strip(ElementTree.fromstring(raw))
@@ -309,7 +347,7 @@ class Ec2:
             except ElementTree.ParseError:
                 pass
             raise AwsError(code, message, error.code) from None
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:  # a reply cut short included
             raise AwsError("network", f"{type(error).__name__}: {error}") from None
         try:
             return _strip(ElementTree.fromstring(raw))
@@ -333,7 +371,7 @@ class Ec2:
 
     def describe_instances(self, filters):
         """DescribeInstances with {filter name: [values]}, every page. [{id, state, launch_time, tags, lifecycle,
-        type, private_ip}]."""
+        type, vcpus (None: not said), private_ip}]."""
         params = {"Filter": [{"Name": name, "Value": list(values)} for name, values in filters.items()],
                   "MaxResults": 1000}
         out = []
@@ -349,6 +387,8 @@ class Ec2:
                         "tags": {_text(tag, "key"): _text(tag, "value", "") for tag in _items(item, "tagSet")},
                         "lifecycle": _text(item, "instanceLifecycle", "on-demand"),
                         "type": _text(item, "instanceType"),
+                        "vcpus": (int(_text(item, "cpuOptions/coreCount", "0"))
+                                  * int(_text(item, "cpuOptions/threadsPerCore", "1"))) or None,
                         "private_ip": _text(item, "privateIpAddress"),
                     })
             token = _text(root, "nextToken")
@@ -516,32 +556,34 @@ class Ec2:
                 raise
 
 
-class Ssm:
-    """The SSM API (JSON protocol) for one region: GetParameter only. `endpoint` overrides
-    https://ssm.<region>.amazonaws.com/."""
+class JsonApi:
+    """An AWS API of the JSON protocol for one region. A subclass names its `service` (the endpoint's and the
+    signature's) and the `target` prefix of X-Amz-Target. `endpoint` overrides https://<service>.<region>.amazonaws.com/."""
+
+    service = target = None
 
     def __init__(self, region, credentials, endpoint=None, opener=urllib.request.urlopen, now=time.time,
                  sleep=time.sleep, attempts=5, retry_s=0.5, timeout=30.0):
         self.region, self.credentials = region, credentials
-        self.endpoint = endpoint or f"https://ssm.{region}.amazonaws.com/"
+        self.endpoint = endpoint or f"https://{self.service}.{region}.amazonaws.com/"
         self.opener, self.now, self.sleep = opener, now, sleep
         self.attempts, self.retry_s, self.timeout = max(1, attempts), retry_s, timeout
 
-    def call(self, target, payload):
-        """The parsed JSON answer of AmazonSSM.<target>. Raises AwsError."""
+    def call(self, action, payload):
+        """The parsed JSON answer of `action`. Raises AwsError."""
         body = json.dumps(payload).encode()
-        return _retrying(lambda: self._send(target, body), self.attempts, self.retry_s, self.sleep)
+        return _retrying(lambda: self._send(action, body), self.attempts, self.retry_s, self.sleep)
 
-    def _send(self, target, body):
+    def _send(self, action, body):
         headers = sign("POST", self.endpoint, {"Content-Type": "application/x-amz-json-1.1",
-                                               "X-Amz-Target": "AmazonSSM." + target},
-                       body, self.credentials.get(), self.region, "ssm", self.now())
+                                               "X-Amz-Target": f"{self.target}.{action}"},
+                       body, self.credentials.get(), self.region, self.service, self.now())
         request = urllib.request.Request(self.endpoint, data=body, method="POST", headers=headers)
         try:
             with self.opener(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            raw = error.read()
+            raw = _error_body(error)
             code, message = "http_" + str(error.code), ""
             try:
                 answer = json.loads(raw)
@@ -550,12 +592,18 @@ class Ssm:
             except (ValueError, AttributeError):
                 pass
             raise AwsError(code, message, error.code) from None
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:  # a reply cut short included
             raise AwsError("network", f"{type(error).__name__}: {error}") from None
         try:
             return json.loads(raw)
         except ValueError as error:
             raise AwsError("bad_reply", str(error), 200) from None
+
+
+class Ssm(JsonApi):
+    """The SSM API: GetParameter only."""
+
+    service, target = "ssm", "AmazonSSM"
 
     def get_parameter(self, name):
         """The value of the parameter `name`."""
@@ -563,3 +611,18 @@ class Ssm:
         if not isinstance(value, str) or not value:
             raise AwsError("bad_reply", f"GetParameter {name} named no value", 200)
         return value
+
+
+class ServiceQuotas(JsonApi):
+    """The Service Quotas API: GetServiceQuota only."""
+
+    service, target = "servicequotas", "ServiceQuotasV20190624"
+
+    def get_service_quota(self, service_code, quota_code):
+        """The applied value of an account's quota, rounded down to a whole number."""
+        answer = self.call("GetServiceQuota", {"ServiceCode": service_code, "QuotaCode": quota_code})
+        quota = answer.get("Quota") if isinstance(answer, dict) else None
+        value = quota.get("Value") if isinstance(quota, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise AwsError("bad_reply", f"GetServiceQuota {quota_code} gave no usable value", 200)
+        return int(value)
