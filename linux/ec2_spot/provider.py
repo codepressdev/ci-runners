@@ -461,6 +461,9 @@ class Ec2SpotFleet:
         self.confirming_held = set()  # job ids read back because the pool holds room for them (confirm_held)
         self.confirming = set()  # job ids read back from GitHub for a warm instance (start_confirm), not answered yet
         self.backoff_until = collections.defaultdict(float)  # class -> no launch before
+        self.missed_until = collections.defaultdict(float)  # class -> until when a capacity miss holds its launches
+        # class -> (launches in a row that failed (not for capacity), when the first did, when the last did)
+        self.class_failures = {}
         self.interrupts = collections.deque(maxlen=1000)  # the spot notices, newest last (each also to ctx.interrupted)
         self.full_at = {}  # class -> when plan() last held a launch back only because a limit was reached (full_age_s)
         self.full_by_pool = {}  # class -> whether that limit was the shared pool's, not its own max_instances
@@ -1232,6 +1235,15 @@ class Ec2SpotFleet:
         at = self.full_at.get(kind)
         return None if at is None else round(max(0.0, self.clock() - at), 1)
 
+    def launch_failures(self, kind):
+        """The class's own launches that failed in a row (not for capacity) since its last successful one, when the
+        first of them did (None: none has), and whether they alone are why it is in a launch backoff now. A failure more
+        than capacity.FAILURE_RUN_GAP_S after the class's previous one starts a new run: with the shared pool full a
+        class may launch nothing for a long time, and two lone failures are not a sustained one."""
+        count, since, _ = self.class_failures.get(kind, (0, None, None))
+        return {"count": count, "since": since,
+                "backing_off": self.missed_until[kind] <= self.clock() < self.backoff_until[kind]}
+
     def shared_limit(self, kind):
         """The classes that share the limit the class was last full by: every one of them with the pool on, so that a
         job any of them bound shows the fleet works. None: the limit was its own max_instances, or it never was full."""
@@ -1482,6 +1494,7 @@ class Ec2SpotFleet:
                 self.counters["capacity_misses"] += 1
                 self.note_attempt(class_, "capacity_miss")
                 self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
+                self.missed_until[class_] = self.backoff_until[class_]
                 self.last_error = {"code": "capacity", "detail": f"no capacity for {class_} in any market",
                                    "at": self.clock(), "where": "launch"}
                 self.class_errors[class_] = self.last_error
@@ -1594,6 +1607,11 @@ class Ec2SpotFleet:
 
     def launch_failed(self, class_, error):
         self.failure_streak += 1
+        now = self.clock()
+        count, since, last = self.class_failures.get(class_, (0, now, now))
+        if now - last > capacity.FAILURE_RUN_GAP_S:
+            count, since = 0, now
+        self.class_failures[class_] = (count + 1, since, now)
         self.counters["launch_failures"] += 1
         self.backoff_until[class_] = self.clock() + self.settings["launch_backoff_s"]
         self.note_attempt(class_, "launch_failed")
@@ -1602,6 +1620,7 @@ class Ec2SpotFleet:
 
     def launched(self, job, class_, token_hash, instance_id, market, instance_type, warm=False):
         self.failure_streak = self.capacity_streak = 0
+        self.class_failures.pop(class_, None)
         self.counters[f"launched_{market}"] += 1
         self.note_attempt(class_, "launched")
         if warm:

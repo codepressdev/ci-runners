@@ -601,6 +601,64 @@ class FullPluginClassTests(GuardCase):
                 self.assertEqual(self.routes_on(), [])
                 self.assertEqual(self.flips()[-1]["reasons"], [f"queued_unserved:{SPOT}:780s"])
 
+    def fail_launch(self, count=1, since_s=0.0, **failures):
+        """The full class's row as the fleet reports it in the backoff after `count` failed launches."""
+        self.rows[SPOT].update(live=False, launch_failures={
+            "count": count, "since": None if since_s is None else self.clock() - since_s, "backing_off": True, **failures})
+
+    def test_a_brief_launch_failure_leaves_a_full_class_full(self):
+        self.arm()
+        self.fill()
+        self.p95, self.waits = 780.0, {SPOT: (8, 780.0)}
+        self.tick()
+        self.fail_launch()
+        for age in (15.0, 30.0, 45.0, 60.0):  # launch_backoff_s: nothing waits for room meanwhile
+            self.rows[SPOT]["full_age_s"] = age
+            self.tick()
+            self.assertOn()
+            self.assertEqual(self.state()["reasons"], [])
+        self.rows[SPOT].update(live=True, full_age_s=0.0, launch_failures={
+            "count": 0, "since": None, "backing_off": False})  # AWS answers again
+        self.run_for(600)
+        self.assertOn()
+        self.assertEqual(len(self.flips()), 1)
+
+    def test_a_launch_backoff_is_judged_by_the_class_own_failures(self):
+        cases = {
+            "two in a row": (lambda: self.fail_launch(2, 119.0), True),
+            "no start time": (lambda: self.fail_launch(1, None), True),
+            "three in a row": (lambda: self.fail_launch(3), False),
+            "failing for failure_hold_s": (lambda: self.fail_launch(1, 120.0), False),
+            "a capacity miss": (lambda: self.fail_launch(1, backing_off=False), False),
+            "an unreadable count": (lambda: self.fail_launch(None), False),
+            "an unreadable entry": (lambda: self.rows[SPOT].update(live=False, launch_failures=[1]), False),
+            "not full lately": (lambda: (self.fail_launch(), self.rows[SPOT].update(full_age_s=121.0)), False),
+            "never full": (lambda: (self.fail_launch(), self.rows[SPOT].update(full_age_s=None)), False),
+            "no job bound": (lambda: (self.fail_launch(), self.bound.update({SPOT: 0})), False),
+            "held for failures": (lambda: (self.fail_launch(), self.held_classes.update({SPOT: True})), False),
+            "an unhealthy fleet": (lambda: (self.fail_launch(), self.fleet.update(healthy=False)), False),
+        }
+        for name, (change, full) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.arm()
+                self.fill()
+                change()
+                self.tick(0)
+                if full:
+                    self.assertOn()
+                else:
+                    self.assertEqual(self.routes_on(), [])
+                    self.assertIn(f"queued_unserved:{SPOT}:780s", self.flips()[-1]["reasons"])
+
+    def test_a_slow_p95_is_read_the_same_way_in_a_launch_backoff(self):
+        for count, reasons in ((1, []), (3, ["slow_start:p95=780.0s:n=10"])):
+            with self.subTest(count=count):
+                self.fill()
+                self.unserved, self.p95, self.waits = {}, 780.0, {SPOT: (8, 780.0)}
+                self.fail_launch(count)
+                self.assertEqual(route_guard.judge(self.guard.cfg, self.probe_scheduler()[0], {})[1], reasons)
+
     def share(self, *kinds):
         for kind in kinds:
             self.rows[kind].update(full_age_s=0.0, shared_limit=[SPOT, self.OTHER])

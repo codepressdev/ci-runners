@@ -12,6 +12,10 @@ Errors: a provider raises ProviderError (fcd's FcdError is one) with a short `co
 means "no room right now", which the scheduler backs off from without counting a failure.
 """
 
+# A failure more than this long after the class's previous one starts a new run of failures: a lone
+# failure, a quiet class, then another failure hours later is two transient failures, not a sustained one.
+FAILURE_RUN_GAP_S = 600.0
+
 
 class ProviderError(Exception):
     def __init__(self, code, detail=""):

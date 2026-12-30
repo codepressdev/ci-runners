@@ -73,11 +73,13 @@ class Ec2ClientTests(unittest.TestCase):
         self.assertEqual(len(self.ec2.actions()), 7)
 
     def test_any_other_4xx_fails_at_once_with_the_aws_error_code(self):
-        self.ec2.fail = [(400, "InvalidParameterValue")]
-        with self.assertRaises(aws.AwsError) as caught:
-            self.client.create_tags(["i-1"], {"a": "b"})
-        self.assertEqual((caught.exception.code, caught.exception.status), ("InvalidParameterValue", 400))
-        self.assertEqual(self.ec2.actions(), ["CreateTags"])
+        for status, code in ((400, "InvalidParameterValue"), (403, "UnauthorizedOperation"), (409, "SomeConflict")):
+            with self.subTest(code):
+                self.ec2.fail, self.ec2.calls = [(status, code)], []
+                with self.assertRaises(aws.AwsError) as caught:
+                    self.client.create_tags(["i-1"], {"a": "b"})
+                self.assertEqual((caught.exception.code, caught.exception.status), (code, status))
+                self.assertEqual(self.ec2.actions(), ["CreateTags"])
         self.assertEqual(self.sleeps, [])
 
     def test_a_wrong_signature_is_refused_by_the_fake(self):

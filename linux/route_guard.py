@@ -165,6 +165,13 @@ starts) is live, is not held for failures and was full within `latency_window_s`
 still health. It need not have bound a job lately, because its slow starts stay in the window after its queue has
 drained. A status without the field is judged as before it existed.
 
+One failed launch does not make a full class unhealthy. It puts the class in a launch backoff, so `live` is false, but
+both rules above still read the class as live while `remote.classes.<class>.launch_failures` says its own failed launches
+are all that holds it back (`backing_off`; not a capacity miss), the fleet is healthy, and the failures are not sustained:
+fewer than `failure_hold_streak` (3) in a row since the class's last successful launch, the first one under
+`failure_hold_s` (120) ago. The count is the class's own, so another class's launches cannot hide one that always fails.
+A failure more than 600 s after the class's previous one starts a new row, as for a mint/create backoff.
+
 Does nothing unless `route_guard.enabled` is true in `<root>/config.json`.
 
 A guard on the server cannot see the server die, so `offhost-probe` and
@@ -778,9 +785,10 @@ def unserved_explained(cfg, status, kind, age, view):
 
 
 def full_ages(cfg, status, held):
-    """Controller-only mode: {class: seconds since it was last full} for the plugin classes that are live and not `held`
-    for failures (admission_view's), or None when the status does not say (an older scheduler, a plugin without
-    `full_age_s`) and on a pool host. A class that never was full or has an unreadable age is left out."""
+    """Controller-only mode: {class: seconds since it was last full} for the plugin classes that are live, or not live
+    only for a brief launch failure (launch_failed_briefly), and not `held` for failures (admission_view's), or None when
+    the status does not say (an older scheduler, a plugin without `full_age_s`) and on a pool host. A class that never
+    was full or has an unreadable age is left out."""
     remote = status.get("remote") if cfg.controller else None
     rows = remote.get("classes") if isinstance(remote, dict) else None
     rows = {kind: row for kind, row in (rows if isinstance(rows, dict) else {}).items()
@@ -788,7 +796,18 @@ def full_ages(cfg, status, held):
     if not rows:
         return None
     return {kind: row["full_age_s"] for kind, row in rows.items()
-            if row.get("live") is True and kind not in held and is_number(row["full_age_s"])}
+            if (row.get("live") is True or launch_failed_briefly(cfg, status, kind))
+            and kind not in held and is_number(row["full_age_s"])}
+
+
+def launch_failed_briefly(cfg, status, kind):
+    """Whether a plugin class is in a launch backoff only because its own launches failed (`launch_failures`), in a
+    healthy fleet, and those failures are not sustained: the limits of a mint/create backoff (admission_view). False
+    when the status does not say (an older scheduler, another plugin)."""
+    remote = status["remote"]
+    failures = remote["classes"][kind].get("launch_failures")
+    return (remote.get("healthy") is True and isinstance(failures, dict) and failures.get("backing_off") is True
+            and not sustained({kind: failures}, kind, float(status["now"]), cfg.failure_hold_streak, cfg.failure_hold_s))
 
 
 def bound_under_limit(status, health_window, kind):

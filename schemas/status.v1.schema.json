@@ -1503,6 +1503,26 @@
                 },
                 "description": "the classes, this one included, that share the limit the class was last full by (ec2_spot with vcpu_pool: every class of the provider). The route guard takes a job any of them bound as the sign that a full class's fleet works. Absent when that limit is the class's own, or it never was full"
               },
+              "launch_failures": {
+                "type": "object",
+                "description": "the class's own failed launches (not capacity misses). The route guard reads a full class as full through a launch backoff while these are few and recent. Absent from a scheduler before it, or a plugin that does not say",
+                "required": ["count", "since", "backing_off"],
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "launches in a row that failed since the class's last successful launch, or since the scheduler started; a failure more than 600 s after the previous one starts again at 1"
+                  },
+                  "since": {
+                    "type": ["number", "null"],
+                    "description": "when the first of them failed (epoch seconds); null: none has"
+                  },
+                  "backing_off": {
+                    "type": "boolean",
+                    "description": "the class is in a launch backoff now, and only because of failed launches"
+                  }
+                }
+              },
               "untrusted_queued": {
                 "type": "integer",
                 "minimum": 0

@@ -17,8 +17,8 @@ call it.
   from the type's name alone (no call). `instance_vcpus(type)` and `standard_family(type)` read its size and whether
   the Standard vCPU quotas count it the same way.
 
-A throttled answer, a 5xx or a broken connection is tried again with exponential backoff, up to `attempts` times; any
-other 4xx fails at once as AwsError with AWS's error code.
+A throttled answer, a RetryableConflict, a 5xx or a broken connection is tried again with exponential backoff, up to
+`attempts` times; any other 4xx fails at once as AwsError with AWS's error code.
 """
 
 import base64
@@ -42,7 +42,10 @@ ALGORITHM = "AWS4-HMAC-SHA256"
 THROTTLED = frozenset({
     "RequestLimitExceeded", "Throttling", "ThrottlingException", "RequestThrottled", "TooManyRequestsException",
 })
-RETRYABLE = THROTTLED | {"ServiceUnavailable", "Unavailable", "InternalError", "InternalFailure"}
+RETRYABLE = THROTTLED | {
+    "ServiceUnavailable", "Unavailable", "InternalError", "InternalFailure",
+    "RetryableConflict",  # a launch template changed by two calls at once: this one was refused and did nothing
+}
 
 
 # The architectures an image and an instance type can have, by EC2's names for an image's (DescribeImages).

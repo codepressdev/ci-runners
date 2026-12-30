@@ -23,9 +23,12 @@ import importlib
 import json_schema
 import providers
 import providers_test
+import route_guard
+import route_guard_test
 import scheduler
-from ec2_spot import busy_hour, fake_ec2, provider
-from scheduler_test import payload
+import scheduler_test
+from ec2_spot import aws, busy_hour, fake_ec2, provider
+from scheduler_test import iso, payload
 from ec2_spot.provider import TAG_CLASS, TAG_CONFIGURED, TAG_DEPLOYMENT, TAG_JOB, TAG_MARKET, TAG_TOKEN
 
 PROVIDER = "spot"
@@ -993,6 +996,69 @@ class HealthTests(FleetCase):
         await self.plan({KIND: 1})
         self.assertEqual(self.fleet.health()["healthy"], True)
 
+    async def test_a_template_version_conflict_is_tried_again_like_a_throttle(self):
+        self.queue(1)
+        self.ec2.fail_actions["CreateLaunchTemplateVersion"] = [(409, "RetryableConflict")]
+        await self.plan({KIND: 1})
+        self.assertEqual(len(self.ec2.instances), 1)
+        self.assertEqual(self.fleet.counters["launch_failures"], 0)
+        self.assertEqual(self.ec2.actions("CreateLaunchTemplateVersion"), ["CreateLaunchTemplateVersion"] * 2)
+        self.assertEqual(list(self.ec2.versions["lt-0abc"]), [1])  # the template's own: none left over
+        self.queue(2)
+        tries = []
+        for code in ("RequestLimitExceeded", "RetryableConflict"):  # on every try
+            self.ec2.calls.clear()
+            self.ec2.fail_actions["CreateLaunchTemplateVersion"] = [(409, code)] * 20
+            await self.plan({KIND: 1})
+            await self.plan({KIND: 1})
+            tries.append(self.ec2.actions())
+            self.clock.advance(61)
+        self.assertEqual(tries, [["CreateLaunchTemplateVersion"] * self.fleet.settings["aws_attempts"]] * 2)
+        self.assertEqual(self.fleet.counters["launch_failures"], 2)
+
+    async def test_a_class_counts_its_own_failed_launches_until_one_succeeds(self):
+        self.queue(1, 2)
+        self.queue(3, kind=OTHER, labels=OTHER_LABELS)
+        none = {"count": 0, "since": None, "backing_off": False}
+        self.assertEqual(self.fleet.launch_failures(KIND), none)
+        began = self.clock()
+        for count in (1, 2):
+            self.ec2.fail = [(403, "UnauthorizedOperation")]
+            await self.plan({KIND: 1})
+            self.assertEqual(self.fleet.launch_failures(KIND), {"count": count, "since": began, "backing_off": True})
+            self.assertEqual((self.fleet.live(KIND), self.fleet.headroom(KIND)), (False, 0))  # no placement
+            self.clock.advance(30)
+            launches = len(self.ec2.params("CreateFleet"))
+            await self.plan({KIND: 1})  # nor a launch, until the backoff ends
+            self.assertEqual(len(self.ec2.params("CreateFleet")), launches)
+            self.clock.advance(31)
+            self.assertIs(self.fleet.launch_failures(KIND)["backing_off"], False)
+        await self.plan({OTHER: 1})
+        self.assertEqual(self.fleet.health()["launch_failure_streak"], 0)
+        self.assertEqual((self.fleet.launch_failures(KIND)["count"], self.fleet.launch_failures(OTHER)), (2, none))
+        self.ec2.spot_capacity = self.ec2.on_demand_capacity = False
+        await self.plan({KIND: 1})  # a capacity miss is no failed launch, and its backoff is not one's either
+        self.assertEqual(self.fleet.launch_failures(KIND), {"count": 2, "since": began, "backing_off": False})
+        self.assertIs(self.fleet.live(KIND), False)
+        self.clock.advance(30)
+        self.fleet.launch_failed(KIND, aws.AwsError("UnauthorizedOperation", "", 403))  # one that was on the way
+        self.assertIs(self.fleet.launch_failures(KIND)["backing_off"], False)  # the miss still holds the class too
+        self.clock.advance(31)
+        self.assertIs(self.fleet.launch_failures(KIND)["backing_off"], True)
+        self.ec2.spot_capacity = True
+        self.clock.advance(30)
+        await self.plan({KIND: 1})
+        self.assertEqual(self.fleet.launch_failures(KIND), none)
+
+    async def test_a_run_of_failed_launches_ends_only_after_a_gap_since_the_last_one(self):
+        error, began = aws.AwsError("UnauthorizedOperation", "", 403), self.clock()
+        for count, gap_s in ((1, 0), (2, 400), (3, 400), (4, 600)):  # one run, though longer than the gap
+            self.clock.advance(gap_s)
+            self.fleet.launch_failed(KIND, error)
+            self.assertEqual(self.fleet.launch_failures(KIND), {"count": count, "since": began, "backing_off": True})
+        self.clock.advance(601)
+        self.fleet.launch_failed(KIND, error)
+        self.assertEqual(self.fleet.launch_failures(KIND), {"count": 1, "since": self.clock(), "backing_off": True})
 
     async def test_a_class_is_full_only_while_a_limit_holds_demand_back(self):
         self.queue(1, 2, 3)
@@ -2516,6 +2582,174 @@ class SchedulerTests(providers_test.PluginCase):
                           remote["classes"][KIND]["full_age_s"]), (True, 0, 0.0))
         published = json.loads((Path(__file__).parents[2] / "schemas/status.v1.schema.json").read_text())
         self.assertEqual(json_schema.errors({"$ref": "#/$defs/remote", "$defs": published["$defs"]}, remote), [])
+
+    async def guarded(self, *pooled):
+        """The real route guard over the real scheduler's status, every route on: KIND full with jobs running and
+        waiting, OTHER with room. With `pooled` classes too, all of them share a full vCPU pool, KIND's jobs run and
+        one of each other class waits. `self.github.vars` are the routes."""
+        classes = self.raw["providers"]["plugins"][0]["settings"]["classes"]
+        kinds = (KIND, OTHER, *pooled)
+        for kind in kinds[1:]:
+            classes[kind] = {"max_instances": 50, "instance_types": ["m7i.large"]}
+            self.raw["classes"].append({"name": kind, "provider": PROVIDER, "labels": [*LABELS[:3], kind]})
+        if pooled:
+            self.raw["providers"]["plugins"][0]["settings"]["vcpu_pool"] = {"endpoint_url": self.ec2.url,
+                                                                            "on_demand_reserve_vcpus": 0}
+            self.ec2.quotas = {"spot": 4, "on-demand": 0}  # two m7i.large
+        self.raw["providers"]["plugins"][0]["settings"]["aws_retry_s"] = 0
+        self.sched = self.make()
+        self.sched.fork_check_at = float("inf")  # the setting read as off stays so
+        self.fleet = self.sched.remote
+        self.addCleanup(self.fleet.executor.shutdown)
+        routes = {f"RUNNER_{kind[-1].upper()}": kind for kind in kinds}
+        cfg = route_guard.Config(repo="o/r", app={}, root=self.tmp, status_url="", enabled=True, controller=True,
+                                 classes=kinds, known_classes=kinds, routes=routes,
+                                 labels={kind: [kind] for kind in kinds},
+                                 reconcile_stale_s=1e9)  # no reconcile runs here
+        self.github = route_guard_test.FakeGithub()
+        self.guard = route_guard.Guard(
+            cfg, route_guard.Variables("o/r", route_guard_test.Token(), self.github, routes=routes), clock=self.clock,
+            scheduler_probe=lambda: (self.sched.status(), None), fcd_probe=lambda: None,
+            public_probe=lambda: (False, ""), root_free_probe=lambda: 695 * route_guard.GB)
+        patch = mock.patch.object(route_guard, "log")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.guard.tick()
+        self.clock.advance(cfg.restore_after_s)
+        self.guard.tick()
+        self.assertEqual(sorted(self.github.vars), sorted(routes))
+        for job_id in range(1, 9):
+            kind = kinds[job_id - 2] if pooled and 2 < job_id < 5 else KIND
+            self.job(job_id, "queued", [*LABELS[:3], kind])
+        await self.settle()
+        await self.run_guarded(120)
+        self.assertEqual(sorted(self.guard.full), sorted(kinds) if pooled else [KIND])
+
+    def job(self, job_id, action, labels=LABELS, **extra):
+        self.gh.jobs[job_id] = {"id": job_id, "status": action, "labels": labels}
+        queued = {"created_at": iso(self.clock() - scheduler_test.T0)} if action == "queued" else {}
+        self.sched.on_webhook("workflow_job",
+                              payload(job_id, action, labels=labels, run_id=job_id, **{**queued, **extra}))
+
+    async def run_guarded(self, seconds):
+        """The scheduler and the guard, every 5 s; a job starts on its machine as soon as it has one."""
+        for _ in range(seconds // 5):
+            self.clock.advance(5)
+            await self.settle(passes=2)
+            for vm in list(self.sched.vms):
+                waiting = [job_id for job_id, record in self.gh.jobs.items()
+                           if record["status"] == "queued" and vm.kind in record["labels"]]
+                if vm.job_id is None and vm.runner_name and waiting:
+                    self.job(waiting[0], "in_progress", self.gh.jobs[waiting[0]]["labels"], runner=vm.runner_name)
+            self.guard.tick()
+
+    def finish(self, kind=KIND):
+        vm = next(vm for vm in self.sched.vms if vm.kind == kind)
+        self.job(vm.job_id, "completed", self.gh.jobs[vm.job_id]["labels"], runner=vm.runner_name)
+
+    def refusing(self, kind):
+        """AWS refuses every launch of `kind`, and no other."""
+        create_fleet = self.fleet.ec2.create_fleet
+
+        def refuse(request):
+            if {"Key": TAG_CLASS, "Value": kind} in request["TagSpecification"][0]["Tag"]:
+                raise aws.AwsError("UnauthorizedOperation", "", 403)
+            return create_fleet(request)
+
+        return mock.patch.object(self.fleet.ec2, "create_fleet", refuse)
+
+    async def finish_and_fail(self):
+        """The oldest job ends, and the launch its room allows fails (once usage is read again, with the pool on)."""
+        before = self.fleet.counters["launch_failures"]
+        self.finish(self.sched.vms[0].kind)
+        for _ in range(12):
+            await self.run_guarded(5)
+            if self.fleet.counters["launch_failures"] > before:
+                return
+        self.fail("no launch failed")
+
+    async def test_one_failed_launch_of_a_full_class_leaves_the_routes_on(self):
+        await self.guarded()
+        cases = {"a throttle": [(503, "RequestLimitExceeded")] * 5, "a 500": [(500, "InternalError")] * 5,
+                 "a 403": [(403, "UnauthorizedOperation")]}
+        for failures, (name, fail) in enumerate(cases.items(), 1):
+            with self.subTest(name):
+                self.ec2.fail_actions["CreateLaunchTemplateVersion"] = list(fail)
+                self.finish()
+                await self.run_guarded(15)
+                self.assertEqual(self.fleet.counters["launch_failures"], failures)
+                self.assertIs(self.fleet.live(KIND), False)
+                await self.run_guarded(120)
+                self.assertEqual(sorted(self.github.vars), ["RUNNER_X", "RUNNER_Y"])
+                self.assertEqual(self.fleet.launch_failures(KIND)["count"], 0)  # launched again
+
+    async def test_one_failed_launch_while_the_shared_pool_is_full_leaves_every_route_on(self):
+        await self.guarded("spot-z")
+        self.ec2.fail_actions["CreateLaunchTemplateVersion"] = [(403, "UnauthorizedOperation")]
+        self.finish()
+        await self.run_guarded(15)
+        self.assertEqual((self.fleet.launch_failures(OTHER)["count"], self.fleet.live(OTHER)), (1, False))
+        for _ in range(4):  # the others take the room; then the failed class launches again
+            await self.run_guarded(60)
+            self.assertEqual(sorted(self.github.vars), ["RUNNER_X", "RUNNER_Y", "RUNNER_Z"])
+            self.finish(self.sched.vms[0].kind)
+        self.assertEqual(self.fleet.launch_failures(OTHER)["count"], 0)
+
+    async def test_three_failed_launches_in_a_row_of_one_class_unset_every_route_while_the_shared_pool_is_full(self):
+        await self.guarded("spot-z")
+        self.fleet.settings["launch_backoff_s"] = 10  # three failures well within failure_hold_s
+        with self.refusing(OTHER):
+            for count in (1, 2, 3):
+                self.assertEqual(sorted(self.github.vars), ["RUNNER_X", "RUNNER_Y", "RUNNER_Z"])
+                await self.finish_and_fail()
+                failures = self.fleet.launch_failures(OTHER)
+                self.assertEqual(failures["count"], count)
+                self.assertIs(self.fleet.health()["healthy"], True)
+                self.assertLess(self.clock() - failures["since"], self.guard.cfg.failure_hold_s)
+                if count < 3:
+                    await self.run_guarded(10)  # the others launch
+        self.assertEqual(self.github.vars, {})
+
+    async def two_failures(self, gap_s):
+        """OTHER fails a launch, has no job for a while, and fails its next launch `gap_s` later; none succeeds. The
+        shared pool stays full throughout, and the other classes keep launching."""
+        await self.guarded("spot-z")
+        with self.refusing(OTHER):
+            await self.finish_and_fail()
+            self.job(3, "completed", OTHER_LABELS)  # cancelled
+            for _ in range(4):  # the other classes' backlog of five takes the room
+                await self.run_guarded(gap_s // 5)
+                self.finish(self.sched.vms[0].kind)
+            await self.run_guarded(gap_s // 5 - 100)
+            self.job(20, "queued", OTHER_LABELS)
+            await self.run_guarded(100)
+            self.assertEqual(self.fleet.launch_failures(OTHER)["count"], 1)
+            await self.finish_and_fail()
+            await self.run_guarded(45)
+        self.assertEqual((self.fleet.counters["launch_failures"], self.fleet.live(OTHER)), (2, False))
+
+    async def test_two_failed_launches_far_apart_leave_every_route_on(self):
+        await self.two_failures(700)
+        self.assertEqual(self.fleet.launch_failures(OTHER)["count"], 1)
+        self.assertEqual(sorted(self.github.vars), ["RUNNER_X", "RUNNER_Y", "RUNNER_Z"])
+
+    async def test_two_failed_launches_less_than_a_run_gap_apart_unset_every_route(self):
+        await self.two_failures(550)
+        self.assertEqual(self.fleet.launch_failures(OTHER)["count"], 2)
+        self.assertEqual(self.github.vars, {})
+
+    async def test_a_class_whose_launches_keep_failing_unsets_the_routes_while_another_one_launches(self):
+        await self.guarded()
+        with self.refusing(KIND):
+            self.finish()
+            for job_id in range(100, 112):  # OTHER launches every 15 s
+                self.job(job_id, "queued", OTHER_LABELS)
+                await self.run_guarded(15)
+                self.assertIs(self.fleet.health()["healthy"], True)
+                if job_id == 102:
+                    self.assertEqual(sorted(self.github.vars), ["RUNNER_X", "RUNNER_Y"])  # brief so far
+        self.assertEqual(self.fleet.counters["launched_spot"], 14)
+        self.assertEqual(self.github.vars, {})
 
     async def test_the_status_publishes_the_shared_pool_in_the_published_shape(self):
         spot = self.raw["providers"]["plugins"][0]["settings"]

@@ -111,9 +111,7 @@ CLOCK_SKEW_S = 60.0  # a guard state written further ahead of this clock is a ba
 # `LONGEST_PUBLISHED`). Below 20 starts a nearest-rank p95 is the single slowest job.
 LONGEST_WAITS = 5
 RUNNER_HEALTH_WINDOWS_S = (300, *LATENCY_WINDOWS_S)
-# A failure more than this long after the class's previous one starts a new failure_streak run: a lone
-# failure, a quiet class, then another failure hours later is two transient failures, not a sustained one.
-FAILURE_RUN_GAP_S = 600.0
+FAILURE_RUN_GAP_S = capacity.FAILURE_RUN_GAP_S  # when a failure starts a new failure_streak run
 # A runner mint (generate-jitconfig) that fails on a transient network error is tried again before the booted VM is
 # thrown away: at most MINT_ATTEMPTS calls per VM, waiting MINT_RETRY_S[n] after the (n+1)th failure. Everything
 # from the first call to the last answer (calls, waits, a 409's clean-up) fits in MINT_RETRY_BUDGET_S: an attempt
@@ -5292,6 +5290,7 @@ class Scheduler:
         that says it, how long ago the class was last full (a limit held a start back) and which classes share that
         limit."""
         full_age_s = getattr(self.remote, "full_age_s", None)
+        launch_failures = getattr(self.remote, "launch_failures", None)
         shared_limit = getattr(self.remote, "shared_limit", None)
         view = {**self.remote.health(), "fork_pr_workflows": self.fork_runs,
                 "starts_allowed": self.remote_starts_allowed(), "classes": {}}
@@ -5301,6 +5300,7 @@ class Scheduler:
                 "live": self.remote.live(kind),
                 "headroom": self.remote.headroom(kind),
                 **({"full_age_s": full_age_s(kind)} if full_age_s is not None else {}),
+                **({"launch_failures": launch_failures(kind)} if launch_failures is not None else {}),
                 **({"shared_limit": shared} if shared_limit is not None and (shared := shared_limit(kind)) else {}),
                 "untrusted_queued": sum(job.trusted is False for job in queued),
                 "untrusted_runs": sorted({job.run_id for job in queued if job.trusted is False and job.run_id}),

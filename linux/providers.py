@@ -47,6 +47,10 @@ What the scheduler calls on the fleet:
   /status.json carries it, and on a controller-only host the route guard reads such a class as full, not unhealthy
   (route_guard.py). It is an age and not a flag because a full class has room for a moment whenever a machine leaves.
   Without it a full class is judged like any other class whose jobs wait.
+- optional `launch_failures(class)` -> {"count", "since", "backing_off"}: the class's own launches that failed in a
+  row since its last successful one, when the first of them did (None: none has), and whether they alone are why the
+  class is not `live` now. Failures far apart are not one row (capacity.FAILURE_RUN_GAP_S). The route guard then still
+  reads a full class as full through a brief failure. Without it a class that is not `live` is never full.
 - optional `shared_limit(class)` -> [class, ...] or None: the classes, this one included, whose machines count towards
   the limit it was last full by; None when that limit is its own. Such a class may bind no job for a long time while
   the others hold the room, so the route guard takes a job any of them bound as the sign that the fleet works.
