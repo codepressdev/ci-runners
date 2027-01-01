@@ -5,6 +5,7 @@ Each case runs a real `git` client against the mirror's HTTP server on an epheme
 loopback port, with the upstream a bare repository in a temporary directory.
 """
 
+import base64
 import concurrent.futures
 import contextlib
 import gzip
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock as mock
 import urllib.error
@@ -53,6 +55,86 @@ def git(cwd, *args, check=True):
     if check and done.returncode:
         raise AssertionError("git %s failed: %s" % (" ".join(args), done.stderr))
     return done
+
+
+def until(condition, seconds=20):
+    """Wait for something another process does; True once it holds."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def processes(marker):
+    """{pid: command line} of the processes (not this one) whose arguments contain marker."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        with contextlib.suppress(OSError):
+            line = Path("/proc", pid, "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            if marker in line and int(pid) != os.getpid():
+                found[int(pid)] = line
+    return found
+
+
+class FlakyUpstream(http.server.ThreadingHTTPServer):
+    """A git server over HTTP that misbehaves as told. `plan` has one entry per fetch (each opens with a GET of
+    info/refs): "ok", "hang" (never answers), "stall" (half a pack, then nothing) or "cut" (half a pack, then closed)."""
+
+    daemon_threads = True
+
+    def __init__(self, repository, plan):
+        super().__init__(("127.0.0.1", 0), self.Handler)
+        self.repository, self.plan, self.now = Path(repository), list(plan), "ok"
+        self.released, self.silent, self.logins = threading.Event(), threading.Event(), []
+        self.address = "127.0.0.1:%d" % self.server_address[1]
+        self.url = "http://%s/%s" % (self.address, self.repository.name)
+        threading.Thread(target=self.serve_forever, args=(0.02,), daemon=True).start()
+
+    def close(self):
+        self.released.set()
+        self.shutdown()
+        self.server_close()
+
+    def handle_error(self, request, client_address):  # clients are cut off on purpose
+        pass
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def hold(self):
+            self.server.silent.set()
+            self.server.released.wait(60)
+
+        def do_GET(self):
+            self.server.logins.append(self.headers.get("Authorization"))
+            self.server.now = self.server.plan.pop(0)
+            self.answer()
+
+        def do_POST(self):
+            self.answer()
+
+        def answer(self):
+            if self.server.now == "hang":
+                return self.hold()
+            path, _, query = self.path.partition("?")
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            env = dict(GIT_ENV, GIT_PROJECT_ROOT=str(self.server.repository.parent), GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path,
+                       REQUEST_METHOD=self.command, QUERY_STRING=query, CONTENT_LENGTH=str(len(body)),
+                       CONTENT_TYPE=self.headers.get("Content-Type", ""), GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+                       HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""))
+            head, _, data = subprocess.run(["git", "http-backend"], env=env, input=body, capture_output=True).stdout.partition(b"\r\n\r\n")
+            self.send_response(200)
+            for line in head.decode().splitlines():
+                self.send_header(*line.split(": ", 1))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.server.now != "ok" and b"PACK" in data:
+                self.wfile.write(data[: len(data) // 2])
+                return self.hold() if self.server.now == "stall" else None
+            self.wfile.write(data)
 
 
 class MirrorCase(unittest.TestCase):
@@ -208,21 +290,25 @@ class MirrorCase(unittest.TestCase):
                     self.mirror.ensure_objects(name, [wanted])
                 self.assertEqual(missing(name, [wanted]), [])
 
-    def concurrent_fetches_by_id(self, callers, fetch_result=None):
+    def concurrent_fetches_by_id(self, callers, fetch_result=None, timeouts=0):
         """`callers` threads ask for one commit the mirror lacks while the first one's `git fetch` by id is held open
-        until the others have joined it. Returns (fetches by id run, one result per caller: None or the exception)."""
+        until the others have joined it. The first `timeouts` tries run out of time. Returns (fetches by id run, one
+        result per caller: None or the exception)."""
         self.fetches_by_id = getattr(self, "fetches_by_id", 0) + 1
         git(self.work, "checkout", "--quiet", "--detach")
         merge = self.commit("pull request merge commit %d" % self.fetches_by_id)
         git(self.work, "push", "--quiet", "origin", "HEAD:refs/pull/%d/merge" % self.fetches_by_id)
         released = threading.Event()
-        fetches = []
+        fetches, self.limits = [], []
         real_run = self.mirror.run
 
         def held(argv, **kwargs):
             if "fetch" in argv and any(gitmirror.ANCHOR_PREFIX in part for part in argv):
                 fetches.append(argv)
+                self.limits.append(kwargs["timeout"])
                 released.wait(30)
+                if len(fetches) <= timeouts:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
                 if fetch_result is not None:
                     return fetch_result
             return real_run(argv, **kwargs)
@@ -294,6 +380,193 @@ class MirrorCase(unittest.TestCase):
         self.mirror.ensure_objects("owner/repo", [merge])
         self.assertEqual(self.mirror.missing("owner/repo", [merge]), [])
         self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
+
+    def test_callers_waiting_on_one_fetch_by_id_share_its_second_try(self):
+        for timeouts in (1, 2):
+            with self.subTest(timeouts=timeouts), mock.patch.object(gitmirror, "log") as logged:
+                merge, fetches, results = self.concurrent_fetches_by_id(4, timeouts=timeouts)
+                self.assertEqual(len(fetches), 2)
+                self.assertEqual(fetches[0], fetches[1])
+                self.assertEqual(self.limits, [30, 45])
+                events = [(args[0], fields.get("attempt"), fields.get("tries")) for args, fields in logged.call_args_list]
+                if timeouts == 1:
+                    self.assertEqual(results, [None] * 4)
+                    self.assertEqual(self.mirror.missing("owner/repo", [merge]), [])
+                    self.assertEqual(events[-2:], [("mirror_fetch_gave_up", 1, None), ("mirror_fetched_objects", None, 2)])
+                else:
+                    self.assertIsInstance(results[0], gitmirror.MirrorError)
+                    self.assertIn("after 2 tries", str(results[0]))
+                    self.assertEqual(results, [results[0]] * 4)
+                    self.assertEqual(events[-2:], [("mirror_fetch_gave_up", 1, None), ("mirror_fetch_gave_up", 2, None)])
+                self.assertEqual((self.mirror.inflight, self.mirror.waiting), ({}, {}))
+        # CI jobs drop a mirror that is silent for 90 s: the error must reach them before that.
+        stops = len(self.limits) * (gitmirror.STOP_SECONDS + gitmirror.KILL_WAIT_SECONDS)
+        self.assertLess(sum(self.limits) + stops, 90)
+
+    def test_a_slow_login_token_takes_its_time_from_the_tries(self):
+        """GitHub's API can be slow when its git connections hang: a job still hears back within its 90 s."""
+        self.mirror.ensure("owner/repo")
+        self.mirror.repos["owner/repo"] = "https://github.com/owner/upstream.git"
+        real_run = self.mirror.run
+        for waits, limits, said in (([20, 0], [30, 27], "after 2 tries"), ([60, 0], [21], "no time left for try 2"),
+                                    ([0, 20], [30, 27], "after 2 tries"), ([82], [], "no time left for try 1")):
+            now, tokens, given = [0.0], list(waits), []
+
+            def token():
+                now[0] += tokens.pop(0)
+                return "ghs_madeup"
+
+            def hung(argv, **kwargs):
+                if "fetch" not in argv:
+                    return real_run(argv, **kwargs)
+                given.append(kwargs["timeout"])
+                now[0] += kwargs["timeout"] + gitmirror.STOP_SECONDS + gitmirror.KILL_WAIT_SECONDS
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+            self.mirror.clock, self.mirror.token, self.mirror.run = lambda: now[0], token, hung
+            with self.subTest(waits=waits), mock.patch.object(gitmirror, "log"), \
+                    self.assertRaisesRegex(gitmirror.MirrorError, said):
+                self.mirror.ensure_objects("owner/repo", ["a" * 40])
+            self.assertEqual(given, limits)
+            self.assertLess(now[0], 90)
+
+    # -- a fetch by id from an upstream that hangs, with the real git
+
+    def flaky(self, *plan, limits=(0.4, 30)):
+        """A commit only upstream has, and an upstream that answers the mirror's next fetches as `plan` says."""
+        (self.work / "big.bin").write_bytes(os.urandom(1 << 20))  # a pack larger than any buffer on its way
+        git(self.work, "add", "big.bin")
+        merge = self.commit("only upstream")
+        git(self.work, "push", "--quiet", "origin", "HEAD:refs/pull/5/merge")
+        upstream = FlakyUpstream(self.upstream, plan)
+        self.addCleanup(upstream.close)
+        self.mirror.ensure("owner/repo")
+        git(self.mirror.path("owner/repo"), "config", "remote.origin.url", upstream.url)
+        self.mirror.fetch_by_id_seconds = limits
+        return merge, upstream
+
+    def assert_nothing_left(self, marker):
+        self.assertEqual(processes(marker), {})
+        self.assertEqual(gitmirror.TREES.running, set())
+        left = [str(path) for path in Path(self.mirror.path("owner/repo")).rglob("*")
+                if path.name.startswith("tmp_") or path.suffix in (".lock", ".keep")]
+        self.assertEqual(left, [])
+
+    def test_a_job_gets_its_exact_commit_when_the_first_connection_hangs(self):
+        client = self.clone()
+        self.mirror.refresh_seconds = 3600  # the branches are fresh, so the next fetch from upstream is the one by id
+        merge, upstream = self.flaky("hang", "ok")
+        with mock.patch.object(gitmirror, "log") as logged:
+            git(client, "-c", "protocol.version=2", "fetch", "--quiet", "--no-tags", "origin", merge)
+        self.assertEqual(git(client, "rev-parse", "FETCH_HEAD").stdout.strip(), merge)
+        events = {args[0]: fields for args, fields in logged.call_args_list}
+        gave_up = events["mirror_fetch_gave_up"]
+        self.assertEqual((gave_up["attempt"], gave_up["reason"], gave_up["pack_bytes"]), (1, "timeout", 0))
+        self.assertGreaterEqual(gave_up["seconds"], 0.4)
+        self.assertEqual(events["mirror_fetched_objects"]["tries"], 2)
+        self.assertEqual(upstream.plan, [])
+        self.assert_nothing_left(upstream.address)
+
+    def test_a_download_cut_off_midway_leaves_no_process_and_no_temporary_pack(self):
+        merge, upstream = self.flaky("stall", "ok")
+        packs = Path(self.mirror.path("owner/repo"), "objects", "pack")
+        others = packs / "tmp_pack_of_another_fetch"  # still being written by someone else: not ours to remove
+        others.write_bytes(b"x")
+        communicate = subprocess.Popen.communicate
+        cut = []
+
+        def run_out(process, input=None, timeout=None):
+            if "fetch" in process.args and not cut:  # the limit passes once part of the pack is on disk
+                self.assertTrue(until(lambda: any(path.stat().st_size for path in packs.glob("tmp_pack_*") if path != others)))
+                cut.append(processes(upstream.address))
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            return communicate(process, input, timeout)
+
+        with mock.patch.object(subprocess.Popen, "communicate", run_out), mock.patch.object(gitmirror, "log") as logged:
+            self.mirror.ensure_objects("owner/repo", [merge])
+        self.assertTrue(any("git-remote-http" in line for line in cut[0].values()), cut)
+        gave_up = [fields for args, fields in logged.call_args_list if args[0] == "mirror_fetch_gave_up"]
+        self.assertEqual(len(gave_up), 1)
+        self.assertGreater(gave_up[0]["pack_bytes"], 0)
+        self.assertTrue(others.exists())
+        others.unlink()
+        self.assert_nothing_left(upstream.address)
+        self.assertEqual(git(self.mirror.path("owner/repo"), "rev-parse", gitmirror.ANCHOR_PREFIX + merge).stdout.strip(), merge)
+
+    def test_both_connections_hang_and_the_login_stays_in_the_environment(self):
+        merge, upstream = self.flaky("hang", "hang", limits=(0.4, 0.4))
+        secret = "ghs_madeup"
+        header = UpstreamAuthEnvCase.header(secret)
+        # The login goes only to github.com addresses; the repository's own config sends this one to the local server.
+        self.mirror.repos["owner/repo"] = "https://github.com/owner/upstream.git"
+        self.mirror.token = lambda: secret
+        repository = self.mirror.path("owner/repo")
+        git(repository, "config", "remote.origin.url", "https://github.com/owner/upstream.git")
+        git(repository, "config", "url.%s.insteadOf" % upstream.url, "https://github.com/owner/upstream.git")
+        lines = []
+        end = gitmirror.ProcessTrees._end
+
+        def look(trees, process, locks):
+            lines.extend(processes(upstream.address).values())
+            lines.extend(processes(repository).values())
+            return end(trees, process, locks)
+
+        with mock.patch.object(gitmirror.ProcessTrees, "_end", look), mock.patch.object(gitmirror, "log") as logged, \
+                self.assertRaisesRegex(gitmirror.MirrorError, "after 2 tries: not finished after 0.4 s") as caught:
+            self.mirror.ensure_objects("owner/repo", [merge])
+        self.assertEqual(upstream.logins, [header.split(": ")[1]] * 2)  # the login was used
+        self.assertTrue(any("git-remote-http" in line for line in lines), lines)
+        said = "\n".join([*lines, str(caught.exception), repr(caught.exception.__context__), str(logged.call_args_list)])
+        for hidden in (secret, header.split()[-1], "extraheader"):
+            self.assertNotIn(hidden, said)
+        self.assertEqual([fields["attempt"] for args, fields in logged.call_args_list if args[0] == "mirror_fetch_gave_up"], [1, 2])
+        self.assert_nothing_left(upstream.address)
+
+    def test_a_connection_that_breaks_is_tried_again(self):
+        merge, upstream = self.flaky("cut", "ok")
+        with mock.patch.object(gitmirror, "log") as logged:
+            self.mirror.ensure_objects("owner/repo", [merge])
+        self.assertEqual(self.mirror.missing("owner/repo", [merge]), [])
+        self.assertEqual([(args[0], fields.get("reason"), fields.get("tries")) for args, fields in logged.call_args_list],
+                         [("mirror_fetch_gave_up", "connection", None), ("mirror_fetched_objects", None, 2)])
+
+    def test_a_commit_upstream_does_not_have_is_refused_after_one_try(self):
+        merge, upstream = self.flaky("ok")  # a second try would find the plan empty
+        unknown = "b" * 40
+        with mock.patch.object(gitmirror, "log") as logged, self.assertRaisesRegex(gitmirror.MirrorError, "not our ref"):
+            self.mirror.ensure_objects("owner/repo", [unknown])
+        self.assertEqual(logged.call_args_list, [])
+        self.assertEqual(len(upstream.logins), 1)
+        self.assertEqual(self.mirror.missing("owner/repo", [unknown, merge]), [unknown, merge])  # nor any other commit
+
+    def test_only_a_connection_failure_is_tried_again(self):
+        at = "fatal: unable to access 'https://github.com/owner/repo.git/': "
+        for again, said in ((True, at + "SSL connection timeout"), (True, at + "Could not resolve host: github.com"),
+                            (True, at + "Recv failure: Connection reset by peer"),
+                            (True, "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output"),
+                            (False, at + "The requested URL returned error: 403"), (False, at + "The requested URL returned error: 502"),
+                            (False, "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly"),
+                            (False, "fatal: remote error: upload-pack: not our ref " + "b" * 40),
+                            (False, "fatal: could not read Username for 'https://github.com': terminal prompts disabled"),
+                            (False, "fatal: Unable to create '/x/shallow.lock': File exists.")):
+            with self.subTest(said=said):
+                self.assertEqual(gitmirror.connection_failed(said), again)
+
+    def test_a_git_that_ignores_the_stop_is_killed_and_its_lock_removed(self):
+        merge, upstream = self.flaky("ok")
+        root = Path(self.tmp.name)
+        lock = Path(self.mirror.path("owner/repo"), gitmirror.ANCHOR_PREFIX + merge + ".lock")
+        stubborn = root / "stubborn-git"
+        stubborn.write_text("#!/bin/sh\ncase \"$*\" in *fetch*) ;; *) exec git \"$@\" ;; esac\n"
+                            "[ -e %s/second ] && exec git \"$@\"\ntouch %s/second\ntrap '' TERM\nmkdir -p %s\ntouch %s\n"
+                            "sh -c 'sleep 60; : %s' &\nwait\n" % (root, root, lock.parent, lock, stubborn))
+        stubborn.chmod(0o755)
+        self.mirror.git = str(stubborn)
+        with mock.patch.object(gitmirror, "STOP_SECONDS", 0.1):
+            self.mirror.ensure_objects("owner/repo", [merge])
+        self.assertEqual(upstream.plan, [])
+        self.assertEqual(self.mirror.missing("owner/repo", [merge]), [])
+        self.assert_nothing_left(str(stubborn))
 
     def test_blobless_depth_two_fetch_like_ci(self):
         self.commit("two")
@@ -717,7 +990,12 @@ class UpstreamAuthEnvCase(unittest.TestCase):
     /proc/<pid>/cmdline shows it to every local account."""
 
     TOKEN = "ghs_secretinstallationtoken"
-    HEADER = "AUTHORIZATION: basic " + __import__("base64").b64encode(("x-access-token:" + TOKEN).encode()).decode()
+
+    @staticmethod
+    def header(token):
+        return "AUTHORIZATION: basic " + base64.b64encode(("x-access-token:" + token).encode()).decode()
+
+    HEADER = header(TOKEN)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1465,6 +1743,19 @@ sys.exit(getattr(service, "gitmirror", service).serve(server, "svc", threading.E
 """
 
 
+# The mirror as a service, with one fetch by id under way from the upstream given.
+HUNG_FETCH_DRIVER = r"""
+import importlib.util, sys, threading
+spec = importlib.util.spec_from_file_location("service", sys.argv[1])
+service = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(service)
+mirror = service.Mirror(sys.argv[2] + "/mirror", {"owner/repo": sys.argv[3]})
+server = service.make_server(("127.0.0.1", 0), mirror)
+threading.Thread(target=mirror.ensure_objects, args=("owner/repo", ["a" * 40]), daemon=True).start()
+sys.exit(service.serve(server, "svc", threading.Event(), poll_interval=0.01))
+"""
+
+
 class DrainCase(unittest.TestCase):
     def start(self, module, drain_seconds="30"):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOSTCACHE_DRAIN_SECONDS": drain_seconds}
@@ -1650,6 +1941,48 @@ class DrainCase(unittest.TestCase):
         reader = client.makefile("rb")
         self.addCleanup(reader.close)
         self.assertTrue(reader.read().endswith(b"\r\n\r\nok"))
+
+    def test_a_stop_ends_a_hung_fetch_by_id_with_the_service(self):
+        """The fetch has a process group of its own, which the signal to the service's group does not reach."""
+        with tempfile.TemporaryDirectory() as folder:
+            upstream = FlakyUpstream(Path(folder) / "upstream.git", ["hang"])
+            self.addCleanup(upstream.close)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOSTCACHE_DRAIN_SECONDS": "0.2"}
+            process = subprocess.Popen([sys.executable, "-I", "-c", HUNG_FETCH_DRIVER, str(HERE / "gitmirror.py"), folder, upstream.url],
+                                       stdout=subprocess.PIPE, text=True, env=env, start_new_session=True)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(lambda: process.poll() is None and (process.kill(), process.wait()))
+            self.assertTrue(upstream.silent.wait(20))
+            self.assertTrue(processes(upstream.address))
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=5), 0)  # the drain and a little more, not the fetch's 30 s
+            self.assertTrue(until(lambda: not any("git" in line for line in processes(upstream.address).values()), 5))
+
+    def test_no_fetch_by_id_starts_once_the_service_is_stopping(self):
+        trees = gitmirror.ProcessTrees()
+        trees.stop()
+        # It raises rather than return a mock process: run() would go on to signal the group of that mock's pid.
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("started a command")), \
+                self.assertRaisesRegex(gitmirror.MirrorError, "stopping"):
+            trees.run(["git", "fetch"])
+
+    def test_an_unsafe_process_id_is_never_signalled(self):
+        """killpg(1), which a mock's pid converts to, is kill(-1): it ends every process of this user."""
+        with tempfile.TemporaryDirectory() as folder:
+            pack = Path(folder, "objects", "tmp_pack_of_this_process")  # what its own group would find, and remove
+            pack.parent.mkdir()
+            with pack.open("w"), mock.patch.object(gitmirror, "STOP_SECONDS", 0), mock.patch.object(gitmirror, "KILL_WAIT_SECONDS", 0):
+                for pid in (mock.MagicMock(), None, True, "77", 77.0, 0, 1, -1, -77, os.getpid(), os.getpgrp()):
+                    trees, process = gitmirror.ProcessTrees(), mock.Mock(pid=pid, returncode=None)
+                    trees.running.add(process)
+                    for path in (lambda: trees._signal(process, signal.SIGTERM, 0), lambda: trees._end(process, []), trees.stop,
+                                 lambda: gitmirror.temporary_packs(pid)):
+                        with self.subTest(pid=repr(pid)), mock.patch.object(os, "killpg") as killpg, \
+                                mock.patch.object(gitmirror, "log") as logged:
+                            path()
+                            killpg.assert_not_called()
+                            logged.assert_called_with("mirror_signal_refused", pid=repr(pid))
+                            self.assertTrue(pack.exists())
 
     def test_a_request_still_running_at_the_deadline_is_cut_and_counted(self):
         process, lines, port = self.start("gitmirror.py", drain_seconds="0.2")

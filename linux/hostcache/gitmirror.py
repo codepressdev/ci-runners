@@ -325,6 +325,137 @@ class MirrorError(Exception):
     pass
 
 
+# A fetch by id from upstream gets these many seconds per try, each try on a new connection: a hung connection, not a
+# slow answer, is what makes one take long. Together with the stops they stay under the 90 s after which a CI job drops
+# a silent mirror.
+FETCH_BY_ID_SECONDS = (30.0, 45.0)
+# All of it, with the stops and the wait for a login token, which can be slow when GitHub is: a try gets less, or is not
+# made, when that much is gone.
+FETCH_BY_ID_TOTAL_SECONDS = 85.0
+# A command cut off at its limit gets this long to stop by itself (git removes its lock files), then it is killed.
+STOP_SECONDS = 3.0
+KILL_WAIT_SECONDS = 1.0
+
+# What git says when upstream answered and refused (an unknown commit, no access, an HTTP error): never tried again.
+UPSTREAM_ANSWERED = re.compile(r"remote error: |not our ref|returned error: \d|RPC failed; HTTP \d|Authentication failed|could not read Username")
+# What it says when the connection could not be made or broke.
+CONNECTION_FAILED = re.compile(r"unable to access 'https?://|RPC failed; curl \d|early EOF|unexpected disconnect|hung up unexpectedly|expected flush after")
+
+
+def connection_failed(stderr):
+    """True when a failed fetch never got a whole answer from upstream, so a new connection may work."""
+    return bool(CONNECTION_FAILED.search(stderr)) and not UPSTREAM_ANSWERED.search(stderr)
+
+
+def safe_group(pid):
+    """True when pid can only be a command started here; otherwise it is logged, and must not be signalled.
+
+    Never convert it: a MagicMock turns into 1, and killpg(1) is kill(-1), which reaches every process of this user."""
+    if type(pid) is int and pid > 1 and pid not in (os.getpid(), os.getpgrp()):
+        return True
+    log("mirror_signal_refused", pid=repr(pid))
+    return False
+
+
+def temporary_packs(group):
+    """The half-written packs and indexes (objects/pack/tmp_*) the processes of this group have open, from /proc."""
+    found = set()
+    if not safe_group(group):
+        return found
+    with contextlib.suppress(OSError):
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            with contextlib.suppress(OSError):  # a process that has just ended
+                if os.getpgid(int(pid)) != group:
+                    continue
+                for fd in os.listdir("/proc/%s/fd" % pid):
+                    with contextlib.suppress(OSError):
+                        target = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+                        if "/objects/" in target and os.path.basename(target).startswith("tmp_"):
+                            found.add(target)
+    return found
+
+
+class ProcessTrees:
+    """Commands that are ended with everything they started.
+
+    `git fetch` runs git-remote-https and git index-pack; ending only git leaves those running. Each command here leads
+    a process group of its own, which is signalled as a whole. serve() signals only its own group when the service
+    stops, so it also calls stop() here."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = set()
+        self.stopping = False
+
+    def run(self, argv, locks=(), timeout=None, **kwargs):
+        """(exit code, stdout, stderr). Past `timeout` the whole group is ended and subprocess.TimeoutExpired raised,
+        with the bytes of pack it had received as `pack_bytes`. `locks`: lock files to remove if it had to be killed."""
+        with self.lock:
+            if self.stopping:
+                raise MirrorError("the mirror is stopping")
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kwargs)
+            self.running.add(process)
+        try:
+            out, err = process.communicate(timeout=timeout)
+            return process.returncode, out, err
+        except BaseException as error:
+            error.pack_bytes = self._end(process, locks)
+            raise
+        finally:
+            with self.lock:
+                self.running.discard(process)
+
+    def _end(self, process, locks):
+        """End the group: SIGTERM, then SIGKILL for what is left. Returns the bytes of the temporary packs removed."""
+        packs = temporary_packs(process.pid)  # git index-pack leaves its temporary pack behind on a signal
+        if not self._signal(process, signal.SIGTERM, STOP_SECONDS):
+            packs |= temporary_packs(process.pid)
+            self._signal(process, signal.SIGKILL, KILL_WAIT_SECONDS)
+            for path in locks:  # a killed git leaves the locks it held, and the next fetch would fail on them
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        size = 0
+        for path in packs:
+            with contextlib.suppress(OSError):
+                size += os.path.getsize(path)
+                os.unlink(path)
+        process.stdout.close()
+        process.stderr.close()
+        return size
+
+    @staticmethod
+    def _signal(process, number, wait):
+        """Signal the group; True once none of it is left (or it must not be signalled), False if some is after
+        `wait` seconds."""
+        deadline = time.monotonic() + wait
+        group = process.pid
+        if not safe_group(group):
+            return True
+        try:
+            os.killpg(group, number)
+            while True:
+                process.poll()  # reaps the leader; the group lives on while a child does
+                os.killpg(group, 0)
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+        except ProcessLookupError:
+            return True
+
+    def stop(self):
+        """The service is stopping: signal every running group, and start no more. Waits for nothing."""
+        with self.lock:
+            self.stopping = True
+            for process in self.running:
+                group = process.pid
+                if process.returncode is None and safe_group(group):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(group, signal.SIGTERM)
+
+
+TREES = ProcessTrees()
+
+
 def parse_callers(data):
     """(written_at, {address: entry}) of a callers.json document, or None when it is not one. Entries without a
     usable repository are dropped."""
@@ -380,6 +511,7 @@ class Mirror:
         self.callers = callers  # Callers, or None: no lookup, every caller is unknown
         self.refresh_wait = refresh_wait
         self.first_refresh_wait = first_refresh_wait
+        self.fetch_by_id_seconds = FETCH_BY_ID_SECONDS
         self.root = os.path.abspath(root)
         self.repos = dict(repos)
         self.repo_pattern = re.compile(repo_pattern) if repo_pattern else None
@@ -441,21 +573,27 @@ class Mirror:
             raise MirrorError("unknown repository")
         return os.path.join(self.root, "repos", name + ".git")
 
-    def _run(self, argv, cwd=None, input=None, timeout=900, env=None):
-        """env: extra variables for this one child (the upstream auth header), on top of the fixed environment."""
+    def _run(self, argv, cwd=None, input=None, timeout=900, env=None, tree_locks=None):
+        """env: extra variables for this one child (the upstream auth header), on top of the fixed environment.
+        tree_locks: not None ends a command past its timeout with everything it started (ProcessTrees), and removes
+        these lock files if that took a SIGKILL. Such a command gets no input."""
         extra = env or {}
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": self.root, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
         env.update(extra)
+        if tree_locks is not None:
+            return TREES.run(argv, locks=tree_locks, timeout=timeout, cwd=cwd, env=env)
         done = subprocess.run(argv, cwd=cwd, input=input, capture_output=True, timeout=timeout, env=env)
         return done.returncode, done.stdout, done.stderr
 
-    def _git(self, name, *args, input=None, timeout=900, auth=False):
+    def _git(self, name, *args, input=None, timeout=900, auth=False, env=None, tree_locks=None):
+        """auth: log in to the upstream. env: the variables of _auth_env, from a caller that has them already."""
         argv = [self.git, "--git-dir", self.path(name)] + list(args)
-        env = self._auth_env(self.repos[name]) if auth else {}
-        if env:
-            return self.run(argv, input=input, timeout=timeout, env=env)
-        return self.run(argv, input=input, timeout=timeout)
+        env = self._auth_env(self.repos[name]) if auth else env
+        extra = {"env": env} if env else {}
+        if tree_locks is not None:
+            extra["tree_locks"] = tree_locks
+        return self.run(argv, input=input, timeout=timeout, **extra)
 
     def _auth_env(self, upstream):
         """The upstream auth header as GIT_CONFIG_* variables: never in argv, where /proc/<pid>/cmdline shows it to
@@ -584,14 +722,10 @@ class Mirror:
                 pending.set_result(None)
                 return
             started = self.clock()
-            # Anchoring refs keep the objects reachable, so a repack never prunes them.
-            refspecs = ["+%s:%s%s" % (oid, ANCHOR_PREFIX, oid) for oid in absent]
-            code, _, err = self._git(name, "fetch", "--quiet", "--no-tags", "origin", *refspecs, auth=True)
-            if code:
-                raise MirrorError("fetch by id failed: " + err.decode(errors="replace")[-300:])
+            tries = self._fetch_by_id(name, absent)
             with self.fetch_lock:
                 followers = self.waiting.get(key, 0)
-            log("mirror_fetched_objects", repo=name, count=len(absent), followers=followers,
+            log("mirror_fetched_objects", repo=name, count=len(absent), followers=followers, tries=tries,
                 seconds=round(self.clock() - started, 3))
             pending.set_result(None)
         except BaseException as error:
@@ -601,6 +735,39 @@ class Mirror:
             with self.fetch_lock:
                 self.inflight.pop(key, None)
                 self.waiting.pop(key, None)
+
+    def _fetch_by_id(self, name, oids):
+        """Fetch these object ids from upstream; the number of tries it took, or MirrorError.
+
+        A try that runs out of time or loses its connection is given up and made once more on a new connection: when
+        one hung, others to GitHub worked. An answer that refuses (no such commit, no access) is final."""
+        # Anchoring refs keep the objects reachable, so a repack never prunes them.
+        refspecs = ["+%s:%s%s" % (oid, ANCHOR_PREFIX, oid) for oid in oids]
+        locks = [os.path.join(self.path(name), entry + ".lock") for entry in ["shallow"] + [ANCHOR_PREFIX + oid for oid in oids]]
+        began = self.clock()
+        for attempt, limit in enumerate(self.fetch_by_id_seconds, 1):
+            env = self._auth_env(self.repos[name])  # may ask GitHub for a new token: before the time left is counted
+            started = self.clock()
+            left = FETCH_BY_ID_TOTAL_SECONDS - (started - began) - STOP_SECONDS - KILL_WAIT_SECONDS
+            if left <= 0:
+                raise MirrorError("fetch by id failed: no time left for try %d after %d s" % (attempt, started - began))
+            limit = min(limit, left)
+            pack_bytes = None
+            try:
+                code, _, err = self._git(name, "fetch", "--quiet", "--no-tags", "origin", *refspecs, env=env,
+                                         timeout=limit, tree_locks=locks)
+            except subprocess.TimeoutExpired as error:
+                # pack_bytes tells a hung connection (0) from a large fetch that was still receiving.
+                reason, detail, pack_bytes = "timeout", "not finished after %g s" % limit, getattr(error, "pack_bytes", None)
+            else:
+                if not code:
+                    return attempt
+                reason, detail = "connection", err.decode(errors="replace")
+                if not connection_failed(detail):
+                    raise MirrorError("fetch by id failed: " + detail[-300:])
+            log("mirror_fetch_gave_up", repo=name, count=len(oids), attempt=attempt, reason=reason,
+                seconds=round(self.clock() - started, 3), pack_bytes=pack_bytes, error=detail[-300:])
+        raise MirrorError("fetch by id failed after %d tries: %s" % (attempt, detail[-300:]))
 
     def pack_count(self, name):
         directory = os.path.join(self.path(name), "objects", "pack")
@@ -1136,6 +1303,7 @@ def serve(server, name, stop, seconds=None, poll_interval=0.5):
     log(name + "_draining", drain_seconds=seconds)
     drained, cut = server.drain(seconds)
     log(name + "_stopped", drained=drained, cut=cut, seconds=round(time.monotonic() - started, 3))
+    TREES.stop()  # a fetch by id runs in a group of its own, which the signal below does not reach
     if os.getpgrp() == os.getpid():  # systemd made this process its group leader: end the git commands it started
         signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a repack or fetch removes its temporary files on SIGTERM;
         os.killpg(0, signal.SIGTERM)                   # KillMode=mixed would SIGKILL them only at TimeoutStopSec
