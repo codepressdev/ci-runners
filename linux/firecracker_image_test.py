@@ -860,6 +860,11 @@ class StoreReflinkTests(unittest.TestCase):
 
         cases = (("uninit", lambda path: listing(unzeroed=range(460, 640)), "rootfs_itable_uninit:180"),
                  ("exit", raises(subprocess.CalledProcessError(1, ["dumpe2fs"])), "rootfs_itable_unreadable:dumpe2fs_exit_1"),
+                 # Accepted on a paused guest's snapshot disk only: nothing has this one mounted.
+                 ("stale block bitmap", raises(subprocess.CalledProcessError(156, ["dumpe2fs"], listing().stdout)),
+                  "rootfs_itable_unreadable:dumpe2fs_exit_156"),
+                 ("stale inode bitmap", raises(subprocess.CalledProcessError(147, ["dumpe2fs"], listing().stdout)),
+                  "rootfs_itable_unreadable:dumpe2fs_exit_147"),
                  ("missing", raises(FileNotFoundError(image.errno.ENOENT, "dumpe2fs")), "rootfs_itable_unreadable:dumpe2fs_unavailable_ENOENT"),
                  ("timeout", raises(subprocess.TimeoutExpired(["dumpe2fs"], 300)), "rootfs_itable_unreadable:dumpe2fs_timeout"),
                  ("header only", lambda path: SimpleNamespace(stdout=b"\n".join(listing().stdout.split(b"\n")[:5]), returncode=0),

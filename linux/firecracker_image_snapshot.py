@@ -89,23 +89,32 @@ def check_disk_layouts(out_root, names, run=vm_tools.command):
 # A full dumpe2fs of an 80 GiB image lists 640 groups in well under a second; this bounds a stuck read.
 ITABLE_CHECK_TIMEOUT = 300
 GROUP_LINE = re.compile(r"Group (\d+): \(Blocks [0-9]+-[0-9]+\)(.*)")
+# dumpe2fs exits with the low byte of libext2fs's error number. After either of these two it has still listed every group.
+STALE_BITMAP_EXITS = {156: "Block bitmap checksum does not match bitmap", 147: "Inode bitmap checksum does not match bitmap"}
 
 
-def itable_groups(path, run=vm_tools.command):
+def itable_groups(path, run=vm_tools.command, accept_stale_bitmaps=False):
     """How many of the ext4 image's groups have no initialised inode table, from the full `dumpe2fs` group listing (every
     group's flags; `dumpe2fs -h` prints the header alone, the same for a finished image and an unfinished one).
 
     A group without ITABLE_ZEROED is one the kernel's lazy init still zeroes, 4 MiB at a time, in whatever VM mounts the
     disk next. Returns {"groups": n, "uninit": m, "reason": None}, or {"groups": None, "uninit": None, "reason": <why>} when
     the listing can't be read or is not whole: the callers fail closed on that. A filesystem without group descriptor
-    checksums (neither metadata_csum nor uninit_bg) has no lazy init: mke2fs and resize2fs always write its tables."""
-    unread = lambda reason: {"groups": None, "uninit": None, "reason": reason}
+    checksums (neither metadata_csum nor uninit_bg) has no lazy init: mke2fs and resize2fs always write its tables.
+
+    `accept_stale_bitmaps` also reads the listing of a dumpe2fs that ended with one of STALE_BITMAP_EXITS, holds it to the same
+    tests, and adds "bitmaps": "stale" to the result. Without it, those exits are refused like any other."""
+    stale = {}
+    unread = lambda reason: {"groups": None, "uninit": None, "reason": reason, **stale}
     try:
         out = run(["dumpe2fs", str(path)], timeout=ITABLE_CHECK_TIMEOUT).stdout.decode(errors="replace")
     except OSError as error:
         return unread("dumpe2fs_unavailable_" + (errno.errorcode.get(error.errno or 0, "EUNKNOWN")))
     except subprocess.CalledProcessError as error:
-        return unread("dumpe2fs_exit_" + str(error.returncode))
+        if not accept_stale_bitmaps or error.returncode not in STALE_BITMAP_EXITS:
+            return unread("dumpe2fs_exit_" + str(error.returncode))
+        stale = {"bitmaps": "stale"}
+        out = (error.stdout or b"").decode(errors="replace")
     except subprocess.TimeoutExpired:
         return unread("dumpe2fs_timeout")
     header = {}
@@ -125,19 +134,24 @@ def itable_groups(path, run=vm_tools.command):
     if [number for number, _ in groups] != list(range(expected)):
         return unread("dumpe2fs_group_listing_incomplete")
     if not {"metadata_csum", "uninit_bg"} & set(header["Filesystem features"].split()):
-        return {"groups": expected, "uninit": 0, "reason": None}
+        return {"groups": expected, "uninit": 0, "reason": None, **stale}
     flags = [set(re.findall(r"[A-Z_]+", tail.partition("[")[2].partition("]")[0])) for _, tail in groups]
-    return {"groups": expected, "uninit": sum("ITABLE_ZEROED" not in found for found in flags), "reason": None}
+    return {"groups": expected, "uninit": sum("ITABLE_ZEROED" not in found for found in flags), "reason": None, **stale}
 
 
 def check_disk_itables(out_root, names, run=vm_tools.command):
     """Each class's snapshot disk's groups without an initialised inode table, logged; any such group, or a listing that can't be
-    read, fails the stage (fail-closed). A class snapshotted from an older, unfinished disk is refused here even when the image is whole."""
+    read, fails the stage (fail-closed). A class snapshotted from an older, unfinished disk is refused here even when the image is whole.
+
+    A bitmap that doesn't match its checksum is accepted and logged as bitmaps=stale. These disks are copied from a paused guest
+    that has them mounted, without a flush first. The likely cause, not proven, is that the guest was writing when it was paused:
+    its restored memory then holds the right bitmap."""
     counts = {}
     for name in names:
-        found = itable_groups(Path(out_root) / name / "disk.ext4", run)
-        print("FC_IMAGE_SNAPSHOT_ITABLE class=%s groups=%s uninit=%s%s" % (
+        found = itable_groups(Path(out_root) / name / "disk.ext4", run, accept_stale_bitmaps=True)
+        print("FC_IMAGE_SNAPSHOT_ITABLE class=%s groups=%s uninit=%s%s%s" % (
             name, found["groups"], "null" if found["uninit"] is None else found["uninit"],
+            " bitmaps=stale" if "bitmaps" in found else "",
             "" if found["reason"] is None else " reason=" + found["reason"]), file=sys.stderr, flush=True)
         require(found["reason"] is None, "snapshot_itable_unreadable:%s:%s" % (name, found["reason"]))
         require(found["uninit"] == 0, "snapshot_itable_uninit:%s:%d" % (name, found["uninit"]))

@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -135,7 +136,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(extents.stop)
         # The snapshot disks' inode-table groups (dumpe2fs on the host), likewise: ItableListingTests reads real images.
         self.disk_itables = {}
-        itables = patch.object(snap, "itable_groups", side_effect=lambda path, run=None: self.disk_itables.get(
+        itables = patch.object(snap, "itable_groups", side_effect=lambda path, run=None, **_: self.disk_itables.get(
             Path(path).parent.name, {"groups": 640, "uninit": 0, "reason": None}))
         itables.start()
         self.addCleanup(itables.stop)
@@ -617,6 +618,46 @@ class ItableListingTests(unittest.TestCase):
         os.rename(self.mkfs("lazy.ext4", 1), out_root / "small" / "disk.ext4")
         with patch.object(snap.sys, "stderr", io.StringIO()), self.assertRaisesRegex(RuntimeError, "^snapshot_itable_uninit:small:16$"):
             snap.check_disk_itables(out_root, ["small"], vm_tools.command)
+
+    def guard(self, disk, run=vm_tools.command):
+        """What the snapshot guard makes of `disk` as the small class's: (its counts or its error's text, its log)."""
+        target = self.root / "snapshots" / "small" / "disk.ext4"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        target.symlink_to(disk)
+        with patch.object(snap.sys, "stderr", io.StringIO()) as log:
+            try:
+                return snap.check_disk_itables(self.root / "snapshots", ["small"], run), log.getvalue()
+            except RuntimeError as error:
+                return str(error), log.getvalue()
+
+    def test_a_real_disk_with_a_stale_bitmap_checksum_is_judged_by_its_groups_as_a_snapshot_and_refused_otherwise(self):
+        for bitmap, code in (("Block", 156), ("Inode", 147)):
+            for lazy, uninit, outcome in ((0, 0, {"small": 0}), (1, 16, "snapshot_itable_uninit:small:16")):
+                with self.subTest(bitmap, lazy=lazy):
+                    disk = self.mkfs("stale.ext4", lazy)
+                    listing = vm_tools.command(["dumpe2fs", str(disk)]).stdout.decode()
+                    with disk.open("r+b") as stream:
+                        stream.seek(1024 * int(re.search(bitmap + r" bitmap at (\d+)", listing)[1]))
+                        byte = stream.read(1)[0]
+                        stream.seek(-1, os.SEEK_CUR)
+                        stream.write(bytes([byte ^ 1]))
+                    self.assertEqual(ITABLE_GROUPS(disk), {"groups": None, "uninit": None, "reason": "dumpe2fs_exit_%d" % code})
+                    self.assertEqual(self.guard(disk), (
+                        outcome, "FC_IMAGE_SNAPSHOT_ITABLE class=small groups=16 uninit=%d bitmaps=stale\n" % uninit))
+
+    def test_a_stale_bitmap_exit_without_the_whole_listing_or_any_other_exit_fails_the_snapshot_guard(self):
+        disk = self.mkfs("finished.ext4", 0)
+        full = vm_tools.command(["dumpe2fs", str(disk)]).stdout
+        cases = [(code, output, reason) for code in (156, 147) for output, reason in (
+            (full[:full.index(b"Group 15:")], "dumpe2fs_group_listing_incomplete"),
+            (full[full.index(b"Group 0:"):], "dumpe2fs_output_unparsed"), (None, "dumpe2fs_output_unparsed"))]
+        for code, output, reason in cases + [(code, full, "dumpe2fs_exit_%d" % code) for code in (1, 8, 146, 148, 155, 157)]:
+            with self.subTest(code=code, reason=reason):
+                def run(argv, timeout=0):
+                    raise subprocess.CalledProcessError(code, argv, output)
+
+                self.assertEqual(self.guard(disk, run)[0], "snapshot_itable_unreadable:small:" + reason)
 
 
 class SIMULATEDCheckTests(Fixture):
